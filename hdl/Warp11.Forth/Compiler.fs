@@ -1,0 +1,683 @@
+/// Forth text to a core kind's program, on the host: nothing here runs on a
+/// core. The stack analysis sizes both stacks and holds a word to its
+/// stack-effect comment where it has one.
+module Warp11.Forth.Compiler
+
+open Warp11
+open Warp11.Forth.Instructions
+open Warp11.Forth.Ports
+
+/// A program the compiler refuses, with the line where it can say.
+exception ForthError of string
+
+let private refuse (line: int) (message: string) = raise (ForthError $"line %d{line}: {message}")
+
+type private Token =
+    { text: string
+      line: int
+      /// The text of a `( … )` comment, for the one place a comment counts.
+      comment: bool }
+
+/// Words and comments, in order. A `\` comment runs to the end of its line
+/// and is dropped; a `( … )` comment is kept, since after a word's name it
+/// is that word's stack effect.
+let private tokenize (source: string) : Token list =
+    [ for number, line in source.Split '\n' |> Array.indexed do
+          let mutable position = 0
+          let mutable ended = false
+
+          while not ended do
+              while position < line.Length && System.Char.IsWhiteSpace line[position] do
+                  position <- position + 1
+
+              if position >= line.Length then
+                  ended <- true
+              else
+                  let start = position
+
+                  while position < line.Length && not (System.Char.IsWhiteSpace line[position]) do
+                      position <- position + 1
+
+                  match line.Substring(start, position - start) with
+                  | "\\" -> ended <- true
+                  | "(" ->
+                      let close = line.IndexOf(')', position)
+
+                      if close < 0 then
+                          refuse (number + 1) "a ( comment is not closed on its line"
+
+                      yield
+                          { text = line.Substring(position, close - position).Trim()
+                            line = number + 1
+                            comment = true }
+
+                      position <- close + 1
+                  | text ->
+                      yield
+                          { text = text.ToLowerInvariant()
+                            line = number + 1
+                            comment = false } ]
+
+type private Definition =
+    { name: string
+      line: int
+      /// Cells in and out, where the word says.
+      declared: (int * int) option
+      body: Token list }
+
+type private Parsed =
+    { definitions: Definition list
+      variables: string list
+      constants: (string * int64) list }
+
+let private parseNumber (text: string) : int64 option =
+    let digits (radix: int) (body: string) =
+        let negative = body.StartsWith "-"
+        let body = if negative then body.Substring 1 else body
+
+        if body = "" then
+            None
+        else
+            try
+                let value = System.Convert.ToInt64(body, radix)
+                Some(if negative then -value else value)
+            with _ ->
+                None
+
+    if text.StartsWith "$" then digits 16 (text.Substring 1)
+    elif text.StartsWith "#" then digits 10 (text.Substring 1)
+    elif text.StartsWith "%" then digits 2 (text.Substring 1)
+    else digits 10 text
+
+/// `a b -- c` as counts, or nothing for a comment that is not a stack effect.
+let private stackEffect (comment: string) : (int * int) option =
+    let words (side: string) = side.Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries).Length
+
+    match comment.IndexOf "--" with
+    | -1 -> None
+    | at -> Some(words (comment.Substring(0, at)), words (comment.Substring(at + 2)))
+
+let private parse (source: string) : Parsed =
+    let rec top (tokens: Token list) (parsed: Parsed) (pending: (int64 * int) option) =
+        let settled (token: Token) =
+            match pending with
+            | Some(_, line) -> refuse line "a number outside a definition must be followed by `constant`"
+            | None -> ignore token
+
+        match tokens with
+        | [] ->
+            pending |> Option.iter (fun (_, line) -> refuse line "a number outside a definition must be followed by `constant`")
+            parsed
+        | token :: rest when token.comment -> top rest parsed pending
+        | { text = ":" } as colon :: name :: rest ->
+            settled colon
+
+            let declared, rest =
+                match rest with
+                | comment :: after when comment.comment -> stackEffect comment.text, after
+                | _ -> None, rest
+
+            let body = rest |> List.takeWhile (fun token -> token.comment || token.text <> ";")
+
+            if body.Length = rest.Length then
+                refuse colon.line $"`: {name.text}` has no `;`"
+
+            if body |> List.exists (fun token -> not token.comment && token.text = ":") then
+                refuse colon.line $"`: {name.text}` has no `;` before the next definition"
+
+            let definition =
+                { name = name.text
+                  line = colon.line
+                  declared = declared
+                  body = body |> List.filter (fun token -> not token.comment) }
+
+            top (List.skip (body.Length + 1) rest) { parsed with definitions = parsed.definitions @ [ definition ] } None
+        | { text = "variable" } as word :: name :: rest ->
+            settled word
+            top rest { parsed with variables = parsed.variables @ [ name.text ] } None
+        | { text = "constant" } as word :: name :: rest ->
+            match pending with
+            | Some(value, _) -> top rest { parsed with constants = parsed.constants @ [ name.text, value ] } None
+            | None -> refuse word.line "`constant` needs a number before it"
+        | token :: rest ->
+            settled token
+
+            match parseNumber token.text with
+            | Some value -> top rest parsed (Some(value, token.line))
+            | None -> refuse token.line $"'{token.text}' outside a definition; a program is definitions, `variable` and `constant`"
+
+    top (tokenize source) { definitions = []; variables = []; constants = [] } None
+
+/// What using a word does to the stacks, as the caller sees it.
+type private Effect =
+    { /// Cells it needs under it.
+      consumes: int
+      /// Cells it leaves in their place.
+      produces: int
+      /// The most the data stack rises above where it was on entry.
+      peak: int
+      /// The most return stack cells in use inside it.
+      returnPeak: int }
+
+type private Emitted =
+    | Fixed of Instruction
+    | JumpTo of label: int
+    | BranchTo of label: int
+    | CallWord of name: string
+    | JumpWord of name: string
+    | Label of label: int
+
+type private Depths = { data: int; returns: int }
+
+type private Control =
+    | IfOpen of falseLabel: int * falseDrop: bool * falseDepths: Depths * line: int
+    | ElseOpen of endLabel: int * trueEnd: Depths option * line: int
+    | BeginOpen of startLabel: int * entry: Depths * line: int
+    | WhileOpen of startLabel: int * exitLabel: int * entry: Depths * exitDrop: bool * exitDepths: Depths * line: int
+
+type private Building =
+    { emitted: Emitted list
+      depth: int
+      returnDepth: int
+      alive: bool
+      low: int
+      peak: int
+      returnPeak: int
+      control: Control list
+      labels: int
+      exits: Depths list
+      calls: string list }
+
+type private Compiled =
+    { emitted: Emitted list
+      effect: Effect
+      calls: string list }
+
+let private computeWith operation writeNext writeReturn dataMove returnMove =
+    Compute
+        { compute operation with
+            writeNext = writeNext
+            writeReturn = writeReturn
+            dataMove = dataMove
+            returnMove = returnMove }
+
+let private dupInstruction = computeWith KeepTop true false 1 0
+let private dropInstruction = computeWith TakeNext false false -1 0
+let private exitInstruction = Compute { compute KeepTop with returns = true; returnMove = -1 }
+
+/// The words that are one instruction: the instruction, cells needed, cells
+/// left, and how the return stack moves.
+let private primitives: Map<string, Instruction * int * int * int> =
+    let binary operation = computeWith operation false false -1 0, 2, 1, 0
+    let unary operation = computeWith operation false false 0 0, 1, 1, 0
+
+    Map.ofList
+        [ "dup", (dupInstruction, 1, 2, 0)
+          "drop", (dropInstruction, 1, 0, 0)
+          "swap", (computeWith TakeNext true false 0 0, 2, 2, 0)
+          "over", (computeWith TakeNext true false 1 0, 2, 3, 0)
+          "nip", (computeWith KeepTop false false -1 0, 2, 1, 0)
+          "+", binary Add
+          "-", binary Subtract
+          "and", binary And
+          "or", binary Or
+          "xor", binary Xor
+          "=", binary Equal
+          "<", binary LessSigned
+          "u<", binary LessUnsigned
+          "invert", unary Invert
+          "0=", unary IsZero
+          "2*", unary ShiftLeft
+          "2/", unary ShiftRightSigned
+          "u2/", unary ShiftRightUnsigned
+          ">r", (computeWith TakeNext false true -1 1, 1, 0, 1)
+          "r>", (computeWith TakeReturn true false 1 -1, 0, 1, -1)
+          "r@", (computeWith TakeReturn true false 1 0, 0, 1, 0) ]
+
+/// Standard words that are a socket when a core kind has one by this name.
+let private socketWords = Map.ofList [ "*", "multiply"; "/", "divide"; "lshift", "shift_left"; "rshift", "shift_right" ]
+
+/// Words written in the words above, compiled into a program only when it
+/// uses them.
+let private library =
+    """
+: rot ( a b c -- b c a ) >r swap r> swap ;
+: -rot ( a b c -- c a b ) swap >r swap r> ;
+: tuck ( a b -- b a b ) swap over ;
+: 2dup ( a b -- a b a b ) over over ;
+: 2drop ( a b -- ) drop drop ;
+: negate ( n -- n ) invert 1 + ;
+: 1+ ( n -- n ) 1 + ;
+: 1- ( n -- n ) 1 - ;
+: <> ( a b -- flag ) = invert ;
+: > ( a b -- flag ) swap < ;
+: u> ( a b -- flag ) swap u< ;
+: 0< ( n -- flag ) 0 < ;
+: 0<> ( n -- flag ) 0= invert ;
+: min ( a b -- n ) 2dup < if drop else nip then ;
+: max ( a b -- n ) 2dup < if nip else drop then ;
+: abs ( n -- u ) dup 0< if negate then ;
+: true ( -- flag ) -1 ;
+: false ( -- flag ) 0 ;
+"""
+
+/// The instructions that leave `value` on the stack, and how far above its
+/// resting place the stack rises while they run.
+let private literal (cellWidth: int) (value: int64) : Instruction list * int =
+    let mask = cellMask cellWidth
+    let small = 1UL <<< literalWidth
+
+    let rec build (cell: uint64) =
+        if cell < small then
+            [ Literal(int cell) ], 1
+        elif (~~~cell &&& mask) < small then
+            [ Literal(int (~~~cell &&& mask)); computeWith Invert false false 0 0 ], 1
+        else
+            let high, _ = build (cell >>> literalWidth)
+            high @ [ Literal(int (cell &&& (small - 1UL))); computeWith ExtendLiteral false false -1 0 ], 2
+
+    build (uint64 value &&& mask)
+
+/// Fuse the pairs that are one construct: a port with its `in` or `out`,
+/// and `?dup` with the test that settles which depth it left.
+let private fuse (kind: ForthKind) (body: Token list) : Token list =
+    let rec go (tokens: Token list) =
+        match tokens with
+        | first :: second :: third :: rest when first.text = "?dup" && second.text = "0=" && third.text = "if" ->
+            { first with text = "?dup 0= if" } :: go rest
+        | first :: second :: rest when first.text = "?dup" && List.contains second.text [ "if"; "while"; "until" ] ->
+            { first with text = $"?dup {second.text}" } :: go rest
+        | first :: _ when first.text = "?dup" ->
+            refuse
+                first.line
+                "`?dup` leaves one cell or two, so it must be followed by the test that says which: `?dup if`, `?dup while`, `?dup until` or `?dup 0= if`"
+        | first :: second :: rest ->
+            match findPort kind first.text, second.text with
+            | Some(StreamIn _), "in" -> { first with text = $"{first.text} in" } :: go rest
+            | Some(StreamOut _), "out" -> { first with text = $"{first.text} out" } :: go rest
+            | Some(StreamIn _), _ -> refuse first.line $"'{first.text}' is a stream in; write `{first.text} in`"
+            | Some(StreamOut _), _ -> refuse first.line $"'{first.text}' is a stream out; write `{first.text} out`"
+            | _ -> first :: go (second :: rest)
+        | [ last ] ->
+            match findPort kind last.text with
+            | Some(StreamIn _)
+            | Some(StreamOut _) -> refuse last.line $"'{last.text}' is a stream; it is followed by `in` or `out`"
+            | _ -> [ last ]
+        | [] -> []
+
+    go body
+
+/// The name a program's entry point has. It is laid at address zero and
+/// never returns.
+let entryWord = "main"
+
+/// Compile `source` for `kind`.
+let compile (kind: ForthKind) (source: string) : ForthProgram =
+    let operations = externalOperations kind |> List.indexed
+    let cellWidth = kind.cellWidth
+    let user = parse source
+    let shipped = parse library
+
+    let definitions =
+        (shipped.definitions @ user.definitions) |> List.fold (fun known definition -> Map.add definition.name definition known) Map.empty
+
+    let constants = Map.ofList user.constants
+    let variables = user.variables |> List.indexed |> List.map (fun (index, name) -> name, int64 index) |> Map.ofList
+
+    if not (Map.isEmpty variables) then
+        match findPort kind dataWindow with
+        | Some(Window(_, words, _, ReadWrite)) when words >= variables.Count -> ()
+        | Some(Window(_, words, _, ReadWrite)) ->
+            raise (ForthError $"the program has %d{variables.Count} variables and core kind '{kind.name}' has a '{dataWindow}' window of %d{words} words")
+        | _ ->
+            raise (ForthError $"the program has variables, and core kind '{kind.name}' has no read-write window called '{dataWindow}' to keep them in")
+
+    let operationIndex (line: int) (what: string) (pick: ExternalOperation -> bool) =
+        match operations |> List.tryFind (snd >> pick) with
+        | Some(index, operation) -> Fixed(External(externalInstruction index operation))
+        | None -> refuse line what
+
+    let compiledWords = System.Collections.Generic.Dictionary<string, Compiled>()
+    let compiling = System.Collections.Generic.HashSet<string>()
+
+    let rec compiled (line: int) (name: string) : Compiled =
+        match compiledWords.TryGetValue name with
+        | true, word -> word
+        | _ ->
+            if not (compiling.Add name) then
+                refuse line $"'{name}' calls itself, directly or through another word; recursion needs a stated depth, which is not built yet"
+
+            let word = compileWord definitions[name]
+            compiling.Remove name |> ignore
+            compiledWords[name] <- word
+            word
+
+    and compileWord (definition: Definition) : Compiled =
+        let isEntry = definition.name = entryWord
+
+        let emit (items: Emitted list) (b: Building) = { b with emitted = List.rev items @ b.emitted }
+
+        let apply (line: int) (what: string) (effect: Effect) (returnMove: int) (b: Building) =
+            if returnMove < 0 && b.returnDepth + returnMove < 0 then
+                refuse line $"`{what}` takes from the return stack and this word has put nothing there"
+
+            let depth = b.depth - effect.consumes + effect.produces
+
+            { b with
+                depth = depth
+                low = min b.low (b.depth - effect.consumes)
+                peak = max b.peak (max depth (b.depth + effect.peak))
+                returnDepth = b.returnDepth + returnMove
+                returnPeak = max b.returnPeak (b.returnDepth + max effect.returnPeak returnMove) }
+
+        let simple consumes produces = { consumes = consumes; produces = produces; peak = 0; returnPeak = 0 }
+        let fixedWord line what instructions consumes produces = emit (List.map Fixed instructions) >> apply line what (simple consumes produces) 0
+        let fresh (b: Building) = b.labels, { b with labels = b.labels + 1 }
+        let depths (b: Building) = { data = b.depth; returns = b.returnDepth }
+        let at (d: Depths) (b: Building) = { b with depth = d.data; returnDepth = d.returns; alive = true }
+
+        let agree (line: int) (what: string) (expected: Depths) (b: Building) =
+            if b.alive && depths b <> expected then
+                refuse
+                    line
+                    $"{what} in '{definition.name}': the data stack is %d{b.depth - expected.data} cells and the return stack %d{b.returnDepth - expected.returns} cells from where they must be"
+
+        let merge (line: int) (what: string) (other: Depths option) (b: Building) =
+            match other with
+            | Some depths' ->
+                agree line what depths' b
+                at depths' b
+            | None -> b
+
+        let openControl (control: Control) (b: Building) = { b with control = control :: b.control }
+
+        let closeControl (line: int) (word: string) (b: Building) =
+            match b.control with
+            | control :: rest -> control, { b with control = rest }
+            | [] -> refuse line $"`{word}` in '{definition.name}' closes nothing"
+
+        let literalWord (line: int) (text: string) (value: int64) =
+            let instructions, rise = literal cellWidth value
+            emit (List.map Fixed instructions) >> apply line text { consumes = 0; produces = 1; peak = rise; returnPeak = 0 } 0
+
+        let token (b: Building) (item: Token) : Building =
+            let line = item.line
+            let mismatch (word: string) (opener: string) = refuse line $"`{word}` in '{definition.name}' does not close a `{opener}`"
+
+            let openIf (extra: Instruction list) (dropsOnTrue: bool) (dropsOnFalse: bool) (fused: bool) (b: Building) =
+                let label, b = fresh b
+                let b = if fused then fixedWord line item.text (dupInstruction :: extra) 1 2 b else b
+                let b = b |> emit [ BranchTo label ] |> apply line item.text (simple 1 0) 0
+                let falseDepths = { depths b with data = b.depth - (if dropsOnFalse then 1 else 0) }
+                let b = if dropsOnTrue then fixedWord line item.text [ dropInstruction ] 1 0 b else b
+                openControl (IfOpen(label, dropsOnFalse, falseDepths, line)) b
+
+            match item.text with
+            | "if" -> openIf [] false false false b
+            | "?dup if" -> openIf [] false true true b
+            | "?dup 0= if" -> openIf [ computeWith IsZero false false 0 0 ] true false true b
+            | "else" ->
+                match closeControl line "else" b with
+                | IfOpen(falseLabel, falseDrop, falseDepths, opened), b ->
+                    let endLabel, b = fresh b
+                    let trueEnd = if b.alive then Some(depths b) else None
+                    let b = b |> emit [ JumpTo endLabel; Label falseLabel ]
+                    let b = at { falseDepths with data = falseDepths.data + (if falseDrop then 1 else 0) } b
+                    let b = if falseDrop then fixedWord line "else" [ dropInstruction ] 1 0 b else b
+                    openControl (ElseOpen(endLabel, trueEnd, opened)) b
+                | _ -> mismatch "else" "if"
+            | "then" ->
+                match closeControl line "then" b with
+                | IfOpen(falseLabel, false, falseDepths, _), b ->
+                    b |> emit [ Label falseLabel ] |> merge line "the two sides of an `if`" (Some falseDepths)
+                | IfOpen(falseLabel, true, falseDepths, _), b ->
+                    let endLabel, b = fresh b
+                    let trueEnd = if b.alive then Some(depths b) else None
+                    let b = b |> emit [ JumpTo endLabel; Label falseLabel ]
+                    let b = at { falseDepths with data = falseDepths.data + 1 } b
+                    let b = fixedWord line "then" [ dropInstruction ] 1 0 b
+                    b |> emit [ Label endLabel ] |> merge line "the two sides of a `?dup if`" trueEnd
+                | ElseOpen(endLabel, trueEnd, _), b -> b |> emit [ Label endLabel ] |> merge line "the two sides of an `if … else`" trueEnd
+                | _ -> mismatch "then" "if"
+            | "begin" ->
+                let label, b = fresh b
+                b |> emit [ Label label ] |> openControl (BeginOpen(label, depths b, line))
+            | "again" ->
+                match closeControl line "again" b with
+                | BeginOpen(start, entry, _), b ->
+                    agree line "a `begin … again` loop" entry b
+                    { emit [ JumpTo start ] b with alive = false }
+                | _ -> mismatch "again" "begin"
+            | "until" ->
+                match closeControl line "until" b with
+                | BeginOpen(start, entry, _), b ->
+                    let b = b |> emit [ BranchTo start ] |> apply line "until" (simple 1 0) 0
+                    agree line "a `begin … until` loop" entry b
+                    b
+                | _ -> mismatch "until" "begin"
+            | "?dup until" ->
+                match closeControl line "until" b with
+                | BeginOpen(start, entry, _), b ->
+                    let zero, b = fresh b
+                    let leave, b = fresh b
+                    let b = fixedWord line item.text [ dupInstruction ] 1 2 b
+                    let b = b |> emit [ BranchTo zero; JumpTo leave; Label zero ] |> apply line item.text (simple 1 0) 0
+                    let left = depths b
+                    let b = fixedWord line item.text [ dropInstruction ] 1 0 b
+                    agree line "a `begin … ?dup until` loop" entry b
+                    b |> emit [ JumpTo start; Label leave ] |> at left
+                | _ -> mismatch "until" "begin"
+            | "while"
+            | "?dup while" ->
+                match closeControl line "while" b with
+                | BeginOpen(start, entry, opened), b ->
+                    let fused = item.text <> "while"
+                    let exit, b = fresh b
+                    let b = if fused then fixedWord line item.text [ dupInstruction ] 1 2 b else b
+                    let b = b |> emit [ BranchTo exit ] |> apply line item.text (simple 1 0) 0
+                    let exitDepths = { depths b with data = b.depth - (if fused then 1 else 0) }
+                    openControl (WhileOpen(start, exit, entry, fused, exitDepths, opened)) b
+                | _ -> mismatch "while" "begin"
+            | "repeat" ->
+                match closeControl line "repeat" b with
+                | WhileOpen(start, exit, entry, exitDrop, exitDepths, _), b ->
+                    agree line "a `begin … while … repeat` loop" entry b
+                    let b = b |> emit [ JumpTo start; Label exit ]
+
+                    if exitDrop then
+                        at { exitDepths with data = exitDepths.data + 1 } b |> fixedWord line "repeat" [ dropInstruction ] 1 0
+                    else
+                        at exitDepths b
+                | _ -> mismatch "repeat" "while"
+            | "exit" ->
+                if isEntry then refuse line $"'{entryWord}' has nowhere to return to"
+                if b.returnDepth <> 0 then refuse line $"`exit` in '{definition.name}' with %d{b.returnDepth} cells still on the return stack"
+
+                { emit [ Fixed exitInstruction ] b with
+                    exits = (if b.alive then depths b :: b.exits else b.exits)
+                    alive = false }
+            | "@" -> b |> emit [ operationIndex line $"`@` reads the '{dataWindow}' window, which core kind '{kind.name}' does not have" ((=) (Exchange(dataWindow, 1))) ] |> apply line "@" (simple 1 1) 0
+            | "!" ->
+                b
+                |> emit [ operationIndex line $"`!` writes the '{dataWindow}' window, which core kind '{kind.name}' does not have" ((=) (WriteWord dataWindow)); Fixed dropInstruction ]
+                |> apply line "!" (simple 2 0) 0
+            | text when text.EndsWith " in" ->
+                let port = text.Substring(0, text.Length - 3)
+
+                (b, [ 0 .. (streamFields kind port).Length - 1 ])
+                ||> List.fold (fun b field ->
+                    b
+                    |> emit [ operationIndex line text (function TakeField(p, f, _) -> p = port && f = field | _ -> false) ]
+                    |> apply line text (simple 0 1) 0)
+            | text when text.EndsWith " out" ->
+                let port = text.Substring(0, text.Length - 4)
+                let fields = (streamFields kind port).Length
+
+                let puts =
+                    [ for field in fields - 1 .. -1 .. 1 -> operationIndex line text ((=) (PutField(port, field))) ]
+
+                b |> emit (puts @ [ operationIndex line text ((=) (Offer port)) ]) |> apply line text (simple fields 0) 0
+            | text ->
+                let socket (name: string) =
+                    match findPort kind name with
+                    | Some(Socket(_, operands, _)) ->
+                        Some(emit [ operationIndex line text ((=) (Exchange(name, operands.Length))) ] >> apply line text (simple operands.Length 1) 0)
+                    | _ -> None
+
+                let window (suffix: string) (access: WindowAccess) (pick: string -> ExternalOperation) (consumes: int) (after: Emitted list) =
+                    if text.EndsWith suffix then
+                        let name = text.Substring(0, text.Length - 1)
+
+                        match findPort kind name with
+                        | Some(Window(_, _, _, has)) ->
+                            if has = access then
+                                refuse line $"`{text}`: window '{name}' is declared without that side"
+
+                            Some(emit (operationIndex line text ((=) (pick name)) :: after) >> apply line text (simple consumes (consumes - 1 - after.Length)) 0)
+                        | _ -> None
+                    else
+                        None
+
+                let resolved =
+                    [ fun () ->
+                          definitions
+                          |> Map.tryFind text
+                          |> Option.map (fun _ ->
+                              fun (b: Building) ->
+                                  let word = compiled line text
+                                  let called = { word.effect with returnPeak = word.effect.returnPeak + 1 }
+                                  { (b |> emit [ CallWord text ] |> apply line text called 0) with calls = text :: b.calls })
+                      fun () ->
+                          primitives
+                          |> Map.tryFind text
+                          |> Option.map (fun (instruction, consumes, produces, returnMove) ->
+                              emit [ Fixed instruction ] >> apply line text (simple consumes produces) returnMove)
+                      fun () -> Map.tryFind text constants |> Option.orElse (Map.tryFind text variables) |> Option.map (fun value -> literalWord line text value)
+                      fun () -> socket text
+                      fun () -> socketWords |> Map.tryFind text |> Option.bind socket
+                      fun () -> window "@" WriteOnly (fun name -> Exchange(name, 1)) 1 []
+                      fun () -> window "!" ReadOnly WriteWord 2 [ Fixed dropInstruction ]
+                      fun () -> parseNumber text |> Option.map (literalWord line text) ]
+                    |> List.tryPick (fun attempt -> attempt ())
+
+                match resolved with
+                | Some build -> build b
+                | None ->
+                    match Map.tryFind text socketWords with
+                    | Some needed -> refuse line $"`{text}` needs a socket called '{needed}', which core kind '{kind.name}' does not declare"
+                    | None -> refuse line $"'{text}' is not a word, a number or a port of core kind '{kind.name}'"
+
+        let built =
+            (fuse kind definition.body)
+            |> List.fold
+                token
+                { emitted = []
+                  depth = 0
+                  returnDepth = 0
+                  alive = true
+                  low = 0
+                  peak = 0
+                  returnPeak = 0
+                  control = []
+                  labels = 0
+                  exits = []
+                  calls = [] }
+
+        match built.control with
+        | (IfOpen(_, _, _, line) | ElseOpen(_, _, line)) :: _ -> refuse line $"an `if` in '{definition.name}' has no `then`"
+        | (BeginOpen(_, _, line) | WhileOpen(_, _, _, _, _, line)) :: _ -> refuse line $"a `begin` in '{definition.name}' is not closed"
+        | [] -> ()
+
+        let final =
+            match (if built.alive then [ { data = built.depth; returns = built.returnDepth } ] else []) @ built.exits with
+            | [] -> None
+            | first :: rest ->
+                if rest |> List.exists ((<>) first) then
+                    refuse definition.line $"'{definition.name}' leaves a different number of cells depending on which way it returns"
+
+                if first.returns <> 0 then
+                    refuse definition.line $"'{definition.name}' returns with %d{first.returns} cells of its own still on the return stack"
+
+                Some first.data
+
+        let consumes = -built.low
+        let produces = consumes + Option.defaultValue 0 final
+
+        match definition.declared, final with
+        | Some(declaredIn, declaredOut), Some _ ->
+            if declaredIn - declaredOut <> consumes - produces || declaredIn < consumes then
+                refuse
+                    definition.line
+                    $"'{definition.name}' says ( %d{declaredIn} in -- %d{declaredOut} out ) and its body takes %d{consumes} and leaves %d{produces}"
+        | _ -> ()
+
+        let emitted =
+            let body = List.rev built.emitted
+
+            if isEntry then
+                if consumes > 0 then
+                    refuse definition.line $"'{entryWord}' takes %d{consumes} cells from an empty stack"
+
+                body @ [ Label built.labels; JumpTo built.labels ]
+            elif not built.alive then
+                body
+            else
+                match List.tryLast body with
+                | Some(Fixed(Compute c)) when c.returnMove = 0 && not c.writeReturn && not c.returns ->
+                    List.take (body.Length - 1) body @ [ Fixed(Compute { c with returns = true; returnMove = -1 }) ]
+                | Some(Fixed(External e)) when not e.returns -> List.take (body.Length - 1) body @ [ Fixed(External { e with returns = true }) ]
+                | Some(CallWord name) -> List.take (body.Length - 1) body @ [ JumpWord name ]
+                | _ -> body @ [ Fixed exitInstruction ]
+
+        { emitted = emitted
+          effect =
+            { consumes = consumes
+              produces = produces
+              peak = built.peak
+              returnPeak = built.returnPeak }
+          calls = List.rev built.calls |> List.distinct }
+
+    if not (Map.containsKey entryWord definitions) then
+        raise (ForthError $"a program needs a word called '{entryWord}', where a core starts")
+
+    let entry = compiled 0 entryWord
+
+    let order =
+        let rec reach (seen: string list) (name: string) =
+            if List.contains name seen then seen else compiledWords[name].calls |> List.fold reach (seen @ [ name ])
+
+        reach [] entryWord
+
+    let sizeOf (word: Compiled) = word.emitted |> List.sumBy (function Label _ -> 0 | _ -> 1)
+
+    let starts =
+        order |> List.scan (fun address name -> address + sizeOf compiledWords[name]) 0 |> List.zip (order @ [ "" ]) |> List.take order.Length |> Map.ofList
+
+    let instructions =
+        [| for name in order do
+               let word = compiledWords[name]
+
+               let labels =
+                   ((starts[name], Map.empty), word.emitted)
+                   ||> List.fold (fun (address, labels) item ->
+                       match item with
+                       | Label label -> address, Map.add label address labels
+                       | _ -> address + 1, labels)
+                   |> snd
+
+               for item in word.emitted do
+                   match item with
+                   | Fixed instruction -> yield instruction
+                   | JumpTo label -> yield Jump labels[label]
+                   | BranchTo label -> yield Branch labels[label]
+                   | CallWord callee -> yield Call starts[callee]
+                   | JumpWord callee -> yield Jump starts[callee]
+                   | Label _ -> () |]
+
+    if instructions.Length > (1 <<< addressWidth) then
+        raise (ForthError $"the program is %d{instructions.Length} instructions and a core holds %d{1 <<< addressWidth}")
+
+    { instructions = instructions
+      dataDepth = max 1 entry.effect.peak
+      returnDepth = max 1 entry.effect.returnPeak
+      words = [ for name in order -> name, starts[name] ] }

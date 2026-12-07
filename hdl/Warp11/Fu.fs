@@ -55,6 +55,24 @@ let multiplier (a: NumberFormat) (b: NumberFormat) : Fu<Expr * Expr, Expr> =
         (pins1 ("product", Warp11.Number.productFormat a b))
         (fun (x, y) -> mul x y)
 
+/// A multiply that wraps: both operands and the product at one format, the
+/// product's low bits kept and the rest dropped where the multiply is, which
+/// is what lets a synthesiser leave out the blocks that would have made
+/// them. The low bits are the same whether the operands are read signed or
+/// unsigned, so the format's reading labels the product and changes no bit.
+let multiplierWrapping (format: NumberFormat) : Fu<Expr * Expr, Expr> =
+    let bits = format.totalWidth
+
+    fu
+        $"multiply_wrapping_%d{bits}"
+        (pins2 ("a", format) ("b", format))
+        (pins1 ("product", format))
+        (fun (x, y) ->
+            let whole = wire ((current ()).FreshName "multiply_wrapping_whole") (2 * bits)
+            mul (asUInt x) (asUInt y) ==> whole
+            let low = slice (bits - 1) 0 whole
+            if format.signed then asSInt low else low)
+
 /// A sequential unit with no controls, one copy.
 let fuSequential (name: string) (operands: Layout<'a>) (results: Layout<'r>) (law: string -> Stream<'a> -> Stream<'r>) : Fu<'a, 'r> =
     { name = name

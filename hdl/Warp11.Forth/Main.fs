@@ -1,0 +1,194 @@
+/// The living checks: the encoding, the compiler's refusals, each program
+/// against what it must compute on the twin alone, and the layer beside
+/// the twin at every completed instruction.
+module Warp11.Forth.Main
+
+open Warp11
+open Warp11.Forth.Instructions
+open Warp11.Forth.Ports
+open Warp11.Forth.Twin
+open Warp11.Forth.Compiler
+open Warp11.Forth.Bench
+open Warp11.Forth.Programs
+open Warp11.Forth.Cases
+
+let private check (name: string) (run: unit -> string option) : bool =
+    let outcome =
+        try
+            run ()
+        with
+        | ForthError message -> Some $"refused: {message}"
+        | StackFault message -> Some $"stack fault: {message}"
+        | Failure message -> Some $"failed: {message}"
+
+    match outcome with
+    | None ->
+        printfn $"  ok    {name}"
+        true
+    | Some problem ->
+        printfn $"  FAIL  {name}\n        {problem}"
+        false
+
+let private encodingRoundTrips () =
+    let moves = [ -1; 0; 1 ]
+    let flags = [ false; true ]
+
+    let every =
+        [ for value in [ 0; 1; 0x7FFF ] -> Literal value
+          for address in [ 0; 1; 0x1FFF ] do
+              yield Jump address
+              yield Branch address
+              yield Call address
+          for operation in operations do
+              for returns in flags do
+                  for writeNext in flags do
+                      for writeReturn in flags do
+                          for dataMove in moves do
+                              for returnMove in moves ->
+                                  Compute
+                                      { operation = operation
+                                        returns = returns
+                                        writeNext = writeNext
+                                        writeReturn = writeReturn
+                                        dataMove = dataMove
+                                        returnMove = returnMove }
+          for index in [ 0; 1; 255 ] do
+              for returns in flags do
+                  for takesResult in flags do
+                      for dataMove in moves ->
+                          External
+                              { index = index
+                                returns = returns
+                                takesResult = takesResult
+                                dataMove = dataMove } ]
+
+    every
+    |> List.tryPick (fun instruction ->
+        let word = encode instruction
+
+        if word < 0 || word > 0xFFFF then Some $"%A{instruction} encodes outside 16 bits"
+        elif decode word <> Some instruction then Some $"%A{instruction} encodes to 0x%04x{word}, which decodes to %A{decode word}"
+        else None)
+
+/// A program the compiler must refuse, and a phrase its refusal must carry.
+let private refusals =
+    let plain = operationsKind 16
+
+    [ "a stack comment whose counts are wrong", plain, ": twice ( n -- n n n ) dup ; : main begin 1 twice 2drop again ;", "says"
+      "an `if` whose sides leave different depths", plain, ": main begin 1 if 2 then again ;", "two sides"
+      "a bare `?dup`", plain, ": main begin 1 ?dup drop again ;", "?dup"
+      "a loop that does not leave the stack as it found it", plain, ": main begin 1 again ;", "loop"
+      "a port the core kind does not have", plain, ": main begin missing in again ;", "not a word"
+      "a stream used without its direction", plain, ": main begin pair drop again ;", "stream in"
+      "`*` with no multiply socket", plain, ": main begin 2 3 * drop again ;", "socket"
+      "a variable with no data window", plain, "variable x : main begin x drop again ;", "window"
+      "recursion", plain, ": down ( n -- ) 1- down ; : main begin 3 down again ;", "recursion"
+      "an entry word that takes cells", plain, ": main drop ;", "empty stack"
+      "a word that returns with its own cells on the return stack", plain, ": keep ( n -- ) >r ; : main begin 1 keep again ;", "return stack"
+      "a program with no entry word", plain, ": other ( -- ) ;", "main" ]
+
+let private refuses (kind: ForthKind) (source: string) (phrase: string) () =
+    try
+        compile kind source |> ignore
+        Some "it compiled"
+    with ForthError message ->
+        if message.Contains phrase then None else Some $"refused for another reason: {message}"
+
+let private limit = 2_000_000
+
+let private finishedAt (case: Case) (bench: Bench) = (bench.Delivered case.output).Length >= case.expected.Length
+
+let private twinComputes (case: Case) (manner: Manner) () =
+    let twin = twinOf case.kind (compile case.kind case.source)
+    let bench = Bench(case.kind, manner, case.feeds, case.served)
+    runTwin twin bench limit (finishedAt case) |> ignore
+    firstDifference case.expected (bench.Delivered case.output)
+
+/// The deepest each stack got in a run of the twin, against what the
+/// compiler derived.
+let private depthsHold (case: Case) () =
+    let program = compile case.kind case.source
+    let twin = twinOf case.kind program
+    let bench = Bench(case.kind, Prompt, case.feeds, case.served)
+
+    let rec go (state: TwinState) (deepest: int * int) (cycle: int) =
+        if finishedAt case bench || cycle >= limit then
+            deepest
+        else
+            bench.Prepare()
+            let drive = Twin.drive twin state
+            let answer = bench.Answer drive
+
+            let answer =
+                match drive, program.instructions[state.pc] with
+                | Taking(port, _), External e when answer.complete ->
+                    match twin.operations[e.index] with
+                    | TakeField(_, field, _) -> { answer with result = bench.Field(port, field) }
+                    | _ -> answer
+                | _ -> answer
+
+            bench.Commit(drive, answer)
+            let state = step twin state answer
+            go state (max (fst deepest) state.dataPointer, max (snd deepest) state.returnPointer) (cycle + 1)
+
+    let data, returns = go (start twin) (0, 0) 0
+
+    if data <> program.dataDepth || returns <> program.returnDepth then
+        Some $"derived %d{program.dataDepth} data and %d{program.returnDepth} return cells; the run reached %d{data} and %d{returns}"
+    else
+        None
+
+let private checks () =
+    [ yield check "every instruction encodes to 16 bits and decodes to itself" encodingRoundTrips
+
+      for label, kind, source, phrase in refusals do
+          yield check $"refused: {label}" (refuses kind source phrase)
+
+      for case in cases do
+          yield check $"{case.label}: the twin computes it" (twinComputes case Prompt)
+          yield check $"{case.label}: the twin computes it through stalls" (twinComputes case (Stalling 3))
+          yield check $"{case.label}: derived stack depths are the depths reached" (depthsHold case)
+
+      for label, run in LayerChecks.checks do
+          yield check label run ]
+
+let private report () =
+    for case in cases do
+        let program = compile case.kind case.source
+        let twin = twinOf case.kind program
+        let bench = Bench(case.kind, Prompt, case.feeds, case.served)
+        let run = runTwin twin bench limit (finishedAt case)
+
+        printfn
+            $"  {case.label}: %d{program.instructions.Length} instructions, data stack %d{program.dataDepth}, return stack %d{program.returnDepth}, %d{run.cycles} cycles for %d{case.expected.Length} beats"
+
+[<EntryPoint>]
+let main argv =
+    match List.ofArray argv with
+    | [ "emit"; directory ] ->
+        System.IO.Directory.CreateDirectory directory |> ignore
+
+        for name, design in LayerChecks.designs () do
+            System.IO.File.WriteAllText(System.IO.Path.Combine(directory, $"{name}.v"), emitDesign design + "\n")
+
+        0
+    | [ "emit-layer"; directory; slots ] ->
+        System.IO.Directory.CreateDirectory directory |> ignore
+        let design = (LayerChecks.measured (Layer.ForthBuild.allBlock (int slots))).def
+        System.IO.File.WriteAllText(System.IO.Path.Combine(directory, "ForthLayerMeasured.v"), emitDesign design + "\n")
+        0
+    | [ "emit-parent"; directory; slots ] ->
+        System.IO.Directory.CreateDirectory directory |> ignore
+        let design = (LayerChecks.squaresInParent (Layer.ForthBuild.allBlock (int slots))).def
+        System.IO.File.WriteAllText(System.IO.Path.Combine(directory, "ForthSquaresInParent.v"), emitDesign design + "\n")
+        0
+    | _ ->
+        printfn "Warp 11 Forth: the living checks"
+        let results = checks ()
+        printfn ""
+        report ()
+        LayerChecks.report ()
+        let failed = results |> List.filter not |> List.length
+        printfn ""
+        printfn $"%d{results.Length - failed} of %d{results.Length} checks hold"
+        if failed = 0 then 0 else 1

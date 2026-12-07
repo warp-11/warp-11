@@ -158,6 +158,10 @@ let catalog =
           |> poking [ "env", 1UL <<< (sampleWidth - 4) ]
           entry "Gain apply (log gain to a sample)" (nameof gainApplyStage) (fun () -> gainApplyStage.def)
           |> poking [ "sample", 1UL <<< (sampleWidth - 4) ]
+          entry "Multiply, wrapping (low bits, either reading)" (nameof multiplyWrapping) (fun () -> multiplyWrapping.def)
+          |> poking
+              [ "unsigned_in_valid", 1UL; "unsigned_in_a", 0xFFFFFFUL; "unsigned_in_b", 3UL; "unsigned_out_ready", 1UL
+                "signed_in_valid", 1UL; "signed_in_a", 0xFFFFFFUL; "signed_in_b", 3UL; "signed_out_ready", 1UL ]
           entry "Band compressor (table law)" (nameof bandTableStage) (fun () -> bandTableStage.def)
           |> poking [ "advance", 1UL; "attack", 0x7000UL; "releaseRate", 0x7000UL; "band", 1UL <<< (sampleWidth - 4) ]
           entry "Multiband compressor (spatial)" (nameof multibandStage) (fun () -> multibandStage.def)

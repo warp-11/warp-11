@@ -1095,7 +1095,10 @@ twice, did not place.
 **Since then, sharing is the parent's decision and the module does not
 change.** A module that needs a multiply declares a **socket** — the operands
 out, the product back; `Fu.fu` wraps any combinational function as one,
-`Fu.multiplier` the multiply — and whoever instantiates it serves the socket: with
+`Fu.multiplier` the multiply with its whole product, `Fu.multiplierWrapping`
+the multiply that keeps the product's low bits at the operands' width (the
+same bits read signed or unsigned, and at 24 and 32 bits fewer DSP blocks
+than the whole product: 1 for 2 and 3 for 4 on a KV260) — and whoever instantiates it serves the socket: with
 a multiplier of its own (`Fu.inPlace`, whose emitted Verilog is byte-identical to the inline multiply), or as one client of a shared copy
 (`Fu.sharingWith arbitration unit name`), the arbitration the same record a
 merge takes. The stereo gain's two channels on one multiplier, and a

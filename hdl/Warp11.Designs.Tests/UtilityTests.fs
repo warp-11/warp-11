@@ -249,6 +249,40 @@ let private valueTests =
                   Expect.equal (sim.Peek "outC") c "Field C should round-trip"
                   Expect.equal (sim.Peek "outD") d "Field D should round-trip" ]
 
+let private wrappingTests =
+    let mask = (1UL <<< wrappingWidth) - 1UL
+    let top = 1UL <<< (wrappingWidth - 1)
+    let edges = [ 0UL; 1UL; 2UL; top - 1UL; top; top + 1UL; mask - 1UL; mask ]
+    let random = System.Random 20261206
+    let drawn = [ for _ in 1..400 -> uint64 (random.NextInt64(0L, int64 mask + 1L)), uint64 (random.NextInt64(0L, int64 mask + 1L)) ]
+    let pairs = [ for a in edges do for b in edges -> a, b ] @ drawn
+
+    let through (reading: string) (stallEvery: int) =
+        let format = if reading = "signed" then signedInt wrappingWidth else unsignedInt wrappingWidth
+        let sim = Sim multiplyWrapping.def
+
+        pairs
+        |> Seq.map (fun (a, b) -> [ a; b ])
+        |> streamThroughWith
+            sim
+            (streamPins $"{reading}_in" (pins2 ("a", format) ("b", format)))
+            (streamPins $"{reading}_out" (pins1 ("product", format)))
+            stallEvery
+            100
+        |> Seq.map List.head
+        |> List.ofSeq
+
+    testList
+        "Wrapping multiply"
+        [ testCase "the product's low bits, the same read signed or unsigned" <| fun _ ->
+              let expected = [ for a, b in pairs -> (a * b) &&& mask ]
+
+              for stallEvery in [ 0; 3 ] do
+                  let unsigned = through "unsigned" stallEvery
+                  let signed = through "signed" stallEvery
+                  Expect.sequenceEqual unsigned expected $"Unsigned operands should leave the low %d{wrappingWidth} bits of the product (stall every %d{stallEvery})"
+                  Expect.sequenceEqual signed unsigned $"Signed operands should leave the bits unsigned ones do (stall every %d{stallEvery})" ]
+
 let tests =
     testList
         "Utility primitives"
@@ -258,4 +292,5 @@ let tests =
           counterTests
           bitShapeTests
           dividerTests
-          valueTests ]
+          valueTests
+          wrappingTests ]

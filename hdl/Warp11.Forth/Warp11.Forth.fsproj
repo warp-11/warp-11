@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net10.0</TargetFramework>
+        <WarningsAsErrors>FS0025</WarningsAsErrors>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Compile Include="Instructions.fs"/>
+        <Compile Include="Ports.fs"/>
+        <Compile Include="Twin.fs"/>
+        <Compile Include="Compiler.fs"/>
+        <Compile Include="Bench.fs"/>
+        <Compile Include="Layer.fs"/>
+        <Compile Include="LayerBench.fs"/>
+        <Compile Include="Programs.fs"/>
+        <Compile Include="Cases.fs"/>
+        <Compile Include="LayerChecks.fs"/>
+        <Compile Include="Main.fs"/>
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="../Warp11/Warp11.fsproj"/>
+    </ItemGroup>
+
+</Project>

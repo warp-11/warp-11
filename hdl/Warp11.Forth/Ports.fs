@@ -1,0 +1,181 @@
+/// What a core kind can reach, declared by name — and the numbered list of
+/// external operations that declaration becomes, the same list for the
+/// compiler, the twin and the hardware.
+module Warp11.Forth.Ports
+
+open Warp11
+open Warp11.Forth.Instructions
+
+/// Which way a window is used. A side nobody uses costs nothing, because it
+/// is not on the core's boundary.
+type WindowAccess =
+    | ReadOnly
+    | WriteOnly
+    | ReadWrite
+
+type ForthPort =
+    /// A stream the core takes beats from, a cell a field.
+    | StreamIn of name: string * fields: (string * NumberFormat) list
+    /// A stream the core offers beats on.
+    | StreamOut of name: string * fields: (string * NumberFormat) list
+    /// An operation the core needs and the parent serves: one or two
+    /// operands out, one result back.
+    | Socket of name: string * operands: (string * NumberFormat) list * result: (string * NumberFormat)
+    /// Memory addressed by index, `{name}@` and `{name}!` in a program.
+    | Window of name: string * words: int * word: NumberFormat * access: WindowAccess
+
+/// The window a program's `variable`s live in, and what plain `@` and `!`
+/// reach.
+let dataWindow = "data"
+
+let portName (port: ForthPort) =
+    match port with
+    | StreamIn(name, _)
+    | StreamOut(name, _)
+    | Socket(name, _, _)
+    | Window(name, _, _, _) -> name
+
+/// A core kind: its cell, and what it can reach. With a program, a core.
+type ForthKind =
+    { name: string
+      cellWidth: int
+      ports: ForthPort list }
+
+/// One thing an external instruction can ask for.
+type ExternalOperation =
+    /// A field of the beat a stream in is offering, pushed. `consumes` on
+    /// the last field, which takes the beat.
+    | TakeField of port: string * field: int * consumes: bool
+    /// The top popped into a stream out's register for that field.
+    | PutField of port: string * field: int
+    /// A stream out offered: the top is its first field, the registers the
+    /// rest.
+    | Offer of port: string
+    /// Operands out, a result back: a socket, or a window read.
+    | Exchange of port: string * operands: int
+    /// `(index, word)` from the top two cells into a window.
+    | WriteWord of port: string
+
+/// How wide an index over `words` entries is.
+let indexWidthOf (words: int) = bitsToHold words
+
+let private checkKind (kind: ForthKind) =
+    if kind.cellWidth < instructionWidth || kind.cellWidth > 64 then
+        failwith $"core kind '{kind.name}': a cell is %d{kind.cellWidth} bits; it must be 16 to 64"
+
+    let names = kind.ports |> List.map portName
+
+    for name in names |> List.countBy id |> List.filter (fun (_, n) -> n > 1) |> List.map fst do
+        failwith $"core kind '{kind.name}' declares '{name}' more than once"
+
+    let checkField (port: string) (field: string, format: NumberFormat) =
+        if format.totalWidth > kind.cellWidth then
+            failwith
+                $"core kind '{kind.name}': field '{field}' of '{port}' is %d{format.totalWidth} bits and a cell is %d{kind.cellWidth} — widen this kind's cell, or split the field where the port is declared"
+
+    for port in kind.ports do
+        match port with
+        | StreamIn(name, fields)
+        | StreamOut(name, fields) ->
+            if List.isEmpty fields then
+                failwith $"core kind '{kind.name}': stream '{name}' has no fields"
+
+            fields |> List.iter (checkField name)
+        | Socket(name, operands, result) ->
+            if operands.Length < 1 || operands.Length > 2 then
+                failwith
+                    $"core kind '{kind.name}': socket '{name}' has %d{operands.Length} operands; a socket instruction carries one or two"
+
+            operands |> List.iter (checkField name)
+            checkField name result
+        | Window(name, words, word, _) ->
+            if words < 1 then failwith $"core kind '{kind.name}': window '{name}' has no words"
+            checkField name ("word", word)
+
+            if indexWidthOf words > kind.cellWidth then
+                failwith $"core kind '{kind.name}': window '{name}' has more words than a cell can index"
+
+/// The external operations of a core kind, in the order their index counts.
+let externalOperations (kind: ForthKind) : ExternalOperation list =
+    checkKind kind
+
+    let operations =
+        [ for port in kind.ports do
+              match port with
+              | StreamIn(name, fields) ->
+                  for position in 0 .. fields.Length - 1 do
+                      yield TakeField(name, position, position = fields.Length - 1)
+              | StreamOut(name, fields) ->
+                  for position in 1 .. fields.Length - 1 do
+                      yield PutField(name, position)
+
+                  yield Offer name
+              | Socket(name, operands, _) -> yield Exchange(name, operands.Length)
+              | Window(name, _, _, access) ->
+                  if access <> WriteOnly then
+                      yield Exchange(name, 1)
+
+                  if access <> ReadOnly then
+                      yield WriteWord name ]
+
+    if operations.Length > (1 <<< externalIndexWidth) then
+        failwith
+            $"core kind '{kind.name}' has %d{operations.Length} external operations; an instruction can name %d{1 <<< externalIndexWidth}"
+
+    operations
+
+/// The instruction that asks for operation `index`, whose shape fixes how
+/// the data stack moves.
+let externalInstruction (index: int) (operation: ExternalOperation) : External =
+    let shaped takesResult dataMove =
+        { index = index
+          returns = false
+          takesResult = takesResult
+          dataMove = dataMove }
+
+    match operation with
+    | TakeField _ -> shaped true 1
+    | PutField _
+    | Offer _
+    | WriteWord _ -> shaped false -1
+    | Exchange(_, 2) -> shaped true -1
+    | Exchange _ -> shaped true 0
+
+let findPort (kind: ForthKind) (name: string) =
+    kind.ports |> List.tryFind (fun port -> portName port = name)
+
+/// A field's bits as a cell: extended by the format's sign coming in.
+let cellOfField (cellWidth: int) (format: NumberFormat) (bits: uint64) =
+    let narrow = bits &&& cellMask format.totalWidth
+
+    if format.signed && format.totalWidth < 64 && (narrow >>> (format.totalWidth - 1)) = 1UL then
+        (narrow ||| ~~~(cellMask format.totalWidth)) &&& cellMask cellWidth
+    else
+        narrow
+
+/// A cell's bits as a field: the low bits.
+let fieldOfCell (format: NumberFormat) (cell: uint64) = cell &&& cellMask format.totalWidth
+
+/// What a socket or a window read sends and gets back, as formats.
+let exchangeFormats (kind: ForthKind) (port: string) : NumberFormat list * NumberFormat =
+    match findPort kind port with
+    | Some(Socket(_, operands, result)) -> List.map snd operands, snd result
+    | Some(Window(_, words, word, _)) -> [ unsignedInt (indexWidthOf words) ], word
+    | _ -> failwith $"core kind '{kind.name}' has no socket or window called '{port}'"
+
+let streamFields (kind: ForthKind) (port: string) : (string * NumberFormat) list =
+    match findPort kind port with
+    | Some(StreamIn(_, fields))
+    | Some(StreamOut(_, fields)) -> fields
+    | _ -> failwith $"core kind '{kind.name}' has no stream called '{port}'"
+
+/// A compiled program for one core kind, and what the compiler derived
+/// from it.
+type ForthProgram =
+    { instructions: Instruction[]
+      /// The most cells the data stack ever holds.
+      dataDepth: int
+      /// The most cells the return stack ever holds.
+      returnDepth: int
+      /// Where each compiled word starts.
+      words: (string * int) list }

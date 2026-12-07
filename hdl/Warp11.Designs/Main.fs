@@ -117,6 +117,7 @@ let private diffDesignsAtDefault () =
       audioOps.def
       audioChain.def
       audioGainChannelInPlace.def
+      multiplyWrapping.def
       eachChannelUneven.def
       connectionWire.def
       connectionForward.def

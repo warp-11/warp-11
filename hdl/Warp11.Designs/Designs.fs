@@ -2719,6 +2719,31 @@ let audioGainChannelInPlace =
             |> audioGainChannel "AudioGainChannel" "gain" multiply volume mute
             |> streamSink outPorts)
 
+/// The operands and product of `multiplyWrapping`, read each way.
+let wrappingWidth = 24
+
+let private wrappingPair (format: NumberFormat) = pins2 ("a", format) ("b", format)
+let private wrappingProduct (format: NumberFormat) = pins1 ("product", format)
+
+/// Two multiplies that wrap, one over unsigned operands and one over
+/// signed, each keeping the low bits of its product. The same pairs through
+/// both leave the same bits, which is the property that lets one unit serve
+/// either reading.
+let multiplyWrapping =
+    let unsigned = unsignedInt wrappingWidth
+    let signed = signedInt wrappingWidth
+
+    defModule
+        "MultiplyWrapping"
+        (fun p ->
+            (streamInputPortsAs p "unsigned_in" (wrappingPair unsigned),
+             streamOutputPortsAs p "unsigned_out" (wrappingProduct unsigned),
+             streamInputPortsAs p "signed_in" (wrappingPair signed),
+             streamOutputPortsAs p "signed_out" (wrappingProduct signed)))
+        (fun (unsignedIn, unsignedOut, signedIn, signedOut) ->
+            streamSource unsignedIn |> Fu.inPlace (Fu.multiplierWrapping unsigned) |> streamSink unsignedOut
+            streamSource signedIn |> Fu.inPlace (Fu.multiplierWrapping signed) |> streamSink signedOut)
+
 /// The stereo gain, each channel's multiply served by the caller in place:
 /// two multipliers, the stage as it has always been.
 let audioGainInPlace =

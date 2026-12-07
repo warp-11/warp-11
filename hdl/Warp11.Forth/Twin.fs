@@ -1,0 +1,192 @@
+/// One core as a plain function: the state, the instruction at `pc` and
+/// what the outside answered, to the next state. Written from
+/// `notes/FORTH_INSTRUCTIONS.md` and never from `Core.fs`.
+module Warp11.Forth.Twin
+
+open Warp11
+open Warp11.Forth.Instructions
+open Warp11.Forth.Ports
+
+type TwinState =
+    { top: uint64
+      dataStack: uint64[]
+      dataPointer: int
+      returnStack: uint64[]
+      returnPointer: int
+      pc: int
+      /// An exchange's request has been accepted and its result is awaited.
+      issued: bool
+      /// A stream out's fields put so far, by port and field.
+      held: Map<string * int, uint64> }
+
+/// What a core puts on its ports in one cycle.
+type Drive =
+    | Quiet
+    /// Waiting on a stream in; `consumes` is its ready.
+    | Taking of port: string * consumes: bool
+    /// A stream out, valid, with every field.
+    | Offering of port: string * fields: uint64 list
+    /// A socket or window read: the operands, whether the request is still
+    /// being offered, and a result always welcome.
+    | Asking of port: string * operands: uint64 list * requesting: bool
+    | Writing of port: string * index: uint64 * word: uint64
+
+/// What the outside did about a `Drive` in the same cycle.
+type Answer =
+    { /// The operation is done this cycle.
+      complete: bool
+      /// An exchange's request was accepted this cycle.
+      accepted: bool
+      /// The field taken, or the exchange's result, as the port's own bits.
+      result: uint64 }
+
+let quietAnswer = { complete = true; accepted = false; result = 0UL }
+
+/// A stack fault: something the compiler's derived depths say cannot happen.
+exception StackFault of string
+
+type Twin =
+    { kind: ForthKind
+      operations: ExternalOperation[]
+      program: ForthProgram }
+
+let twinOf (kind: ForthKind) (program: ForthProgram) : Twin =
+    { kind = kind
+      operations = Array.ofList (externalOperations kind)
+      program = program }
+
+/// Words in a stack's memory: its depth and the unused slot zero.
+let stackWords (depth: int) = 1 <<< bitsToHold (depth + 1)
+
+let start (twin: Twin) : TwinState =
+    { top = 0UL
+      dataStack = Array.zeroCreate (stackWords twin.program.dataDepth)
+      dataPointer = 0
+      returnStack = Array.zeroCreate (stackWords twin.program.returnDepth)
+      returnPointer = 0
+      pc = 0
+      issued = false
+      held = Map.empty }
+
+let private instructionAt (twin: Twin) (state: TwinState) =
+    if state.pc >= twin.program.instructions.Length then
+        raise (StackFault $"pc %d{state.pc} is past the program's %d{twin.program.instructions.Length} instructions")
+
+    twin.program.instructions[state.pc]
+
+let private operationAt (twin: Twin) (index: int) =
+    if index >= twin.operations.Length then
+        failwith $"core kind '{twin.kind.name}' has no external operation %d{index}"
+
+    twin.operations[index]
+
+let drive (twin: Twin) (state: TwinState) : Drive =
+    let next = state.dataStack[state.dataPointer]
+
+    match instructionAt twin state with
+    | External e ->
+        match operationAt twin e.index with
+        | TakeField(port, _, consumes) -> Taking(port, consumes)
+        | PutField _ -> Quiet
+        | Offer port ->
+            let fields = streamFields twin.kind port
+
+            Offering(
+                port,
+                [ for field, (_, format) in List.indexed fields ->
+                      if field = 0 then
+                          fieldOfCell format state.top
+                      else
+                          state.held |> Map.tryFind (port, field) |> Option.defaultValue 0UL ]
+            )
+        | Exchange(port, operands) ->
+            let formats, _ = exchangeFormats twin.kind port
+            let cells = if operands = 2 then [ next; state.top ] else [ state.top ]
+            Asking(port, List.map2 fieldOfCell formats cells, not state.issued)
+        | WriteWord port ->
+            match findPort twin.kind port with
+            | Some(Window(_, words, word, _)) ->
+                Writing(port, state.top &&& cellMask (indexWidthOf words), fieldOfCell word next)
+            | _ -> failwith $"'{port}' is not a window"
+    | _ -> Quiet
+
+/// One cycle.
+let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
+    let cellWidth = twin.kind.cellWidth
+    let next = state.dataStack[state.dataPointer]
+    let returnTop = state.returnStack[state.returnPointer]
+    let returnAddress = int (returnTop &&& cellMask addressWidth)
+
+    let moved (what: string) (depth: int) (pointer: int) (move: int) =
+        let target = pointer + move
+
+        if target < 0 || target > depth then
+            raise (StackFault $"the {what} stack moves to %d{target} at pc %d{state.pc}; its depth is %d{depth}")
+
+        target
+
+    let advance newTop dataMove writeNext returnMove (returnWrite: uint64 option) newPc =
+        let dataPointer = moved "data" twin.program.dataDepth state.dataPointer dataMove
+        let returnPointer = moved "return" twin.program.returnDepth state.returnPointer returnMove
+
+        let dataStack =
+            if writeNext then
+                let stack = Array.copy state.dataStack
+                stack[dataPointer] <- state.top
+                stack
+            else
+                state.dataStack
+
+        let returnStack =
+            match returnWrite with
+            | Some cell ->
+                let stack = Array.copy state.returnStack
+                stack[returnPointer] <- cell
+                stack
+            | None -> state.returnStack
+
+        { state with
+            top = newTop &&& cellMask cellWidth
+            dataStack = dataStack
+            dataPointer = dataPointer
+            returnStack = returnStack
+            returnPointer = returnPointer
+            pc = newPc &&& int (cellMask addressWidth) }
+
+    match instructionAt twin state with
+    | Literal value -> advance (uint64 value) 1 true 0 None (state.pc + 1)
+    | Jump address -> advance state.top 0 false 0 None address
+    | Branch address -> advance next -1 false 0 None (if state.top = 0UL then address else state.pc + 1)
+    | Call address -> advance state.top 0 false 1 (Some(uint64 (state.pc + 1))) address
+    | Compute c ->
+        advance
+            (evaluate cellWidth c.operation state.top next returnTop)
+            c.dataMove
+            c.writeNext
+            c.returnMove
+            (if c.writeReturn then Some state.top else None)
+            (if c.returns then returnAddress else state.pc + 1)
+    | External e ->
+        let finish newTop =
+            advance newTop e.dataMove (e.dataMove = 1) (if e.returns then -1 else 0) None (if e.returns then returnAddress else state.pc + 1)
+
+        match operationAt twin e.index with
+        | TakeField(port, field, _) ->
+            if answer.complete then
+                let _, format = (streamFields twin.kind port)[field]
+                finish (cellOfField cellWidth format answer.result)
+            else
+                state
+        | PutField(port, field) ->
+            let _, format = (streamFields twin.kind port)[field]
+
+            { finish next with
+                held = state.held |> Map.add (port, field) (fieldOfCell format state.top) }
+        | Offer _
+        | WriteWord _ -> if answer.complete then finish next else state
+        | Exchange(port, _) ->
+            if answer.complete then
+                let _, result = exchangeFormats twin.kind port
+                { finish (cellOfField cellWidth result answer.result) with issued = false }
+            else
+                { state with issued = state.issued || answer.accepted }
