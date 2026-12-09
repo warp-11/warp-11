@@ -158,6 +158,8 @@ let catalog =
           |> poking [ "env", 1UL <<< (sampleWidth - 4) ]
           entry "Gain apply (log gain to a sample)" (nameof gainApplyStage) (fun () -> gainApplyStage.def)
           |> poking [ "sample", 1UL <<< (sampleWidth - 4) ]
+          entry "Messages on a grid of routers (six nodes)" (nameof messageGridToy) (fun () -> messageGridToy.def)
+          |> poking [ "send_0_valid", 1UL; "send_0_cell", 0x5000UL; "send_0_last", 1UL; "receive_5_ready", 1UL ]
           entry "Multiply, wrapping (low bits, either reading)" (nameof multiplyWrapping) (fun () -> multiplyWrapping.def)
           |> poking
               [ "unsigned_in_valid", 1UL; "unsigned_in_a", 0xFFFFFFUL; "unsigned_in_b", 3UL; "unsigned_out_ready", 1UL

@@ -255,6 +255,8 @@ which has the most familiar set.
 | index ↔ one-hot | `UIntToOH` / `OHToUInt` | `uintToOneHot n idx` / `oneHotToUInt bits` |
 | first valid of many | `PriorityMux` | `priorityPick valids fields`, a log-depth tree rather than a linear fold |
 | fair pick | `RRArbiter` | `roundRobinPick bits baseIdx width`; `streamMergeWith` for streams |
+| a fair pick held for a whole packet | `LockingRRArbiter` | `messageMerge name inputs`: a message at a time, held to the beat marked last |
+| addressed messages between units | not in the library; a TileLink or AXI crossbar from a generator | `messageGrid name columns perRouter nodes` over each unit's `MessagePorts`: routers in rows and columns, a registered stage a hop and no queue, a message holding its way from first beat to last |
 | a reduction | `Vec.reduceTree` | `reduceTree combine xs`; `reduceTreePipelined` / `adderTreePipelined` as a stream stage, every level registered; `reduceTreeRegistered` for a value nothing is aligned to |
 | pseudo-random | `LFSR` | `lfsr name width seed step` (maximal-length taps, with `lfsrNext` the software reference); `xoshiro128pp` |
 | an edge | by hand, `x && !RegNext(x)` | `edgeDetect name enable signal` |

@@ -22,7 +22,7 @@ type CheckPorts =
 let checkKind (cellWidth: int) : ForthKind<CheckPorts> =
     let cell = unsignedInt cellWidth
 
-    forthKind $"ForthLayer%d{cellWidth}" cellWidth { data = 15; returns = 15; mailbox = 7 } (fun k ->
+    forthKind $"ForthLayer%d{cellWidth}" cellWidth { data = 15; returns = 15; mailbox = 7; message = 4; outgoing = 128 } (fun k ->
         { multiply = k.socketFor "multiply" (Fu.multiplierWrapping cell)
           sample = k.socket "sample" [ "index", cell ] ("value", cell)
           report = k.socket "report" [ "key", cell; "value", cell ] ("taken", unsignedInt 1) })
@@ -164,7 +164,8 @@ let private overrunStops (build: ForthBuild) () : string option =
         { instructions = [| Literal 1; Jump 0; Literal 5; Compute { compute Add with dataMove = 0 }; Jump 3 |]
           dataDepth = kind.depths.data
           returnDepth = 1
-          words = [] }
+          words = []
+          messageCells = 0 }
 
     let quiet () = Outside(kind.kind, [], [ for name in [ "multiply"; "sample"; "report" ] -> name, (fun (_: uint64 list) -> 0UL) ])
     let before = runLayer build kind program [ 0; 2 ] (quiet ()) Prompt 400 (fun () -> false)
@@ -177,7 +178,7 @@ let private overrunStops (build: ForthBuild) () : string option =
     | None -> None
 
 let private refusesDeep () : string option =
-    let kind = forthKind "ForthShallow" 16 { data = 2; returns = 2; mailbox = 1 } (fun k -> k.socket "multiply" [ "a", unsignedInt 16; "b", unsignedInt 16 ] ("product", unsignedInt 16))
+    let kind = forthKind "ForthShallow" 16 { data = 2; returns = 2; mailbox = 1; message = 1; outgoing = 2 } (fun k -> k.socket "multiply" [ "a", unsignedInt 16; "b", unsignedInt 16 ] ("product", unsignedInt 16))
     let program = compile kind.kind ": main 1 2 3 4 + + + drop begin again ;"
 
     try
@@ -196,7 +197,7 @@ let private emitsFor (target: Target) (build: ForthBuild) () : string option =
         None
     | problems -> Some(String.concat "; " problems)
 
-let private depths = { data = 15; returns = 15; mailbox = 7 }
+let private depths = { data = 15; returns = 15; mailbox = 7; message = 4; outgoing = 128 }
 
 /// One of the check programs — streams, a window, a socket, as it
 /// declares — on the layer, one thread, against what must come out.
@@ -349,7 +350,7 @@ let private stale (build: ForthBuild) (manner: Manner) () : string option =
 /// A message to another node leaves through the port, cells in the order
 /// written, the last marked.
 let private leaves (build: ForthBuild) (manner: Manner) () : string option =
-    let other = nameCell build.names { node = build.node + 1; creator = false; slot = 3; generation = 2 }
+    let other = nameCell (build.names 16) { node = benchNode + 1; creator = false; slot = 3; generation = 2 }
 
     let source =
         $"""
@@ -359,8 +360,7 @@ let private leaves (build: ForthBuild) (manner: Manner) () : string option =
 
     let outside = Outside(messageKind, [], [])
     let run = messageRun build source manner outside (fun () -> (outside.Delivered "answer").Length >= 1)
-    let node = uint64 build.node
-    let wanted = [ [ other; node; 5UL; 0UL ]; [ other; node; 6UL; 0UL ]; [ other; node; 7UL; 1UL ]; [ other; node; 8UL; 1UL ] ]
+    let wanted = [ [ other; 5UL; 6UL; 7UL ]; [ other; 8UL ] ]
 
     verdict
         run
@@ -403,9 +403,9 @@ let private arrivesSource =
 /// a node that is not this one is dropped.
 let private arrives (build: ForthBuild) (manner: Manner) () : string option =
     let outside = Outside(messageKind, [], [])
-    let main = nameCell build.names { node = build.node; creator = false; slot = 0; generation = 0 }
+    let main = nameCell (build.names 16) { node = benchNode; creator = false; slot = 0; generation = 0 }
     outside.Send(main, [ 8UL; 9UL ])
-    outside.Send(nameCell build.names { node = build.node + 1; creator = false; slot = 0; generation = 0 }, [ 1UL ])
+    outside.Send(nameCell (build.names 16) { node = benchNode + 1; creator = false; slot = 0; generation = 0 }, [ 1UL ])
     outside.Send(main, [ 4UL ])
     let run = messageRun build arrivesSource manner outside (fun () -> (outside.Delivered "answer").Length >= 1)
     let echoed = outside.Delivered "echo"
@@ -438,16 +438,18 @@ let measured (build: ForthBuild) =
     defModule
         "ForthLayerMeasured"
         (fun p ->
-            (streamInputPortsAs p "arriving" (messageLayout 16 build.nodeBits),
-             streamOutputPortsAs p "leaving" (messageLayout 16 build.nodeBits),
+            (streamInputPortsAs p "arriving" (messageLayout 16),
+             streamOutputPortsAs p "leaving" (messageLayout 16),
+             p.inPort "node" build.nodeBits,
              p.outPort "fault" 1,
              p.outPort "undelivered" 1,
              socketPorts p "sample" (layoutOfList [ "index", cell ]) (layoutOfList [ "value", cell ]),
              socketPorts p "report" (layoutOfList [ "key", cell; "value", cell ]) (layoutOfList [ "taken", unsignedInt 1 ])))
-        (fun (arriving, leaving, fault, undelivered, sample, report) ->
+        (fun (arriving, leaving, node, fault, undelivered, sample, report) ->
             let core = forthCore build kind program |> instanceNamed "core"
-            streamSource arriving |> streamToInputPorts core.messagesIn
-            streamOfOutputPorts core.messagesOut |> streamSink leaving
+            streamSource arriving |> streamToInputPorts core.messages.arriving
+            streamOfOutputPorts core.messages.leaving |> streamSink leaving
+            node ==> core.messages.node
             core.fault ==> fault
             core.undelivered ==> undelivered
             serveSocket core.ports.multiply (Fu.inPlace (Fu.multiplierWrapping cell))
@@ -488,14 +490,15 @@ let squaresInParent (build: ForthBuild) =
     defModule
         "ForthSquaresInParent"
         (fun p ->
-            (streamInputPortsAs p "start" (messageLayout 32 build.nodeBits),
+            (streamInputPortsAs p "start" (messageLayout 32),
              streamInputPortsAs p "sample" sample,
              streamOutputPortsAs p "sum" sum,
              p.outPort "fault" 1))
         (fun (start, samples, sums, fault) ->
             let core = forthCore build squaresTyped program |> instanceNamed "squares"
-            streamSource start |> streamToInputPorts core.messagesIn
-            lit 1UL 1 ==> (streamOfOutputPorts core.messagesOut).ready
+            streamSource start |> streamToInputPorts core.messages.arriving
+            lit 1UL 1 ==> (streamOfOutputPorts core.messages.leaving).ready
+            lit 0UL build.nodeBits ==> core.messages.node
             streamSource samples |> streamToInputPorts core.ports.sample
             streamOfOutputPorts core.ports.sum |> streamSink sums
             core.fault ==> fault
@@ -503,16 +506,114 @@ let squaresInParent (build: ForthBuild) =
             let variables = distributedMem "squares_variables" 2 32
             serveWindow core.ports.data (lutReadWindow variables) (memWriteWindow variables))
 
+/// Where the farm's threads send: two other cores to start threads on,
+/// and whoever is to be told the answer.
+type FarmPorts =
+    { left: Input
+      right: Input
+      host: Input }
+
+let private farmKind =
+    forthKind "ForthFarm" 16 depths (fun k ->
+        { left = k.destination "left"
+          right = k.destination "right"
+          host = k.destination "host" })
+
+let private farmSource =
+    """
+: worker ( parent n -- ) swap >r  dup 2* +  with dup r> send  drop ;
+
+: main
+  with self 5 left spawn worker
+  with self 7 right spawn worker
+  with self 9 this-core spawn worker
+  receive receive receive + +
+  with dup host send  drop ;
+"""
+
+/// A node that is nothing but its ports, for whatever is outside the
+/// fabric to send and receive through.
+let private farmTap (nodeBits: int) =
+    defModule
+        "ForthFarmTap"
+        (fun p ->
+            (messagePorts p "network" 16 nodeBits,
+             streamInputPortsAs p "send" (messageLayout 16),
+             streamOutputPortsAs p "receive" (messageLayout 16),
+             p.outPort "address" 16))
+        (fun (network, send, receive, address) ->
+            streamSource send |> streamSink network.leaving
+            streamSource network.arriving |> streamSink receive
+            messageAddress 16 network.node (lit 0UL (16 - nodeBits)) ==> address)
+
+/// Three cores of one kind and a tap on a grid of routers, each core's
+/// destinations wired to the others' addresses: a thread on the first
+/// starts one on each, and they answer it by message.
+let farmInParent (build: ForthBuild) =
+    let program = compile farmKind.kind farmSource
+
+    defModule
+        "ForthFarmInParent"
+        (fun p ->
+            (streamInputPortsAs p "send" (messageLayout 16),
+             streamOutputPortsAs p "receive" (messageLayout 16),
+             p.outPort "fault" 1,
+             p.outPort "undelivered" 1))
+        (fun (send, receive, fault, undelivered) ->
+            let network, tapSend, tapReceive, host = farmTap build.nodeBits |> instanceNamed "tap"
+            streamSource send |> streamToInputPorts tapSend
+            streamOfOutputPorts tapReceive |> streamSink receive
+            let cores = [ for name in [ "first"; "second"; "third" ] -> forthCore build farmKind program |> instanceNamed name ]
+
+            for at, core in List.indexed cores do
+                cores[(at + 1) % 3].address ==> core.ports.left
+                cores[(at + 2) % 3].address ==> core.ports.right
+                host ==> core.ports.host
+
+            let grid = messageGrid "grid" 2 1 (network :: [ for core in cores -> core.messages ])
+            (cores |> List.map (fun core -> core.fault) |> List.reduce (|||)) ==> fault
+            (cores |> List.fold (fun any core -> any ||| core.undelivered) grid.undelivered) ==> undelivered)
+
+let private farmAnswers (build: ForthBuild) (stalls: bool) () : string option =
+    let sim = Sim((farmInParent build).def, checkAsserts = true)
+    sim.Reset()
+    let random = System.Random 5
+    let first = nameCell (build.names 16) { node = 1; creator = true; slot = 0; generation = 0 }
+    let mutable toSend = [ first, 0UL; 0UL, 1UL ]
+    let mutable got: (uint64 * uint64) list = []
+    let mutable cycles = 0
+
+    while got.Length < 2 && cycles < 20000 do
+        let ready = not stalls || random.Next 3 <> 0
+        sim.Poke("receive_ready", (if ready then 1UL else 0UL))
+        sim.Poke("send_valid", (if toSend.IsEmpty then 0UL else 1UL))
+
+        match toSend with
+        | (cell, last) :: _ ->
+            sim.Poke("send_cell", cell)
+            sim.Poke("send_last", last)
+        | [] -> ()
+
+        if not toSend.IsEmpty && sim.Peek "send_ready" = 1UL then toSend <- toSend.Tail
+        if ready && sim.Peek "receive_valid" = 1UL then got <- got @ [ sim.Peek "receive_cell", sim.Peek "receive_last" ]
+        sim.Tick()
+        cycles <- cycles + 1
+
+    if sim.ViolationCount > 0 then Some $"the design's own claims failed: %A{sim.Violations}"
+    elif got <> [ 0UL, 0UL; 63UL, 1UL ] then Some $"the tap received %A{got} in %d{cycles} cycles"
+    elif sim.Peek "fault" = 1UL then Some "the fault is up"
+    elif sim.Peek "undelivered" = 1UL then Some "undelivered is up"
+    else None
+
+let private farmIsOneModule () : string option =
+    let verilog = emitDesign (farmInParent (ForthBuild.allBlock 16)).def
+    let copies = System.Text.RegularExpressions.Regex.Matches(verilog, @"^module ForthFarm\b", System.Text.RegularExpressions.RegexOptions.Multiline).Count
+    if copies = 1 then None else Some $"the three cores are %d{copies} modules in the Verilog"
+
 let private parentComputes (build: ForthBuild) (stallEvery: int) () : string option =
     let sim = Sim((squaresInParent build).def, checkAsserts = true)
     sim.Reset()
-    sim.Poke("start_destination", nameCell build.names { node = build.node; creator = true; slot = 0; generation = 0 })
-    sim.Poke("start_source", 0UL)
-    sim.Poke("start_cell", 0UL)
-    sim.Poke("start_last", 1UL)
-    sim.Poke("start_valid", 1UL)
-
-    let rec started (cycles: int) =
+    let rec taken (cycles: int) =
         if sim.Peek "start_ready" = 1UL then
             sim.Tick()
             true
@@ -520,9 +621,17 @@ let private parentComputes (build: ForthBuild) (stallEvery: int) () : string opt
             false
         else
             sim.Tick()
-            started (cycles - 1)
+            taken (cycles - 1)
 
-    if not (started 20) then
+    let beat (cell: uint64) (last: uint64) =
+        sim.Poke("start_cell", cell)
+        sim.Poke("start_last", last)
+        sim.Poke("start_valid", 1UL)
+        taken 20
+
+    let creator = nameCell (build.names 32) { node = 0; creator = true; slot = 0; generation = 0 }
+
+    if not (beat creator 0UL && beat 0UL 1UL) then
         Some "the start was never taken"
     else
         sim.Poke("start_valid", 0UL)
@@ -561,6 +670,16 @@ let checks: (string * (unit -> string option)) list =
               yield
                   $"sum of squares: a core in a parent that serves its multiply in place and its variables from a memory ({label}, stall every %d{stallEvery})",
                   parentComputes build stallEvery
+
+      yield "layer: three cores of one kind on a grid are one module", farmIsOneModule
+
+      for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", lutMemory 4 ] do
+          for stalls in [ false; true ] do
+              let manner = if stalls then "the outside stalling" else "the outside prompt"
+
+              yield
+                  $"layer: threads started on two other cores through a grid answer their parent by message ({label}, {manner})",
+                  farmAnswers build stalls
 
       for label, build in builds do
           yield $"layer: emits ({label})", emitsFor Target.Xilinx build

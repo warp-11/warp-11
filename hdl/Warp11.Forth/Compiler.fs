@@ -359,6 +359,7 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
 
     let compiledWords = System.Collections.Generic.Dictionary<string, Compiled>()
     let spawnedDepths = ResizeArray<int * int>()
+    let longestMessage = ref 0
     let compiling = System.Collections.Generic.HashSet<string>()
 
     let rec compiled (line: int) (name: string) : Compiled =
@@ -423,10 +424,6 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
 
         let builtIn (line: int) (operation: ExternalOperation) =
             operationIndex line "this operation is every kind's" ((=) operation)
-
-        let primitive (line: int) (word: string) =
-            let instruction, consumes, produces, returnMove = primitives[word]
-            emit [ Fixed instruction ] >> apply line word (simple consumes produces) returnMove
 
         let token (b: Building) (item: Token) : Building =
             let line = item.line
@@ -532,13 +529,11 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                     if cells < 1 then
                         refuse line "`send` needs `with`, the message's cells and then its destination: `with 10 20 friend send`"
 
+                    longestMessage.Value <- max longestMessage.Value cells
                     let b = b |> emit [ builtIn line SendTo ] |> apply line "send" (simple 1 0) 0
-                    let b = (b, [ 2..cells ]) ||> List.fold (fun b _ -> primitive line ">r" b)
 
                     (b, [ 1..cells ])
-                    ||> List.fold (fun b cell ->
-                        let b = if cell = 1 then b else primitive line "r>" b
-                        b |> emit [ builtIn line (SendCell(cell = cells)) ] |> apply line "send" (simple 1 0) 0)
+                    ||> List.fold (fun b cell -> b |> emit [ builtIn line (SendCell(cell = cells)) ] |> apply line "send" (simple 1 0) 0)
                 | _ -> mismatch "send" "with"
             | text when text.StartsWith "spawn " ->
                 let name = text.Substring 6
@@ -559,16 +554,15 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                         refuse line $"`spawn {name}` hands over %d{cells} cells and '{name}' takes %d{word.effect.consumes}"
                     | _ -> ()
 
+                    longestMessage.Value <- max longestMessage.Value (cells + 1)
                     let b = b |> emit [ builtIn line SendTo ] |> apply line "spawn" (simple 1 0) 0
-                    let b = (b, [ 2..cells ]) ||> List.fold (fun b _ -> primitive line ">r" b)
-                    let b = b |> emit [ AddressOf name ] |> apply line "spawn" (simple 0 1) 0
-                    let b = b |> emit [ builtIn line (SendCell(cells = 0)) ] |> apply line "spawn" (simple 1 0) 0
 
                     let b =
                         (b, [ 1..cells ])
-                        ||> List.fold (fun b cell ->
-                            let b = if cell = 1 then b else primitive line "r>" b
-                            b |> emit [ builtIn line (SendCell(cell = cells)) ] |> apply line "spawn" (simple 1 0) 0)
+                        ||> List.fold (fun b _ -> b |> emit [ builtIn line (SendCell false) ] |> apply line "spawn" (simple 1 0) 0)
+
+                    let b = b |> emit [ AddressOf name ] |> apply line "spawn" (simple 0 1) 0
+                    let b = b |> emit [ builtIn line (SendCell true) ] |> apply line "spawn" (simple 1 0) 0
 
                     spawnedDepths.Add(cells + word.effect.peak, word.effect.returnPeak)
                     { b with calls = name :: b.calls }
@@ -637,6 +631,10 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                           |> Option.map (fun (instruction, consumes, produces, returnMove) ->
                               emit [ Fixed instruction ] >> apply line text (simple consumes produces) returnMove)
                       fun () -> Map.tryFind text constants |> Option.orElse (Map.tryFind text variables) |> Option.map (fun value -> literalWord line text value)
+                      fun () ->
+                          match findPort kind text with
+                          | Some(Destination _) -> Some(emit [ operationIndex line text ((=) (PushDestination text)) ] >> apply line text (simple 0 1) 0)
+                          | _ -> None
                       fun () -> socket text
                       fun () -> socketWords |> Map.tryFind text |> Option.bind socket
                       fun () -> window "@" WriteOnly (fun name -> Exchange(name, 1)) 1 []
@@ -765,4 +763,5 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
     { instructions = instructions
       dataDepth = spawnedDepths |> Seq.map fst |> Seq.fold max (max 1 entry.effect.peak)
       returnDepth = spawnedDepths |> Seq.map snd |> Seq.fold max (max 1 entry.effect.returnPeak)
-      words = [ for name in order -> name, starts[name] ] }
+      words = [ for name in order -> name, starts[name] ]
+      messageCells = longestMessage.Value }

@@ -22,8 +22,13 @@ type TwinState =
       /// starts it states.
       name: uint64
       core: uint64
-      /// Where the message being sent is going.
+      /// Where the message being made is going, and its cells so far, the
+      /// last cell first.
       destination: uint64
+      making: uint64 list
+      /// Messages let go and not yet collected by whoever runs the twin:
+      /// each its destination and then its cells as written.
+      sent: uint64 list list
       /// The thread has ended and runs nothing more.
       ended: bool }
 
@@ -38,8 +43,6 @@ type Drive =
     /// being offered, and a result always welcome.
     | Asking of port: string * operands: uint64 list * requesting: bool
     | Writing of port: string * index: uint64 * word: uint64
-    /// One cell of a message on its way.
-    | Sending of destination: uint64 * cell: uint64 * last: bool
     /// Waiting for a cell of a message.
     | Receiving
 
@@ -84,6 +87,8 @@ let start (twin: Twin) : TwinState =
       name = 0UL
       core = 0UL
       destination = 0UL
+      making = []
+      sent = []
       ended = false }
 
 let private instructionAt (twin: Twin) (state: TwinState) =
@@ -126,8 +131,9 @@ let drive (twin: Twin) (state: TwinState) : Drive =
             | Some(Window(_, words, word, _)) ->
                 Writing(port, state.top &&& cellMask (indexWidthOf words), fieldOfCell word next)
             | _ -> failwith $"'{port}' is not a window"
-        | SendCell last -> Sending(state.destination, state.top, last)
         | Receive -> Receiving
+        | SendCell _
+        | PushDestination _
         | OwnName
         | OwnCore
         | SendTo
@@ -186,7 +192,6 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
     | Branch address -> advance next -1 false 0 None (if state.top = 0UL then address else state.pc + 1)
     | Call address -> advance state.top 0 false 1 (Some(uint64 (state.pc + 1))) address
     | Compute c when c.returns && returning c.returnMove -> { state with ended = true }
-    | External e when e.returns && state.returnPointer = 0 && answer.complete && not answer.more -> { state with ended = true }
     | Compute c ->
         advance
             (evaluate cellWidth c.operation state.top next returnTop)
@@ -196,8 +201,11 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
             (if c.writeReturn then Some state.top else None)
             (if c.returns then returnAddress else state.pc + 1)
     | External e ->
+        let ending = e.returns && state.returnPointer = 0
+
         let finish newTop =
-            advance newTop e.dataMove (e.dataMove = 1) (if e.returns then -1 else 0) None (if e.returns then returnAddress else state.pc + 1)
+            { advance newTop e.dataMove (e.dataMove = 1) (if e.returns && not ending then -1 else 0) None (if e.returns then returnAddress else state.pc + 1) with
+                ended = ending }
 
         match operationAt twin e.index with
         | TakeField(port, field, _) ->
@@ -221,13 +229,21 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
                 { state with issued = state.issued || answer.accepted }
         | OwnName -> finish state.name
         | OwnCore -> finish state.core
-        | SendTo -> { finish next with destination = state.top }
-        | SendCell _ -> if answer.complete then finish next else state
+        | PushDestination _ -> finish answer.result
+        | SendTo -> { finish next with destination = state.top; making = [] }
+        | SendCell false -> { finish next with making = state.top :: state.making }
+        | SendCell true ->
+            { finish next with
+                making = []
+                sent = state.sent @ [ state.destination :: state.top :: state.making ] }
         | Receive ->
             if not answer.complete then
                 state
             elif answer.more then
-                { finish answer.result with pc = state.pc; returnPointer = state.returnPointer }
+                { finish answer.result with
+                    pc = state.pc
+                    returnPointer = state.returnPointer
+                    ended = false }
             else
                 finish answer.result
         | EndThread -> { state with ended = true }

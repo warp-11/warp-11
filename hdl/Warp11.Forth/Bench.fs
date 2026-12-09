@@ -42,6 +42,7 @@ type Bench(kind: ForthKind, manner: Manner, feeds: (string * uint64 list list) l
             | StreamIn(name, _) -> queues[name] <- feeds |> List.tryFind (fst >> (=) name) |> Option.map snd |> Option.defaultValue []
             | StreamOut(name, _) -> collected[name] <- ResizeArray()
             | Window(name, words, _, _) -> memories[name] <- Array.zeroCreate words
+            | Destination _ -> ()
             | Socket _ -> ()
 
     let serve (port: string) (operands: uint64 list) =
@@ -75,7 +76,6 @@ type Bench(kind: ForthKind, manner: Manner, feeds: (string * uint64 list list) l
     member _.Answer(drive: Drive) : Answer =
         match drive with
         | Quiet -> quietAnswer
-        | Sending _
         | Receiving -> failwith "a message needs a layer; the twin alone has nobody to send to"
         | Taking(port, _) ->
             { complete = offered[port]

@@ -79,22 +79,25 @@ serveSocket core.ports.multiply (Fu.inPlace (Fu.multiplierWrapping (signedInt 32
 let variables = distributedMem "variables" 2 32
 serveWindow core.ports.data (lutReadWindow variables) (memWriteWindow variables)
 
-arriving |> streamToInputPorts core.messagesIn        // messages for its threads and its thread creator
-streamOfOutputPorts core.messagesOut |> streamSink leaving   // messages its threads send to other nodes
+// its messages: with other nodes on a grid of routers, two columns wide, one node a router
+let network = messageGrid "grid" 2 1 [ core.messages; other.messages ]
+
 core.fault ==> fault                  // a thread overran a stack and was stopped
 core.undelivered ==> undelivered      // a message was for a thread that is not there
 ```
 
 **The kind** states its cell, how deep each stack may get, how many cells
-of messages may wait for one thread, and its ports as a record. The compiler refuses a program it can prove goes deeper; a
+of messages may wait for one thread, how long a message may be and how
+many beats may wait to leave, and its ports as a record. The compiler refuses a program it can prove goes deeper; a
 thread that overruns anyway is stopped and `fault` goes up.
 
 **The build** is the application's: `ForthBuild.allBlock 64` is 64 slots
 with every memory in block RAM, and any one can be changed
 (`{ ForthBuild.allBlock 64 with ring = InLutMemory }`). A program cannot
 tell. A board that lacks a storage refuses the build by name. The build
-also states the core's node number and how a thread's name divides a
-cell (`node`, `nodeBits`, `generationBits`).
+also states how a thread's name divides a cell (`nodeBits`,
+`generationBits`); the core's node number is not stated, since whatever
+connects the nodes tells it.
 
 **The parent serves what the core reaches**, with the library's own
 pieces: a unit in place or shared, a window over any memory, streams.
@@ -108,9 +111,9 @@ and `!` reach.
 **Threads and messages.** A thread starts when a message reaches the
 core's thread creator: its first cell is a word's address, and the cells
 after it are the new thread's stack. From Forth that is
-`with 1 2 this-core spawn walker`; from outside, the same beats on
-`messagesIn` (`messageLayout`: destination, source, cell, last), which is
-how the first thread starts. A thread ends when its word returns, or at
+`with 1 2 this-core spawn walker`; from outside, the same message
+arriving on the core's `messages` (a beat is a cell and a last mark, the
+first cell the destination), which is how the first thread starts. A thread ends when its word returns, or at
 `end-thread`, and its slot is free.
 
 ```forth
@@ -125,9 +128,27 @@ how the first thread starts. A thread ends when its word returns, or at
 never takes apart. `with 10 20 friend send` sends one message of two
 cells; `receive` takes one whole message and leaves its cells as the
 sender wrote them. The comment after `receive` is optional, and tells
-the compiler how many cells to count on. A message to a thread on
-another node leaves on `messagesOut`. One to a thread that has ended is
-dropped, and `undelivered` goes up and stays up.
+the compiler how many cells to count on. A message of n cells is n + 1
+instructions: the core collects it whole and sends it back to back. One
+to a thread that has ended is dropped, and `undelivered` goes up and
+stays up.
+
+**Several cores.** A core's `messages` is a `MessagePorts` of the
+library's (`Warp11/Messages.fs`), and `messageGrid` connects any number of
+them, with anything else that has one. A kind declares where its threads
+send, and the parent wires an address to each:
+
+```fsharp
+// the kind
+workers = k.destination "workers"
+
+// the parent
+other.address ==> core.ports.workers
+```
+
+In a program `with 1 2 workers spawn walker` then starts the thread on
+whichever core the parent wired. Every core of a kind is the same module,
+whatever its place and whatever it is wired to.
 
 The compiler refuses, naming the line: a stack comment whose counts are not
 the body's, an `if` whose sides leave different depths, a loop that does not
@@ -136,7 +157,7 @@ declare, recursion.
 
 ## What is not here yet
 
-The link between cores, destinations declared by name, a core's reports
-and the placing unit (increment 4b); the debug port, breakpoints and the
+A core's reports, the placing unit, a hardware node as an example, and
+the tree and the ring beside the grid (increment 4c); the debug port, breakpoints and the
 REPL (increment 5); `do … loop`, `execute`, arrays, `m*`, printing
 (increment 6).

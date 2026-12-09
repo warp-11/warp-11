@@ -2744,6 +2744,56 @@ let multiplyWrapping =
             streamSource unsignedIn |> Fu.inPlace (Fu.multiplierWrapping unsigned) |> streamSink unsignedOut
             streamSource signedIn |> Fu.inPlace (Fu.multiplierWrapping signed) |> streamSink signedOut)
 
+/// The cells and node numbers of `messageGridToy`.
+let messageCellWidth = 16
+let messageNodeBits = 4
+
+/// How many nodes `messageGridToy` connects: six, two to a router, in a
+/// grid two routers wide, which leaves one router of the four with none.
+let messageNodes = 6
+
+/// A node that is nothing but its ports: what it is handed to send goes to
+/// the network, and what the network has for it comes out.
+let messageTap =
+    let beat = messageLayout messageCellWidth
+
+    defModule
+        "MessageTap"
+        (fun p ->
+            (messagePorts p "network" messageCellWidth messageNodeBits,
+             streamInputPortsAs p "send" beat,
+             streamOutputPortsAs p "receive" beat,
+             p.outPort "number" messageNodeBits))
+        (fun (network, send, receive, number) ->
+            streamSource send |> streamSink network.leaving
+            streamSource network.arriving |> streamSink receive
+            network.node ==> number)
+
+/// Six nodes on a grid of routers, each node's sending and receiving
+/// brought to the top: a message put in at any node comes out whole at the
+/// node its first cell names, and at no other.
+let messageGridToy =
+    let beat = messageLayout messageCellWidth
+
+    defModule
+        "MessageGridToy"
+        (fun p ->
+            ([ for node in 0 .. messageNodes - 1 -> streamInputPortsAs p $"send_%d{node}" beat ],
+             [ for node in 0 .. messageNodes - 1 -> streamOutputPortsAs p $"receive_%d{node}" beat ],
+             [ for node in 0 .. messageNodes - 1 -> p.outPort $"number_%d{node}" messageNodeBits ],
+             p.outPort "undelivered" 1))
+        (fun (sends, receives, numbers, undelivered) ->
+            let taps = [ for node in 0 .. messageNodes - 1 -> messageTap |> instanceNamed $"tap_%d{node}" ]
+
+            for (network, send, receive, number), (sent, received, numbered) in List.zip taps (List.zip3 sends receives numbers) do
+                streamSource sent |> streamToInputPorts send
+                streamOfOutputPorts receive |> streamSink received
+                number ==> numbered
+                ignore network
+
+            let grid = messageGrid "grid" 2 2 [ for network, _, _, _ in taps -> network ]
+            grid.undelivered ==> undelivered)
+
 /// The stereo gain, each channel's multiply served by the caller in place:
 /// two multipliers, the stage as it has always been.
 let audioGainInPlace =

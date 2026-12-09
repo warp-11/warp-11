@@ -23,6 +23,9 @@ type ForthPort =
     | Socket of name: string * operands: (string * NumberFormat) list * result: (string * NumberFormat)
     /// Memory addressed by index, `{name}@` and `{name}!` in a program.
     | Window of name: string * words: int * word: NumberFormat * access: WindowAccess
+    /// Somewhere messages can be sent that the parent decides: a word that
+    /// pushes the address wired there.
+    | Destination of name: string
 
 /// The window a program's `variable`s live in, and what plain `@` and `!`
 /// reach.
@@ -33,7 +36,8 @@ let portName (port: ForthPort) =
     | StreamIn(name, _)
     | StreamOut(name, _)
     | Socket(name, _, _)
-    | Window(name, _, _, _) -> name
+    | Window(name, _, _, _)
+    | Destination name -> name
 
 /// A core kind: its cell, and what it can reach. With a program, a core.
 type ForthKind =
@@ -60,11 +64,14 @@ type ExternalOperation =
     /// The running thread's core as a destination that creates threads,
     /// pushed.
     | OwnCore
+    /// A declared destination's address, pushed.
+    | PushDestination of port: string
     /// The top popped as the destination of the message that follows, the
-    /// core's sending held for this thread until that message's last cell.
+    /// core's sending held for this thread until that message is whole.
     | SendTo
-    /// The top popped and sent as one cell of the message; `last` ends it.
-    | SendCell of last: bool
+    /// The top popped into the message being made, which is filled from
+    /// its last cell to its first; `whole` on the first, which lets it go.
+    | SendCell of whole: bool
     /// One cell of the thread's oldest waiting message, pushed. The
     /// instruction is done at the message's last cell and repeats until
     /// then.
@@ -110,6 +117,7 @@ let private checkKind (kind: ForthKind) =
 
             if indexWidthOf words > kind.cellWidth then
                 failwith $"core kind '{kind.name}': window '{name}' has more words than a cell can index"
+        | Destination _ -> ()
 
 /// The external operations of a core kind, in the order their index counts.
 let externalOperations (kind: ForthKind) : ExternalOperation list =
@@ -133,6 +141,7 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
 
                   if access <> ReadOnly then
                       yield WriteWord name
+              | Destination name -> yield PushDestination name
 
           yield! [ OwnName; OwnCore; SendTo; SendCell false; SendCell true; Receive; EndThread ] ]
 
@@ -153,6 +162,7 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
 
     match operation with
     | TakeField _
+    | PushDestination _
     | OwnName
     | OwnCore
     | Receive -> shaped true 1
@@ -193,11 +203,12 @@ let streamFields (kind: ForthKind) (port: string) : (string * NumberFormat) list
     | Some(StreamOut(_, fields)) -> fields
     | _ -> failwith $"core kind '{kind.name}' has no stream called '{port}'"
 
-/// How a thread's name is laid in a cell, low bits first: the generation
-/// count of its slot, the slot, a bit that says the destination is the
-/// core's thread creator and no thread, and the node.
+/// How a thread's name is laid in a cell: at the bottom the generation
+/// count of its slot, then the slot, then a bit that says the destination
+/// is the core's thread creator and no thread; at the top the node.
 type NameLayout =
-    { generationBits: int
+    { cellWidth: int
+      generationBits: int
       slotBits: int
       nodeBits: int }
 
@@ -214,7 +225,7 @@ let nameCell (layout: NameLayout) (name: Name) : uint64 =
     uint64 name.generation
     ||| (uint64 name.slot <<< layout.generationBits)
     ||| ((if name.creator then 1UL else 0UL) <<< (layout.generationBits + layout.slotBits))
-    ||| (uint64 name.node <<< (layout.generationBits + layout.slotBits + 1))
+    ||| (uint64 name.node <<< (layout.cellWidth - layout.nodeBits))
 
 let nameOfCell (layout: NameLayout) (cell: uint64) : Name =
     let field (low: int) (bits: int) = int ((cell >>> low) &&& cellMask bits)
@@ -222,7 +233,7 @@ let nameOfCell (layout: NameLayout) (cell: uint64) : Name =
     { generation = field 0 layout.generationBits
       slot = field layout.generationBits layout.slotBits
       creator = field (layout.generationBits + layout.slotBits) 1 = 1
-      node = field (layout.generationBits + layout.slotBits + 1) layout.nodeBits }
+      node = field (layout.cellWidth - layout.nodeBits) layout.nodeBits }
 
 /// A compiled program for one core kind, and what the compiler derived
 /// from it.
@@ -233,4 +244,6 @@ type ForthProgram =
       /// The most cells the return stack ever holds.
       returnDepth: int
       /// Where each compiled word starts.
-      words: (string * int) list }
+      words: (string * int) list
+      /// The most cells one message holds, its destination not counted.
+      messageCells: int }
