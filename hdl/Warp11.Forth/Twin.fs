@@ -17,7 +17,15 @@ type TwinState =
       /// An exchange's request has been accepted and its result is awaited.
       issued: bool
       /// A stream out's fields put so far, by port and field.
-      held: Map<string * int, uint64> }
+      held: Map<string * int, uint64>
+      /// The thread's own name and its core as a destination, which whoever
+      /// starts it states.
+      name: uint64
+      core: uint64
+      /// Where the message being sent is going.
+      destination: uint64
+      /// The thread has ended and runs nothing more.
+      ended: bool }
 
 /// What a core puts on its ports in one cycle.
 type Drive =
@@ -30,6 +38,10 @@ type Drive =
     /// being offered, and a result always welcome.
     | Asking of port: string * operands: uint64 list * requesting: bool
     | Writing of port: string * index: uint64 * word: uint64
+    /// One cell of a message on its way.
+    | Sending of destination: uint64 * cell: uint64 * last: bool
+    /// Waiting for a cell of a message.
+    | Receiving
 
 /// What the outside did about a `Drive` in the same cycle.
 type Answer =
@@ -38,9 +50,11 @@ type Answer =
       /// An exchange's request was accepted this cycle.
       accepted: bool
       /// The field taken, or the exchange's result, as the port's own bits.
-      result: uint64 }
+      result: uint64
+      /// A received cell is not its message's last.
+      more: bool }
 
-let quietAnswer = { complete = true; accepted = false; result = 0UL }
+let quietAnswer = { complete = true; accepted = false; result = 0UL; more = false }
 
 /// A stack fault: something the compiler's derived depths say cannot happen.
 exception StackFault of string
@@ -66,7 +80,11 @@ let start (twin: Twin) : TwinState =
       returnPointer = 0
       pc = 0
       issued = false
-      held = Map.empty }
+      held = Map.empty
+      name = 0UL
+      core = 0UL
+      destination = 0UL
+      ended = false }
 
 let private instructionAt (twin: Twin) (state: TwinState) =
     if state.pc >= twin.program.instructions.Length then
@@ -108,6 +126,12 @@ let drive (twin: Twin) (state: TwinState) : Drive =
             | Some(Window(_, words, word, _)) ->
                 Writing(port, state.top &&& cellMask (indexWidthOf words), fieldOfCell word next)
             | _ -> failwith $"'{port}' is not a window"
+        | SendCell last -> Sending(state.destination, state.top, last)
+        | Receive -> Receiving
+        | OwnName
+        | OwnCore
+        | SendTo
+        | EndThread -> Quiet
     | _ -> Quiet
 
 /// One cycle.
@@ -153,11 +177,16 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
             returnPointer = returnPointer
             pc = newPc &&& int (cellMask addressWidth) }
 
+    let returning (returnMove: int) = returnMove = -1 && state.returnPointer = 0
+
     match instructionAt twin state with
+    | _ when state.ended -> state
     | Literal value -> advance (uint64 value) 1 true 0 None (state.pc + 1)
     | Jump address -> advance state.top 0 false 0 None address
     | Branch address -> advance next -1 false 0 None (if state.top = 0UL then address else state.pc + 1)
     | Call address -> advance state.top 0 false 1 (Some(uint64 (state.pc + 1))) address
+    | Compute c when c.returns && returning c.returnMove -> { state with ended = true }
+    | External e when e.returns && state.returnPointer = 0 && answer.complete && not answer.more -> { state with ended = true }
     | Compute c ->
         advance
             (evaluate cellWidth c.operation state.top next returnTop)
@@ -190,3 +219,15 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
                 { finish (cellOfField cellWidth result answer.result) with issued = false }
             else
                 { state with issued = state.issued || answer.accepted }
+        | OwnName -> finish state.name
+        | OwnCore -> finish state.core
+        | SendTo -> { finish next with destination = state.top }
+        | SendCell _ -> if answer.complete then finish next else state
+        | Receive ->
+            if not answer.complete then
+                state
+            elif answer.more then
+                { finish answer.result with pc = state.pc; returnPointer = state.returnPointer }
+            else
+                finish answer.result
+        | EndThread -> { state with ended = true }

@@ -22,7 +22,7 @@ type CheckPorts =
 let checkKind (cellWidth: int) : ForthKind<CheckPorts> =
     let cell = unsignedInt cellWidth
 
-    forthKind $"ForthLayer%d{cellWidth}" cellWidth { data = 15; returns = 15 } (fun k ->
+    forthKind $"ForthLayer%d{cellWidth}" cellWidth { data = 15; returns = 15; mailbox = 7 } (fun k ->
         { multiply = k.socketFor "multiply" (Fu.multiplierWrapping cell)
           sample = k.socket "sample" [ "index", cell ] ("value", cell)
           report = k.socket "report" [ "key", cell; "value", cell ] ("taken", unsignedInt 1) })
@@ -45,13 +45,14 @@ let private sampled (cellWidth: int) (index: uint64) = (index * 7UL + 3UL) &&& m
 
 let private builds =
     let lutMemory (slots: int) =
-        { slots = slots
-          records = InLutMemory
-          dataStack = InLutMemory
-          returnStack = InLutMemory
-          answers = InLutMemory
-          code = InLutMemory
-          ring = InLutMemory }
+        { ForthBuild.allBlock slots with
+            records = InLutMemory
+            dataStack = InLutMemory
+            returnStack = InLutMemory
+            answers = InLutMemory
+            code = InLutMemory
+            ring = InLutMemory
+            mailboxes = InLutMemory }
 
     [ "every memory in block", ForthBuild.allBlock 16
       "every memory in LUTs", lutMemory 16
@@ -176,7 +177,7 @@ let private overrunStops (build: ForthBuild) () : string option =
     | None -> None
 
 let private refusesDeep () : string option =
-    let kind = forthKind "ForthShallow" 16 { data = 2; returns = 2 } (fun k -> k.socket "multiply" [ "a", unsignedInt 16; "b", unsignedInt 16 ] ("product", unsignedInt 16))
+    let kind = forthKind "ForthShallow" 16 { data = 2; returns = 2; mailbox = 1 } (fun k -> k.socket "multiply" [ "a", unsignedInt 16; "b", unsignedInt 16 ] ("product", unsignedInt 16))
     let program = compile kind.kind ": main 1 2 3 4 + + + drop begin again ;"
 
     try
@@ -195,7 +196,7 @@ let private emitsFor (target: Target) (build: ForthBuild) () : string option =
         None
     | problems -> Some(String.concat "; " problems)
 
-let private depths = { data = 15; returns = 15 }
+let private depths = { data = 15; returns = 15; mailbox = 7 }
 
 /// One of the check programs — streams, a window, a socket, as it
 /// declares — on the layer, one thread, against what must come out.
@@ -241,6 +242,181 @@ let private triples (build: ForthBuild) (threads: int) (manner: Manner) () : str
         Some $"a beat no pair makes came out: %A{stray}"
     | None -> None
 
+/// What the message checks reach: a stream of single cells and a stream
+/// of pairs.
+let private messageKind =
+    { name = "ForthMessages"
+      cellWidth = 16
+      ports =
+        [ StreamOut("answer", [ "cell", unsignedInt 16 ])
+          StreamOut("echo", [ "first", unsignedInt 16; "second", unsignedInt 16 ]) ] }
+
+/// Whether `reached` has held for 300 askings: long enough for a thread
+/// that has said its last to end.
+let private settled (reached: unit -> bool) =
+    let since = ref 0
+
+    fun () ->
+        if reached () then since.Value <- since.Value + 1
+        since.Value > 300
+
+let private messageRun (build: ForthBuild) (source: string) (manner: Manner) (outside: Outside) (reached: unit -> bool) =
+    let kind = forthKindOf messageKind depths
+    runLayer build kind (compile messageKind source) [ 0 ] outside manner 400000 (settled reached)
+
+let private verdict (run: LayerRun) (problems: string option list) =
+    run.divergence |> Option.orElse (if run.faulted then Some "the fault is up" else None) |> Option.orElse (List.tryPick id problems)
+
+let private spawnsSource =
+    """
+: worker ( a b -- ) + answer out ;
+
+: main
+  0 begin dup 40 < while
+    with dup dup this-core spawn worker
+    1+
+  repeat drop ;
+"""
+
+/// Forty threads through the slots there are, each handed two cells and
+/// ending when it has answered: slots are reused, and nothing is left.
+let private spawns (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let run = messageRun build spawnsSource manner outside (fun () -> (outside.Delivered "answer").Length >= 40)
+    let got = outside.Delivered "answer" |> List.map List.head |> List.sort
+
+    verdict
+        run
+        [ if got <> [ for index in 0UL .. 39UL -> 2UL * index ] then Some $"the answers are %A{got}" else None
+          if run.ended <> 41 then Some $"%d{run.ended} threads ended; 41 ran" else None
+          if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private repliesSource =
+    """
+: child ( parent n -- )
+  swap >r
+  with dup dup 2* r> send
+  drop ;
+
+: main
+  with self 1 this-core spawn child
+  with self 2 this-core spawn child
+  with self 3 this-core spawn child
+  3 begin dup while receive ( n twice ) echo out 1- repeat drop ;
+"""
+
+/// Children told their parent's name answer it with two cells each: the
+/// cells arrive as written and no message is split by another.
+let private replies (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let run = messageRun build repliesSource manner outside (fun () -> (outside.Delivered "echo").Length >= 3)
+    let got = outside.Delivered "echo" |> List.sort
+
+    verdict
+        run
+        [ if got <> [ [ 1UL; 2UL ]; [ 2UL; 4UL ]; [ 3UL; 6UL ] ] then Some $"the echoes are %A{got}" else None
+          if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private staleSource =
+    """
+: child ( parent -- ) >r with self r> send ;
+: sitter ( -- ) receive drop ;
+
+: main
+  with self this-core spawn child
+  receive
+  200 begin 1- dup 0= until drop
+  with this-core spawn sitter
+  200 begin 1- dup 0= until drop
+  with 7 over send
+  answer out ;
+"""
+
+/// A name outlives its thread, and another thread has its slot: the
+/// message to the name is dropped and undelivered goes up, the new
+/// thread is not handed it, and the sender goes on.
+let private stale (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let run = messageRun build staleSource manner outside (fun () -> (outside.Delivered "answer").Length >= 1)
+
+    verdict
+        run
+        [ if not run.undelivered then Some "undelivered is not up" else None
+          if run.alive <> 1 then Some $"%d{run.alive} threads are left; the one waiting for a message should be" else None ]
+
+/// A message to another node leaves through the port, cells in the order
+/// written, the last marked.
+let private leaves (build: ForthBuild) (manner: Manner) () : string option =
+    let other = nameCell build.names { node = build.node + 1; creator = false; slot = 3; generation = 2 }
+
+    let source =
+        $"""
+%d{other} constant other
+: main with 5 6 7 other send  with 8 other send  1 answer out ;
+"""
+
+    let outside = Outside(messageKind, [], [])
+    let run = messageRun build source manner outside (fun () -> (outside.Delivered "answer").Length >= 1)
+    let node = uint64 build.node
+    let wanted = [ [ other; node; 5UL; 0UL ]; [ other; node; 6UL; 0UL ]; [ other; node; 7UL; 1UL ]; [ other; node; 8UL; 1UL ] ]
+
+    verdict
+        run
+        [ if outside.Delivered messagesOut <> wanted then Some $"what left is %A{outside.Delivered messagesOut}" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private fillsSource =
+    """
+: slow ( parent -- )
+  >r with self r> send
+  300 begin 1- dup 0= until drop
+  20 begin dup while receive answer out 1- repeat drop ;
+
+: main
+  with self this-core spawn slow
+  receive
+  0 begin dup 20 < while with 2dup swap send 1+ repeat 2drop ;
+"""
+
+/// Twenty messages for a thread that is slow to receive, through a
+/// mailbox that holds seven: the sender waits, nothing is lost, and
+/// they arrive in the order sent.
+let private fills (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let run = messageRun build fillsSource manner outside (fun () -> (outside.Delivered "answer").Length >= 20)
+    let got = outside.Delivered "answer" |> List.map List.head
+
+    verdict
+        run
+        [ if got <> [ 0UL .. 19UL ] then Some $"the answers are %A{got}" else None
+          if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private arrivesSource =
+    """
+: main receive ( a b ) echo out  receive answer out ;
+"""
+
+/// Messages from outside the core reach a thread's mailbox, and one for
+/// a node that is not this one is dropped.
+let private arrives (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let main = nameCell build.names { node = build.node; creator = false; slot = 0; generation = 0 }
+    outside.Send(main, [ 8UL; 9UL ])
+    outside.Send(nameCell build.names { node = build.node + 1; creator = false; slot = 0; generation = 0 }, [ 1UL ])
+    outside.Send(main, [ 4UL ])
+    let run = messageRun build arrivesSource manner outside (fun () -> (outside.Delivered "answer").Length >= 1)
+    let echoed = outside.Delivered "echo"
+    let answered = outside.Delivered "answer"
+
+    verdict
+        run
+        [ if echoed <> [ [ 8UL; 9UL ] ] then Some $"the echo is %A{echoed}" else None
+          if answered <> [ [ 4UL ] ] then Some $"the answer is %A{answered}" else None
+          if not run.undelivered then Some "undelivered is not up for the message to another node" else None ]
+
 let private refusedOn (target: Target) (build: ForthBuild) (phrase: string) () : string option =
     let case = List.head cases
     let design = (forthCore build (forthKindOf case.kind depths) (compile case.kind case.source)).def
@@ -262,14 +438,18 @@ let measured (build: ForthBuild) =
     defModule
         "ForthLayerMeasured"
         (fun p ->
-            (streamInputPortsAs p "spawn" spawnLayout,
+            (streamInputPortsAs p "arriving" (messageLayout 16 build.nodeBits),
+             streamOutputPortsAs p "leaving" (messageLayout 16 build.nodeBits),
              p.outPort "fault" 1,
+             p.outPort "undelivered" 1,
              socketPorts p "sample" (layoutOfList [ "index", cell ]) (layoutOfList [ "value", cell ]),
              socketPorts p "report" (layoutOfList [ "key", cell; "value", cell ]) (layoutOfList [ "taken", unsignedInt 1 ])))
-        (fun (spawn, fault, sample, report) ->
+        (fun (arriving, leaving, fault, undelivered, sample, report) ->
             let core = forthCore build kind program |> instanceNamed "core"
-            streamSource spawn |> streamToInputPorts core.spawn
+            streamSource arriving |> streamToInputPorts core.messagesIn
+            streamOfOutputPorts core.messagesOut |> streamSink leaving
             core.fault ==> fault
+            core.undelivered ==> undelivered
             serveSocket core.ports.multiply (Fu.inPlace (Fu.multiplierWrapping cell))
             serveSocket core.ports.sample (socketOf sample)
             serveSocket core.ports.report (socketOf report))
@@ -308,13 +488,14 @@ let squaresInParent (build: ForthBuild) =
     defModule
         "ForthSquaresInParent"
         (fun p ->
-            (streamInputPortsAs p "start" spawnLayout,
+            (streamInputPortsAs p "start" (messageLayout 32 build.nodeBits),
              streamInputPortsAs p "sample" sample,
              streamOutputPortsAs p "sum" sum,
              p.outPort "fault" 1))
         (fun (start, samples, sums, fault) ->
             let core = forthCore build squaresTyped program |> instanceNamed "squares"
-            streamSource start |> streamToInputPorts core.spawn
+            streamSource start |> streamToInputPorts core.messagesIn
+            lit 1UL 1 ==> (streamOfOutputPorts core.messagesOut).ready
             streamSource samples |> streamToInputPorts core.ports.sample
             streamOfOutputPorts core.ports.sum |> streamSink sums
             core.fault ==> fault
@@ -325,7 +506,10 @@ let squaresInParent (build: ForthBuild) =
 let private parentComputes (build: ForthBuild) (stallEvery: int) () : string option =
     let sim = Sim((squaresInParent build).def, checkAsserts = true)
     sim.Reset()
-    sim.Poke("start_address", 0UL)
+    sim.Poke("start_destination", nameCell build.names { node = build.node; creator = true; slot = 0; generation = 0 })
+    sim.Poke("start_source", 0UL)
+    sim.Poke("start_cell", 0UL)
+    sim.Poke("start_last", 1UL)
     sim.Poke("start_valid", 1UL)
 
     let rec started (cycles: int) =
@@ -353,13 +537,14 @@ let private parentComputes (build: ForthBuild) (stallEvery: int) () : string opt
         firstDifference squaresExpected got
 
 let private lutMemory (slots: int) =
-    { slots = slots
-      records = InLutMemory
-      dataStack = InLutMemory
-      returnStack = InLutMemory
-      answers = InLutMemory
-      code = InLutMemory
-      ring = InLutMemory }
+    { ForthBuild.allBlock slots with
+        records = InLutMemory
+        dataStack = InLutMemory
+        returnStack = InLutMemory
+        answers = InLutMemory
+        code = InLutMemory
+        ring = InLutMemory
+        mailboxes = InLutMemory }
 
 /// Every check program's core, every memory in block.
 let designs () =
@@ -394,6 +579,14 @@ let checks: (string * (unit -> string option)) list =
           for case in cases do
               for manner in [ Prompt; Stalling 1; Stalling 2; Stalling 3 ] do
                   yield $"{case.label}: layer beside twin, every instruction ({label}, {describe manner})", computes case build manner
+
+          for manner in manners do
+              yield $"layer: forty threads through the slots, each handed two cells and ending ({label}, {describe manner})", spawns build manner
+              yield $"layer: children answer their parent with two cells, whole and in order ({label}, {describe manner})", replies build manner
+              yield $"layer: a message to a thread that has ended is dropped and shown ({label}, {describe manner})", stale build manner
+              yield $"layer: a message to another node leaves by the port ({label}, {describe manner})", leaves build manner
+              yield $"layer: messages from outside reach a mailbox ({label}, {describe manner})", arrives build manner
+              yield $"layer: a full mailbox makes its sender wait and loses nothing ({label}, {describe manner})", fills build manner
 
           for manner in manners do
               for threads in [ 1; 2; build.slots ] do

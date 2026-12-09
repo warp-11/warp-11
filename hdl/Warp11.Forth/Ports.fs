@@ -55,6 +55,22 @@ type ExternalOperation =
     | Exchange of port: string * operands: int
     /// `(index, word)` from the top two cells into a window.
     | WriteWord of port: string
+    /// The running thread's own name, pushed.
+    | OwnName
+    /// The running thread's core as a destination that creates threads,
+    /// pushed.
+    | OwnCore
+    /// The top popped as the destination of the message that follows, the
+    /// core's sending held for this thread until that message's last cell.
+    | SendTo
+    /// The top popped and sent as one cell of the message; `last` ends it.
+    | SendCell of last: bool
+    /// One cell of the thread's oldest waiting message, pushed. The
+    /// instruction is done at the message's last cell and repeats until
+    /// then.
+    | Receive
+    /// The thread ends and its slot is free.
+    | EndThread
 
 /// How wide an index over `words` entries is.
 let indexWidthOf (words: int) = bitsToHold words
@@ -116,7 +132,9 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
                       yield Exchange(name, 1)
 
                   if access <> ReadOnly then
-                      yield WriteWord name ]
+                      yield WriteWord name
+
+          yield! [ OwnName; OwnCore; SendTo; SendCell false; SendCell true; Receive; EndThread ] ]
 
     if operations.Length > (1 <<< externalIndexWidth) then
         failwith
@@ -134,10 +152,16 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
           dataMove = dataMove }
 
     match operation with
-    | TakeField _ -> shaped true 1
+    | TakeField _
+    | OwnName
+    | OwnCore
+    | Receive -> shaped true 1
     | PutField _
     | Offer _
+    | SendTo
+    | SendCell _
     | WriteWord _ -> shaped false -1
+    | EndThread -> shaped false 0
     | Exchange(_, 2) -> shaped true -1
     | Exchange _ -> shaped true 0
 
@@ -168,6 +192,37 @@ let streamFields (kind: ForthKind) (port: string) : (string * NumberFormat) list
     | Some(StreamIn(_, fields))
     | Some(StreamOut(_, fields)) -> fields
     | _ -> failwith $"core kind '{kind.name}' has no stream called '{port}'"
+
+/// How a thread's name is laid in a cell, low bits first: the generation
+/// count of its slot, the slot, a bit that says the destination is the
+/// core's thread creator and no thread, and the node.
+type NameLayout =
+    { generationBits: int
+      slotBits: int
+      nodeBits: int }
+
+    member this.width = this.generationBits + this.slotBits + 1 + this.nodeBits
+
+/// What a name says, taken apart.
+type Name =
+    { node: int
+      creator: bool
+      slot: int
+      generation: int }
+
+let nameCell (layout: NameLayout) (name: Name) : uint64 =
+    uint64 name.generation
+    ||| (uint64 name.slot <<< layout.generationBits)
+    ||| ((if name.creator then 1UL else 0UL) <<< (layout.generationBits + layout.slotBits))
+    ||| (uint64 name.node <<< (layout.generationBits + layout.slotBits + 1))
+
+let nameOfCell (layout: NameLayout) (cell: uint64) : Name =
+    let field (low: int) (bits: int) = int ((cell >>> low) &&& cellMask bits)
+
+    { generation = field 0 layout.generationBits
+      slot = field layout.generationBits layout.slotBits
+      creator = field (layout.generationBits + layout.slotBits) 1 = 1
+      node = field (layout.generationBits + layout.slotBits + 1) layout.nodeBits }
 
 /// A compiled program for one core kind, and what the compiler derived
 /// from it.

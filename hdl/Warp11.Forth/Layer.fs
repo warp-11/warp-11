@@ -12,7 +12,11 @@ open Warp11.Forth.Ports
 
 /// The most cells each of a thread's stacks may hold. Stated, not derived:
 /// code that arrives after the build may need more than the built program.
-type StackDepths = { data: int; returns: int }
+type StackDepths =
+    { data: int
+      returns: int
+      /// The most cells of messages that wait for one thread.
+      mailbox: int }
 
 /// A port as the layer sees it, whatever its pins are typed as.
 type LayerPort =
@@ -131,6 +135,9 @@ let forthKind (name: string) (cellWidth: int) (depths: StackDepths) (ports: Kind
     if depths.data < 1 || depths.returns < 1 then
         failwith $"core kind '{name}': a stack holds one cell at least"
 
+    if depths.mailbox < 1 then
+        failwith $"core kind '{name}': a mailbox holds one cell at least"
+
     { kind = kind
       depths = depths
       declare = fun p noted -> ports (KindPorts(p, noted)) }
@@ -161,9 +168,18 @@ type ForthBuild =
       returnStack: MemoryStorage
       answers: MemoryStorage
       code: MemoryStorage
-      ring: MemoryStorage }
+      /// The ring of runnable slots and the ring of free ones.
+      ring: MemoryStorage
+      /// The mailboxes, their pointers and the slots' generation counts.
+      mailboxes: MemoryStorage
+      /// This core's number among the nodes that exchange messages.
+      node: int
+      /// Bits of a name that say the node.
+      nodeBits: int
+      /// Bits of a name that count how often its slot has been reused.
+      generationBits: int }
 
-    /// `slots` threads, every memory in block RAM.
+    /// `slots` threads, every memory in block RAM, node zero of sixteen.
     static member allBlock(slots: int) : ForthBuild =
         { slots = slots
           records = InBlock
@@ -171,19 +187,39 @@ type ForthBuild =
           returnStack = InBlock
           answers = InBlock
           code = InBlock
-          ring = InBlock }
+          ring = InBlock
+          mailboxes = InBlock
+          node = 0
+          nodeBits = 4
+          generationBits = 4 }
 
-/// A core's boundary: the kind's own ports, the stream threads arrive on,
-/// and the fault.
+    /// How this build lays a thread's name in a cell.
+    member this.names: NameLayout =
+        { generationBits = this.generationBits
+          slotBits = bitsToHold this.slots
+          nodeBits = this.nodeBits }
+
+/// A core's boundary: the kind's own ports, the messages in and out, and
+/// the two signs that something went wrong.
 type ForthCore<'ports> =
     { ports: 'ports
-      /// A beat starts a thread at its address, in a free slot.
-      spawn: StreamInputPorts<Expr list>
+      /// Messages for this core's threads and its thread creator.
+      messagesIn: StreamInputPorts<Expr list>
+      /// Messages its threads send to other nodes.
+      messagesOut: StreamOutputPorts<Expr list>
       /// A thread overran a stack and was stopped. Stays up.
-      fault: Expr }
+      fault: Expr
+      /// A message was for a thread that is not there. Stays up.
+      undelivered: Expr }
 
-/// The one field of a spawn.
-let spawnLayout = layoutOfList [ "address", unsignedInt addressWidth ]
+/// One beat of a message: where it is going, the node it came from, one
+/// cell, and whether the cell is the message's last.
+let messageLayout (cellWidth: int) (nodeBits: int) =
+    layoutOfList
+        [ "destination", unsignedInt cellWidth
+          "source", unsignedInt nodeBits
+          "cell", unsignedInt cellWidth
+          "last", unsignedInt 1 ]
 
 let private memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) (wordBits: int) =
     match storage with
@@ -212,8 +248,21 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
     let countBits = bitsToHold (slots + 1)
     let dataBits = bitsToHold (kind.depths.data + 1)
     let returnBits = bitsToHold (kind.depths.returns + 1)
-    let recordWidth = addressWidth + cellWidth + dataBits + returnBits + 1
+    let generationBits = build.generationBits
+    let mailBits = bitsToHold (kind.depths.mailbox + 1)
+    let recordWidth = addressWidth + cellWidth + dataBits + returnBits + 1 + generationBits
     let operations = externalOperations kind.kind
+    let names = build.names
+    let slotBitsOfName = names.slotBits
+
+    if generationBits < 1 || build.nodeBits < 1 then
+        failwith $"core kind '{name}': a name has one bit of generation count and one of node at least"
+
+    if names.width > cellWidth then
+        failwith $"core kind '{name}': a name is %d{names.width} bits (node, slot, generation count) and a cell is %d{cellWidth}"
+
+    if build.node < 0 || build.node >= (1 <<< build.nodeBits) then
+        failwith $"core kind '{name}': node %d{build.node} does not fit %d{build.nodeBits} bits"
 
     if slots < 2 || slots <> (1 <<< slotBits) then
         failwith $"core kind '{name}': %d{slots} slots; the ring wraps by overflow, so the count is a power of two, two at least"
@@ -242,7 +291,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             | _ -> 1)
         |> List.fold max 1
 
-    let answerWidth = answerCells * cellWidth
+    let answerWidth = answerCells * cellWidth + 1
+    let messages = messageLayout cellWidth build.nodeBits
 
     defModule
         name
@@ -250,17 +300,24 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             reached.Clear()
 
             { ports = kind.declare p (fun port pins -> reached.Add(port, pins))
-              spawn = streamInputPortsAs p "spawn" spawnLayout
-              fault = p.outPort "fault" 1 })
+              messagesIn = streamInputPortsAs p "messages_in" messages
+              messagesOut = streamOutputPortsAs p "messages_out" messages
+              fault = p.outPort "fault" 1
+              undelivered = p.outPort "undelivered" 1 })
         (fun io ->
-            let pack (pc: Expr) (top: Expr) (dataPointer: Expr) (returnPointer: Expr) (awaiting: Expr) =
-                cat awaiting (cat returnPointer (cat dataPointer (cat top pc)))
+            let pack (pc: Expr) (top: Expr) (dataPointer: Expr) (returnPointer: Expr) (awaiting: Expr) (generation: Expr) =
+                cat generation (cat awaiting (cat returnPointer (cat dataPointer (cat top pc))))
 
             let records = memoryOf build.records "records" slotBits recordWidth
             let dataStack = memoryOf build.dataStack "data_stack" (slotBits + dataBits) cellWidth
             let returnStack = memoryOf build.returnStack "return_stack" (slotBits + returnBits) cellWidth
             let answers = memoryOf build.answers "answers" slotBits answerWidth
             let ring = memoryOf build.ring "ring" slotBits slotBits
+            let freeRing = memoryOf build.ring "free_ring" slotBits slotBits
+            let mailbox = memoryOf build.mailboxes "mailbox" (slotBits + mailBits) (cellWidth + 1)
+            let pointersWidth = 2 * mailBits + 1
+            let mailPointers = memoryOf build.mailboxes "mail_pointers" slotBits pointersWidth
+            let generations = memoryOf build.mailboxes "generations" slotBits (generationBits + 1)
 
             let code =
                 match build.code with
@@ -271,23 +328,134 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let wakeSlot = wire "wake_slot" slotBits
             let wakeAnswer = wire "wake_answer" answerWidth
 
-            let spawned = reg "spawned" countBits
-            let spawnedSlot = wire "spawned_slot" slotBits
-            slice (slotBits - 1) 0 spawned ==> spawnedSlot
-            let spawn = streamSource io.spawn
-            let spawnOpen = wireBit "spawn_open"
-            (bnot wakeValid &&& bnot (eq spawned (uint64 slots))) ==> spawnOpen
-            spawnOpen ==> spawn.ready
-            let spawnTake = wireBit "spawn_take"
-            (spawn.valid &&& spawnOpen) ==> spawnTake
-            If spawnTake (fun () -> (spawned + 1UL) ==> spawned)
+            let turn = wireBit "turn"
+            let starts = wireBit "starts"
+            let ends = wireBit "ends"
+            let slot3 = reg "slot_3" slotBits
+
+            // Free slots: those never used, counted, and those threads have
+            // left, in a ring read one ahead.
+            let fresh = reg "free_fresh" countBits
+            let freeHead = reg "free_head" slotBits
+            let freeTail = reg "free_tail" slotBits
+            let freeCount = reg "free_count" countBits
+            let freeNext = reg "free_next" slotBits
+            let freeNextValid = regBit "free_next_valid"
+            let freeFetching = regBit "free_fetching"
+            let freeRead = readOf build.ring freeRing "free_read" slotBits freeHead
+            memWrite freeRing freeTail slot3 ends
+            If ends (fun () -> (freeTail + 1UL) ==> freeTail)
+            let freeFetch = wireBit "free_fetch"
+            (bnot freeNextValid &&& bnot freeFetching &&& bnot (eq freeCount 0UL)) ==> freeFetch
+            freeFetch ==> freeFetching
+
+            let freeUsed = wireBit "free_used"
+
+            ifElse
+                [ freeFetching,
+                  (fun () ->
+                      freeRead ==> freeNext
+                      1UL ==> freeNextValid
+                      (freeHead + 1UL) ==> freeHead)
+                  freeUsed, (fun () -> 0UL ==> freeNextValid) ]
+
+            ifElse
+                [ ends &&& bnot freeFetching, (fun () -> (freeCount + 1UL) ==> freeCount)
+                  freeFetching &&& bnot ends, (fun () -> (freeCount - 1UL) ==> freeCount) ]
+
+            let freeSlot = wire "free_slot" slotBits
+            mux freeNextValid freeNext (slice (slotBits - 1) 0 fresh) ==> freeSlot
+            let freeThere = wireBit "free_there"
+            (freeNextValid ||| bnot (eq fresh (uint64 slots))) ==> freeThere
+
+            // The beat being taken in: from the port, or from one of this
+            // core's own threads, one message at a time.
+            let incoming = streamSource io.messagesIn
+            let incomingFields = io.messagesIn.layout.pack incoming.payload
+            let localValid = wireBit "send_local_valid"
+            let localDestination = wire "send_local_destination" cellWidth
+            let localCell = wire "send_local_cell" cellWidth
+            let localLast = wireBit "send_local_last"
+            let acceptBusy = regBit "accept_busy"
+            let acceptFromLocal = regBit "accept_from_local"
+            let acceptLocal = wireBit "accept_local"
+            let acceptState = reg "accept_state" 2
+            mux (acceptBusy ||| bnot (eq acceptState 0UL)) acceptFromLocal (localValid &&& bnot incoming.valid) ==> acceptLocal
+            let beatValid = wireBit "accept_valid"
+            mux acceptLocal localValid incoming.valid ==> beatValid
+            let beatDestination = wire "accept_destination" cellWidth
+            mux acceptLocal localDestination incomingFields[0] ==> beatDestination
+            let beatCell = wire "accept_cell" cellWidth
+            mux acceptLocal localCell incomingFields[2] ==> beatCell
+            let beatLast = wireBit "accept_last"
+            mux acceptLocal localLast incomingFields[3] ==> beatLast
+            let toGeneration = wire "accept_generation" generationBits
+            slice (generationBits - 1) 0 beatDestination ==> toGeneration
+            let toSlot = wire "accept_slot" slotBits
+            slice (generationBits + slotBits - 1) generationBits beatDestination ==> toSlot
+            let toCreator = wireBit "accept_creator"
+            slice (generationBits + slotBits) (generationBits + slotBits) beatDestination ==> toCreator
+            let toNode = wire "accept_node" build.nodeBits
+            slice (names.width - 1) (generationBits + slotBits + 1) beatDestination ==> toNode
+            let elsewhere = wireBit "accept_elsewhere"
+            (bnot acceptLocal &&& bnot (eq toNode (uint64 build.node))) ==> elsewhere
+            let acceptTake = wireBit "accept_take"
+            (acceptTake &&& bnot acceptLocal) ==> incoming.ready
+
+            ifElse
+                [ acceptTake,
+                  (fun () ->
+                      bnot beatLast ==> acceptBusy
+                      acceptLocal ==> acceptFromLocal)
+                  eq acceptState 0UL, (fun () -> acceptLocal ==> acceptFromLocal) ]
+
+            // The mailboxes: one event at a time. A thread asking for a
+            // cell, a beat for a thread, or a slot being made new.
+            let mailState = reg "mail_state" 2
+            let mailKind = reg "mail_kind" 2
+            let mailSlot = reg "mail_slot" slotBits
+            let mailCell = reg "mail_cell" (cellWidth + 1)
+            let mailIdle = wireBit "mail_idle"
+            eq mailState 0UL ==> mailIdle
+            let mailLooks = wireBit "mail_looks"
+            eq mailState 1UL ==> mailLooks
+            let mailStalled = regBit "mail_stalled"
+            let receiveAsks = wireBit "receive_asks"
+
+            // The thread creator: a message to this core makes a thread at
+            // the address in its first cell and pushes each cell after it.
+            let buildActive = regBit "build_active"
+            let buildSlot = reg "build_slot" slotBits
+            let buildWait = reg "build_wait" 2
+            let buildWanted = wireBit "build_wanted"
+            (beatValid &&& eq acceptState 0UL &&& bnot elsewhere &&& toCreator) ==> buildWanted
+            let buildTake = wireBit "build_take"
+
+            (buildWanted &&& bnot wakeValid &&& eq buildWait 0UL &&& (buildActive ||| (freeThere &&& mailIdle)))
+            ==> buildTake
+
+            let buildFirst = wireBit "build_first"
+            (buildTake &&& bnot buildActive) ==> buildFirst
+            let buildInto = wire "build_into" slotBits
+            mux buildActive buildSlot freeSlot ==> buildInto
+
+            ifElse
+                [ buildTake, (fun () -> 3UL ==> buildWait)
+                  bnot (eq buildWait 0UL), (fun () -> (buildWait - 1UL) ==> buildWait) ]
+
+            If buildTake (fun () ->
+                bnot beatLast ==> buildActive
+                buildInto ==> buildSlot)
+
+            (buildFirst &&& freeNextValid) ==> freeUsed
+            If (buildFirst &&& bnot freeNextValid) (fun () -> (fresh + 1UL) ==> fresh)
 
             let head = reg "ring_head" slotBits
             let tail = reg "ring_tail" slotBits
             let waiting = reg "ring_waiting" countBits
             let ringHolds = bnot (eq waiting 0UL)
             let pop = wireBit "ring_pop"
-            (bnot wakeValid &&& bnot spawnTake &&& ringHolds) ==> pop
+            (bnot wakeValid &&& bnot buildTake &&& ringHolds) ==> pop
             let headNext = wire "ring_head_next" slotBits
             mux pop (head + 1UL) head ==> headNext
             headNext ==> head
@@ -308,18 +476,22 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   pop &&& bnot push, (fun () -> (waiting - 1UL) ==> waiting) ]
 
             let take = wireBit "take"
-            (wakeValid ||| spawnTake ||| ringHolds) ==> take
+            (wakeValid ||| buildTake ||| ringHolds) ==> take
             let slot1 = wire "slot_1" slotBits
-            mux wakeValid wakeSlot (mux spawnTake spawnedSlot headSlot) ==> slot1
+            mux wakeValid wakeSlot (mux buildTake buildInto headSlot) ==> slot1
 
             let valid2 = regBit "valid_2"
             let slot2 = reg "slot_2" slotBits
-            let spawning2 = regBit "spawning_2"
-            let address2 = reg "address_2" addressWidth
+            let building2 = regBit "building_2"
+            let first2 = regBit "building_first_2"
+            let last2 = regBit "building_last_2"
+            let cell2 = reg "building_cell_2" cellWidth
             take ==> valid2
             slot1 ==> slot2
-            spawnTake ==> spawning2
-            List.head (io.spawn.layout.pack spawn.payload) ==> address2
+            buildTake ==> building2
+            buildFirst ==> first2
+            beatLast ==> last2
+            beatCell ==> cell2
 
             memWrite answers wakeSlot wakeAnswer wakeValid
             let recordRead = readOf build.records records "record_read" recordWidth slot1
@@ -329,17 +501,21 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let topOf (source: Expr) = field source addressWidth cellWidth
             let dataPointerOf (source: Expr) = field source (addressWidth + cellWidth) dataBits
             let returnPointerOf (source: Expr) = field source (addressWidth + cellWidth + dataBits) returnBits
-            let awaitingOf (source: Expr) = field source (recordWidth - 1) 1
+            let awaitingOf (source: Expr) = field source (addressWidth + cellWidth + dataBits + returnBits) 1
+            let generationOf (source: Expr) = field source (recordWidth - generationBits) generationBits
 
             let valid3 = regBit "valid_3"
-            let slot3 = reg "slot_3" slotBits
-            let spawning3 = regBit "spawning_3"
-            let address3 = reg "address_3" addressWidth
+            let building3 = regBit "building_3"
+            let first3 = regBit "building_first_3"
+            let last3 = regBit "building_last_3"
+            let cell3 = reg "building_cell_3" cellWidth
             let held = reg "record_held" recordWidth
             valid2 ==> valid3
             slot2 ==> slot3
-            spawning2 ==> spawning3
-            address2 ==> address3
+            building2 ==> building3
+            first2 ==> first3
+            last2 ==> last3
+            cell2 ==> cell3
             recordRead ==> held
 
             let fetch = wire "fetch_address" fetchBits
@@ -359,6 +535,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             returnPointerOf held ==> returnPointer
             let awaiting = wireBit "awaiting"
             awaitingOf held ==> awaiting
+            let generation = wire "generation" generationBits
+            generationOf held ==> generation
 
             let flag position = slice position position instruction
             let group = slice 14 13 instruction
@@ -374,10 +552,10 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let externalIndex = slice (externalIndexWidth - 1) 0 instruction
             let takesResult = flag 10
 
-            let turn = wireBit "turn"
-            (valid3 &&& bnot spawning3) ==> turn
-            let starts = wireBit "starts"
-            (valid3 &&& spawning3) ==> starts
+            (valid3 &&& bnot building3) ==> turn
+            (valid3 &&& building3 &&& first3) ==> starts
+            let pushes = wireBit "pushes"
+            (valid3 &&& building3 &&& bnot first3) ==> pushes
 
             let indexed = List.indexed operations
             let indexOf (wanted: ExternalOperation) = indexed |> List.find (snd >> (=) wanted) |> fst
@@ -393,8 +571,20 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let puts =
                 [ for index, operation in indexed do
                       match operation with
-                      | PutField _ -> yield index
+                      | PutField _
+                      | SendTo -> yield index
                       | _ -> () ]
+
+            let isOwnName = wireBit "is_own_name"
+            named (indexOf OwnName) ==> isOwnName
+            let isOwnCore = wireBit "is_own_core"
+            named (indexOf OwnCore) ==> isOwnCore
+            let isEnd = wireBit "is_end"
+            named (indexOf EndThread) ==> isEnd
+            let isReceive = wireBit "is_receive"
+            named (indexOf Receive) ==> isReceive
+            let isImmediate = wireBit "is_immediate"
+            (isOwnName ||| isOwnCore ||| isEnd) ==> isImmediate
 
             let isPut = wireBit "is_put"
             anyOf puts ==> isPut
@@ -402,11 +592,13 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             anyOf (List.map fst laterTakes) ==> isLaterTake
             let putOpen = wireBit "put_open"
             let asks = wireBit "asks"
-            (turn &&& isExternal &&& bnot isPut &&& bnot isLaterTake &&& bnot awaiting) ==> asks
+            (turn &&& isExternal &&& bnot isPut &&& bnot isLaterTake &&& bnot isImmediate &&& bnot awaiting) ==> asks
             let runs = wireBit "runs"
 
-            (turn &&& (bnot isExternal ||| isLaterTake ||| (isPut &&& putOpen) ||| (bnot isPut &&& awaiting)))
+            (turn &&& (bnot isExternal ||| isLaterTake ||| isImmediate ||| (isPut &&& putOpen) ||| (bnot isPut &&& awaiting)))
             ==> runs
+
+            (asks &&& isReceive) ==> receiveAsks
 
             let completes = wireBit "completes"
 
@@ -418,7 +610,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let widened (narrow: Expr) = asUInt (pad cellWidth narrow)
             let noAnswer = lit 0UL answerWidth
-            let asAnswer (cells: Expr) = if width cells = answerWidth then cells else cat (lit 0UL (answerWidth - width cells)) cells
+            let asAnswer (cells: Expr) = cat (lit 0UL (answerWidth - width cells)) cells
 
             // Each port hands back: its park, whether it is ready to wake
             // its thread, the wire that says it may, the thread, the
@@ -574,7 +766,178 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                                         0UL ==> gone
                                         0UL ==> busy) ]
 
-                              yield parks, gone, landed, asker, noAnswer, None ]
+                              yield parks, gone, landed, asker, noAnswer, None
+
+                  // Sending: one thread holds it from the destination to
+                  // the message's last cell, a cell at a time.
+                  let claimed = regBit "send_claimed"
+                  let claimant = reg "send_claimant" slotBits
+                  let destination = reg "send_destination" cellWidth
+                  let cell = reg "send_cell" cellWidth
+                  let last = regBit "send_last"
+                  let offering = regBit "send_offering"
+                  let gone = regBit "send_gone"
+                  let parks = wireBit "send_parks"
+                  let isCell = named (indexOf (SendCell false)) ||| named (indexOf (SendCell true))
+                  (asks &&& isCell &&& claimed &&& eq claimant slot3 &&& bnot offering &&& bnot gone) ==> parks
+                  let landed = wireBit "send_landed"
+                  let sendNode = wire "send_node" build.nodeBits
+                  slice (names.width - 1) (generationBits + slotBits + 1) destination ==> sendNode
+                  let here = wireBit "send_here"
+                  eq sendNode (uint64 build.node) ==> here
+                  (offering &&& here) ==> localValid
+                  destination ==> localDestination
+                  cell ==> localCell
+                  last ==> localLast
+                  let source = wire "send_source" build.nodeBits
+                  lit (uint64 build.node) build.nodeBits ==> source
+                  let lastOut = wire "send_last_out" 1
+                  last ==> lastOut
+                  let leaving = wireBit "send_leaving"
+                  (offering &&& bnot here) ==> leaving
+                  streamDrive io.messagesOut leaving [ destination; source; cell; lastOut ]
+                  let taken = wireBit "send_taken"
+                  ((leaving &&& io.messagesOut.ready) ||| (acceptTake &&& acceptLocal)) ==> taken
+
+                  ifElse
+                      [ parks,
+                        (fun () ->
+                            1UL ==> offering
+                            top ==> cell
+                            named (indexOf (SendCell true)) ==> last)
+                        taken,
+                        (fun () ->
+                            0UL ==> offering
+                            1UL ==> gone)
+                        landed,
+                        (fun () ->
+                            0UL ==> gone
+                            If last (fun () -> 0UL ==> claimed))
+                        completes &&& isExternal &&& named (indexOf SendTo),
+                        (fun () ->
+                            1UL ==> claimed
+                            slot3 ==> claimant
+                            top ==> destination) ]
+
+                  yield parks, gone, landed, claimant, noAnswer, Some(named (indexOf SendTo) &&& bnot claimed)
+
+                  // Receiving: the mailboxes hand the cell over as an
+                  // answer, its last mark above it.
+                  let parks = wireBit "receive_parks"
+                  let resetting = wireBit "mail_resetting"
+                  buildFirst ==> resetting
+                  (receiveAsks &&& mailIdle &&& bnot resetting) ==> parks
+                  let landed = wireBit "receive_landed"
+                  let delivering = wireBit "mail_delivering"
+                  (eq acceptState 2UL &&& bnot mailStalled &&& mailIdle &&& bnot resetting &&& bnot receiveAsks) ==> delivering
+                  let pointersAt = wire "mail_pointers_at" slotBits
+                  mux resetting buildInto (mux parks slot3 toSlot) ==> pointersAt
+                  let pointers = readOf build.mailboxes mailPointers "mail_pointers_read" pointersWidth pointersAt
+                  let mailHead = wire "mail_head" mailBits
+                  slice (mailBits - 1) 0 pointers ==> mailHead
+                  let mailTail = wire "mail_tail" mailBits
+                  slice (2 * mailBits - 1) mailBits pointers ==> mailTail
+                  let mailWaiting = wireBit "mail_waiting"
+                  slice (2 * mailBits) (2 * mailBits) pointers ==> mailWaiting
+                  let holds = wireBit "mail_holds"
+                  bnot (eq mailHead mailTail) ==> holds
+                  let full = wireBit "mail_full"
+                  eq (mailTail + 1UL) mailHead ==> full
+                  let stored = readOf build.mailboxes mailbox "mail_stored" (cellWidth + 1) (cat mailSlot mailHead)
+                  let isReceiveKind = eq mailKind 0UL
+                  let isDeliverKind = eq mailKind 1UL
+                  let isResetKind = eq mailKind 2UL
+                  let hands = wireBit "mail_hands"
+                  (mailLooks &&& isDeliverKind &&& mailWaiting) ==> hands
+                  let stores = wireBit "mail_stores"
+                  (mailLooks &&& isDeliverKind &&& bnot mailWaiting &&& bnot full) ==> stores
+                  let refuses = wireBit "mail_refuses"
+                  (mailLooks &&& isDeliverKind &&& bnot mailWaiting &&& full) ==> refuses
+                  let gives = wireBit "mail_gives"
+                  (mailLooks &&& isReceiveKind &&& holds) ==> gives
+                  let waits = wireBit "mail_waits"
+                  (mailLooks &&& isReceiveKind &&& bnot holds) ==> waits
+                  memWrite mailbox (cat mailSlot mailTail) mailCell stores
+                  let one = lit 1UL 1
+                  let none = lit 0UL 1
+
+                  memWrite
+                      mailPointers
+                      mailSlot
+                      (mux
+                          (mailLooks &&& isResetKind)
+                          (lit 0UL pointersWidth)
+                          (mux
+                              stores
+                              (cat none (cat (mailTail + 1UL) mailHead))
+                              (mux gives (cat none (cat mailTail (mailHead + 1UL))) (cat (mux waits one none) (cat mailTail mailHead)))))
+                      mailLooks
+
+                  ifElse
+                      [ resetting,
+                        (fun () ->
+                            1UL ==> mailState
+                            2UL ==> mailKind
+                            buildInto ==> mailSlot)
+                        parks,
+                        (fun () ->
+                            1UL ==> mailState
+                            0UL ==> mailKind
+                            slot3 ==> mailSlot
+                            0UL ==> mailStalled)
+                        delivering,
+                        (fun () ->
+                            1UL ==> mailState
+                            1UL ==> mailKind
+                            toSlot ==> mailSlot
+                            cat beatLast beatCell ==> mailCell)
+                        gives, (fun () -> 2UL ==> mailState)
+                        hands, (fun () -> 3UL ==> mailState)
+                        mailLooks,
+                        (fun () ->
+                            0UL ==> mailState
+                            If refuses (fun () -> 1UL ==> mailStalled))
+                        eq mailState 2UL,
+                        (fun () ->
+                            stored ==> mailCell
+                            3UL ==> mailState)
+                        landed, (fun () -> 0UL ==> mailState) ]
+
+                  // A beat for a thread: its slot's generation count is
+                  // read and compared, then the mailboxes are asked.
+                  let alive = readOf build.mailboxes generations "generation_read" (generationBits + 1) toSlot
+                  let aliveGeneration = wire "accept_alive_generation" generationBits
+                  slice (generationBits - 1) 0 alive ==> aliveGeneration
+                  let aliveBit = wireBit "accept_alive"
+                  slice generationBits generationBits alive ==> aliveBit
+                  let known = wireBit "accept_known"
+                  (aliveBit &&& eq aliveGeneration toGeneration) ==> known
+                  let drops = wireBit "accept_drops"
+
+                  ((beatValid &&& eq acceptState 0UL &&& elsewhere) ||| (eq acceptState 1UL &&& bnot known))
+                  ==> drops
+
+                  (drops ||| buildTake ||| (eq acceptState 3UL &&& (hands ||| stores))) ==> acceptTake
+
+                  ifElse
+                      [ beatValid &&& eq acceptState 0UL &&& bnot elsewhere &&& bnot toCreator, (fun () -> 1UL ==> acceptState)
+                        eq acceptState 1UL, (fun () -> mux known (lit 2UL 2) (lit 0UL 2) ==> acceptState)
+                        delivering, (fun () -> 3UL ==> acceptState)
+                        eq acceptState 3UL, (fun () -> mux refuses (lit 2UL 2) (lit 0UL 2) ==> acceptState) ]
+
+                  let undelivered = regBit "undelivered_held"
+                  If drops (fun () -> 1UL ==> undelivered)
+                  undelivered ==> io.undelivered
+
+                  let received = wire "receive_answer" answerWidth
+
+                  (if answerWidth = cellWidth + 1 then
+                       mailCell :> Expr
+                   else
+                       cat (slice cellWidth cellWidth mailCell) (cat (lit 0UL (answerWidth - cellWidth - 1)) (slice (cellWidth - 1) 0 mailCell)))
+                  ==> received
+
+                  yield parks, eq mailState 3UL, landed, mailSlot, received, None ]
 
             let parks = wireBit "parks"
             devices |> List.fold (fun any (park, _, _, _, _, _) -> any ||| park) (lit 0UL 1) ==> parks
@@ -607,6 +970,18 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 (fun chosen (index, field) -> mux (named index) (slice ((field + 1) * cellWidth - 1) (field * cellWidth) answer) chosen)
                 (slice (cellWidth - 1) 0 answer)
             ==> answerCell
+
+            let more = wireBit "receive_more"
+            (isExternal &&& isReceive &&& bnot (slice (answerWidth - 1) (answerWidth - 1) answer)) ==> more
+
+            let nameOf (creator: bool) (slot: Expr) (count: Expr) =
+                let named = cat (lit (uint64 build.node) build.nodeBits) (cat (lit (if creator then 1UL else 0UL) 1) (cat slot count))
+                if names.width = cellWidth then named else cat (lit 0UL (cellWidth - names.width)) named
+
+            let ownName = wire "own_name" cellWidth
+            nameOf false slot3 generation ==> ownName
+            let ownCore = wire "own_core" cellWidth
+            nameOf true (lit 0UL slotBits) (lit 0UL generationBits) ==> ownCore
 
             let flagOf condition = mux condition (lit (cellMask cellWidth) cellWidth) (lit 0UL cellWidth)
             let high = cellWidth - 1
@@ -654,7 +1029,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             mux
                 isLiteral
                 (cat (lit 0UL (cellWidth - literalWidth)) (slice (literalWidth - 1) 0 instruction))
-                (mux (isExternal &&& takesResult) answerCell computed)
+                (mux (isExternal &&& isOwnName) ownName (mux (isExternal &&& isOwnCore) ownCore (mux (isExternal &&& takesResult) answerCell computed)))
             ==> newTop
 
             let dataMove = wire "data_move" 2
@@ -664,8 +1039,11 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let returnMove = wire "return_move" 2
 
-            mux isCall (lit 1UL 2) (mux isCompute (slice 6 5 instruction) (mux (isExternal &&& returns) (lit 3UL 2) (lit 0UL 2)))
+            mux isCall (lit 1UL 2) (mux isCompute (slice 6 5 instruction) (mux (isExternal &&& returns &&& bnot more) (lit 3UL 2) (lit 0UL 2)))
             ==> returnMove
+
+            let leavesThread = wireBit "leaves_thread"
+            ((returns &&& bnot more &&& eq returnPointer 0UL) ||| (isExternal &&& isEnd)) ==> leavesThread
 
             let movedBy (move: Expr) (pointer: Expr) =
                 mux (eq move 1UL) (pointer + 1UL) (mux (eq move 3UL) (pointer - 1UL) pointer)
@@ -679,11 +1057,17 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 (eq move 1UL &&& eq pointer (uint64 depth)) ||| (eq move 3UL &&& eq pointer 0UL)
 
             let overruns = wireBit "overruns"
-            (runs &&& (leaves dataMove dataPointer kind.depths.data ||| leaves returnMove returnPointer kind.depths.returns)) ==> overruns
+
+            (runs &&& bnot leavesThread &&& (leaves dataMove dataPointer kind.depths.data ||| leaves returnMove returnPointer kind.depths.returns))
+            ==> overruns
+
             (runs &&& bnot overruns) ==> completes
+            (completes &&& leavesThread) ==> ends
+            let stacks = wireBit "build_stacks"
+            (pushes &&& bnot (eq dataPointer (uint64 kind.depths.data))) ==> stacks
 
             let fault = regBit "fault_held"
-            If overruns (fun () -> 1UL ==> fault)
+            If (overruns ||| (pushes &&& bnot stacks)) (fun () -> 1UL ==> fault)
             fault ==> io.fault
 
             let following = wire "following" addressWidth
@@ -693,11 +1077,13 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             mux
                 (isJump ||| isCall ||| (isBranch &&& eq top 0UL))
                 target
-                (mux returns (slice (addressWidth - 1) 0 returnTop) following)
+                (mux more pc (mux returns (slice (addressWidth - 1) 0 returnTop) following))
             ==> nextPc
 
             let writesNext = isLiteral ||| (isCompute &&& flag 10) ||| (isExternal &&& eq dataMove 1UL)
-            memWrite dataStack (cat slot3 dataPointerNext) top (completes &&& writesNext)
+            let pushedPointer = wire "build_pointer" dataBits
+            (dataPointer + 1UL) ==> pushedPointer
+            memWrite dataStack (cat slot3 (mux stacks pushedPointer dataPointerNext)) top ((completes &&& writesNext) ||| stacks)
 
             let returnCell = wire "return_cell" cellWidth
             mux isCall (pad cellWidth following) top ==> returnCell
@@ -705,17 +1091,25 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let zero (bits: int) = lit 0UL bits
 
+            let builtPc = wire "build_address" addressWidth
+            slice (addressWidth - 1) 0 cell3 ==> builtPc
+
             memWrite
                 records
                 slot3
                 (mux
                     starts
-                    (pack address3 (zero cellWidth) (zero dataBits) (zero returnBits) (zero 1))
+                    (pack builtPc (zero cellWidth) (zero dataBits) (zero returnBits) (zero 1) generation)
                     (mux
-                        completes
-                        (pack nextPc newTop dataPointerNext returnPointerNext (zero 1))
-                        (pack pc top dataPointer returnPointer (lit 1UL 1))))
-                (starts ||| completes ||| parks)
+                        stacks
+                        (pack pc cell3 pushedPointer returnPointer (zero 1) generation)
+                        (mux
+                            completes
+                            (pack nextPc newTop dataPointerNext returnPointerNext (zero 1) (mux ends (generation + 1UL) generation))
+                            (pack pc top dataPointer returnPointer (lit 1UL 1) generation))))
+                (starts ||| stacks ||| completes ||| parks)
 
-            (starts ||| completes ||| retries) ==> push
+            memWrite generations slot3 (mux ends (cat (lit 0UL 1) (generation + 1UL)) (cat (lit 1UL 1) generation)) (starts ||| ends)
+
+            ((starts &&& last3) ||| (stacks &&& last3) ||| (completes &&& bnot ends) ||| retries) ==> push
             slot3 ==> pushed)

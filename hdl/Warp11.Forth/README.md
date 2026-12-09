@@ -79,18 +79,22 @@ serveSocket core.ports.multiply (Fu.inPlace (Fu.multiplierWrapping (signedInt 32
 let variables = distributedMem "variables" 2 32
 serveWindow core.ports.data (lutReadWindow variables) (memWriteWindow variables)
 
-starts |> streamToInputPorts core.spawn   // a beat starts a thread at its address
-core.fault ==> fault                      // a thread overran a stack and was stopped
+arriving |> streamToInputPorts core.messagesIn        // messages for its threads and its thread creator
+streamOfOutputPorts core.messagesOut |> streamSink leaving   // messages its threads send to other nodes
+core.fault ==> fault                  // a thread overran a stack and was stopped
+core.undelivered ==> undelivered      // a message was for a thread that is not there
 ```
 
-**The kind** states its cell, how deep each stack may get, and its ports
-as a record. The compiler refuses a program it can prove goes deeper; a
+**The kind** states its cell, how deep each stack may get, how many cells
+of messages may wait for one thread, and its ports as a record. The compiler refuses a program it can prove goes deeper; a
 thread that overruns anyway is stopped and `fault` goes up.
 
 **The build** is the application's: `ForthBuild.allBlock 64` is 64 slots
 with every memory in block RAM, and any one can be changed
 (`{ ForthBuild.allBlock 64 with ring = InLutMemory }`). A program cannot
-tell. A board that lacks a storage refuses the build by name.
+tell. A board that lacks a storage refuses the build by name. The build
+also states the core's node number and how a thread's name divides a
+cell (`node`, `nodeBits`, `generationBits`).
 
 **The parent serves what the core reaches**, with the library's own
 pieces: a unit in place or shared, a window over any memory, streams.
@@ -101,6 +105,30 @@ called `multiply`); a window called `patches` is `patches@` and
 `patches!`; `variable`s live in the window called `data`, which plain `@`
 and `!` reach.
 
+**Threads and messages.** A thread starts when a message reaches the
+core's thread creator: its first cell is a word's address, and the cells
+after it are the new thread's stack. From Forth that is
+`with 1 2 this-core spawn walker`; from outside, the same beats on
+`messagesIn` (`messageLayout`: destination, source, cell, last), which is
+how the first thread starts. A thread ends when its word returns, or at
+`end-thread`, and its slot is free.
+
+```forth
+: child ( parent n -- )  swap >r  with dup dup 2* r> send  drop ;
+
+: main
+  with self 7 this-core spawn child
+  receive ( n twice )  echo out ;
+```
+
+`self` is the running thread's name, one cell a program passes round and
+never takes apart. `with 10 20 friend send` sends one message of two
+cells; `receive` takes one whole message and leaves its cells as the
+sender wrote them. The comment after `receive` is optional, and tells
+the compiler how many cells to count on. A message to a thread on
+another node leaves on `messagesOut`. One to a thread that has ended is
+dropped, and `undelivered` goes up and stays up.
+
 The compiler refuses, naming the line: a stack comment whose counts are not
 the body's, an `if` whose sides leave different depths, a loop that does not
 leave the stack as it found it, a bare `?dup`, a port the kind does not
@@ -108,7 +136,7 @@ declare, recursion.
 
 ## What is not here yet
 
-Threads started from Forth (`with … spawn`) and several cores (increment
-4); the debug port, breakpoints and the REPL (increment 5); `do … loop`,
-`execute`, arrays, `m*`, printing (increment 6). Until increment 4 a
-thread never ends and the only way to start one is a beat on `spawn`.
+The link between cores, destinations declared by name, a core's reports
+and the placing unit (increment 4b); the debug port, breakpoints and the
+REPL (increment 5); `do … loop`, `execute`, arrays, `m*`, printing
+(increment 6).

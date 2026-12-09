@@ -24,12 +24,18 @@ type Served = uint64 list -> uint64
 /// What is outside a core for one run: beats waiting on its streams in,
 /// units behind its sockets, memory behind its windows, and what its
 /// streams out have delivered.
+/// Where `Outside` keeps the beats a core's threads sent to other nodes:
+/// destination, source, cell, last.
+let messagesOut = "messages out"
+
 type Outside(kind: ForthKind, feeds: (string * uint64 list list) list, served: (string * Served) list) =
     let queues = System.Collections.Generic.Dictionary<string, uint64 list list>()
     let collected = System.Collections.Generic.Dictionary<string, ResizeArray<uint64 list>>()
     let memories = System.Collections.Generic.Dictionary<string, uint64[]>()
 
     do
+        collected[messagesOut] <- ResizeArray()
+
         for port in kind.ports do
             match port with
             | StreamIn(name, _) -> queues[name] <- feeds |> List.tryFind (fst >> (=) name) |> Option.map snd |> Option.defaultValue []
@@ -37,6 +43,13 @@ type Outside(kind: ForthKind, feeds: (string * uint64 list list) list, served: (
             | Window(name, words, _, _) -> memories[name] <- Array.zeroCreate words
             | Socket _ -> ()
 
+    let arriving = ResizeArray<uint64 * uint64 list>()
+
+    /// A message for the bench to send into the core after the threads it
+    /// starts: a destination and the cells.
+    member _.Send(destination: uint64, cells: uint64 list) = arriving.Add(destination, cells)
+
+    member _.Arriving: (uint64 * uint64 list) list = List.ofSeq arriving
     member _.Waiting(port: string) = queues[port]
     member _.Took(port: string) = queues[port] <- queues[port].Tail
     member _.Deliver(port: string, beat: uint64 list) = collected[port].Add beat
@@ -62,6 +75,12 @@ type LayerRun =
       retried: int
       /// Whether the fault output is up at the end.
       faulted: bool
+      /// Whether the undelivered output is up at the end.
+      undelivered: bool
+      /// Threads that ended.
+      ended: int
+      /// Threads alive at the end.
+      alive: int
       divergence: string option }
 
 type private Held = { result: uint64; wait: int }
@@ -121,6 +140,25 @@ let runLayer
               | Window(name, _, _, access) when access <> ReadOnly -> yield name, $"{name}_write", [ "index"; "word" ], true
               | _ -> () ]
 
+    let layout = build.names
+    let coreName = nameCell layout { node = build.node; creator = true; slot = 0; generation = 0 }
+    let generations: int[] = Array.zeroCreate build.slots
+    let mail = Array.init build.slots (fun _ -> System.Collections.Generic.Queue<uint64 * bool>())
+    let fromPort = System.Collections.Generic.Queue<uint64 * uint64 * bool>()
+    let fromThreads = System.Collections.Generic.Queue<uint64 * uint64 * bool>()
+    let toOthers = System.Collections.Generic.Queue<uint64 * uint64 * bool>()
+    let mutable startingAt: uint64 option = None
+    let mutable building: int option = None
+    let mutable startsWhole = false
+    let mutable lost = false
+    let mutable endedCount = 0
+
+    for address in starts do
+        fromPort.Enqueue(coreName, uint64 address, true)
+
+    let mutable started = 0
+    let mutable arrivingSent = false
+
     let threads = System.Collections.Generic.Dictionary<int, TwinState>()
     let answered = System.Collections.Generic.Dictionary<int, uint64>()
     let beats = System.Collections.Generic.Dictionary<int * string, uint64 list>()
@@ -136,7 +174,7 @@ let runLayer
 
         if up "completes" || up "overruns" then
             match threads.TryGetValue slot with
-            | false, _ -> Some $"the layer runs slot %d{slot}, which no spawn filled"
+            | false, _ -> Some $"the layer runs slot %d{slot}, which holds no thread"
             | true, state ->
                 let before =
                     [ differs "pc" (uint64 state.pc) (sim.Peek "pc"); differs "top" state.top (sim.Peek "top") ] |> List.tryPick id
@@ -145,8 +183,12 @@ let runLayer
                     match program.instructions[state.pc] with
                     | External e ->
                         match twin.operations[e.index] with
-                        | Exchange _ -> { complete = true; accepted = true; result = answered[slot] }
-                        | TakeField(port, field, _) -> { complete = true; accepted = false; result = beats[(slot, port)][field] }
+                        | Exchange _ -> { quietAnswer with accepted = true; result = answered[slot] }
+                        | TakeField(port, field, _) -> { quietAnswer with result = beats[(slot, port)][field] }
+                        | Receive when mail[slot].Count > 0 ->
+                            let cell, last = mail[slot].Dequeue()
+                            { quietAnswer with result = cell; more = not last }
+                        | Receive -> { quietAnswer with complete = false }
                         | _ -> quietAnswer
                     | _ -> quietAnswer
 
@@ -164,6 +206,16 @@ let runLayer
                     else
                         Some $"slot %d{slot}, pc %d{state.pc}: the twin faults ({message}) and the layer completes"
                 | None, Ok _ when up "overruns" -> Some $"slot %d{slot}, pc %d{state.pc}: the layer overruns and the twin does not"
+                | None, Ok after when not answer.complete -> Some $"slot %d{slot}, pc %d{state.pc}: the layer hands over a cell of a message nobody sent"
+                | None, Ok after when after.ended <> up "ends" ->
+                    let says = if after.ended then "ends" else "goes on"
+                    Some $"slot %d{slot}, pc %d{state.pc}: the twin says the thread {says} and the layer does not"
+                | None, Ok after when after.ended ->
+                    threads.Remove slot |> ignore
+                    generations[slot] <- (generations[slot] + 1) % (1 <<< layout.generationBits)
+                    mail[slot].Clear()
+                    endedCount <- endedCount + 1
+                    None
                 | None, Ok after ->
                     threads[slot] <- after
 
@@ -190,12 +242,16 @@ let runLayer
                 | Writing(port, index, word) ->
                     expected[$"{port}_write"] <- [ index; word ]
                     None
+                | Sending(destination, cell, last) ->
+                    (if (nameOfCell layout destination).node = build.node then fromThreads else toOthers).Enqueue(destination, cell, last)
+                    None
+                | Receiving -> None
                 | Quiet -> Some $"slot %d{slot}, pc %d{state.pc}: the layer parks a thread the twin has nothing to wait for"
-            | false, _ -> Some $"the layer parks slot %d{slot}, which no spawn filled"
+            | false, _ -> Some $"the layer parks slot %d{slot}, which holds no thread"
         else
             None
 
-    let rec go (pending: int list) (spawned: int) (cycle: int) (completed: int) (retried: int) =
+    let rec go (offered: bool) (cycle: int) (completed: int) (retried: int) =
         let ended (divergence: string option) =
             let violation = if sim.ViolationCount > 0 then Some $"the layer's own claims failed: %A{sim.Violations}" else None
 
@@ -203,14 +259,36 @@ let runLayer
               completed = completed
               retried = retried
               faulted = up "fault"
-              divergence = divergence |> Option.orElse violation }
+              undelivered = up "undelivered"
+              ended = endedCount
+              alive = threads.Count
+              divergence =
+                divergence
+                |> Option.orElse violation
+                |> Option.orElse (
+                    let shown = up "undelivered"
+
+                    if lost <> shown then
+                        Some $"undelivered is %b{shown} and the messages sent say %b{lost}"
+                    else
+                        None
+                ) }
 
         if finished () || cycle >= limit then
             ended None
         else
-            let offering = not pending.IsEmpty && chance ()
-            pokeFlag "spawn_valid" offering
-            if offering then poke "spawn_address" (uint64 pending.Head)
+            let offering = fromPort.Count > 0 && (offered || chance ())
+            pokeFlag "messages_in_valid" offering
+
+            if offering then
+                let destination, cell, last = fromPort.Peek()
+                poke "messages_in_destination" destination
+                poke "messages_in_source" 1UL
+                poke "messages_in_cell" cell
+                pokeFlag "messages_in_last" last
+
+            let outReady = chance ()
+            pokeFlag "messages_out_ready" outReady
 
             let arriving =
                 [ for name, fields in streamsIn ->
@@ -284,22 +362,87 @@ let runLayer
                           | true, waiting when waiting.wait > 0 -> held[pins] <- { waiting with wait = waiting.wait - 1 }
                           | _ -> () ]
 
-            let taken = offering && up "spawn_ready"
+            let pushCell (state: TwinState) (cell: uint64) =
+                let stack = Array.copy state.dataStack
+                stack[state.dataPointer + 1] <- state.top
 
-            if taken then
-                threads[spawned] <- { start twin with pc = pending.Head }
+                { state with
+                    dataStack = stack
+                    dataPointer = state.dataPointer + 1
+                    top = cell }
 
+            let messageWrong =
+                [ if outReady && up "messages_out_valid" then
+                      let beat = [ for field in [ "destination"; "source"; "cell"; "last" ] -> sim.Peek $"messages_out_{field}" ]
+
+                      if toOthers.Count = 0 then
+                          yield $"the layer sends %A{beat} to another node and no thread sent it"
+                      else
+                          let destination, cell, last = toOthers.Dequeue()
+                          let wanted = [ destination; uint64 build.node; cell; (if last then 1UL else 0UL) ]
+                          if beat <> wanted then yield $"to another node: the twin sends %A{wanted} and the layer %A{beat}"
+
+                      outside.Deliver(messagesOut, beat)
+
+                  if up "starts" then
+                      match startingAt with
+                      | None -> yield "the layer starts a thread and no message asked for one"
+                      | Some address ->
+                          let slot = int (sim.Peek "slot_3")
+
+                          threads[slot] <-
+                              { start twin with
+                                  pc = int address
+                                  core = coreName
+                                  name = nameCell layout { node = build.node; creator = false; slot = slot; generation = generations[slot] } }
+
+                          startingAt <- None
+                          building <- if startsWhole then None else Some slot
+                          started <- started + 1
+
+                          if started = starts.Length && not arrivingSent then
+                              arrivingSent <- true
+
+                              for destination, cells in outside.Arriving do
+                                  for position, cell in List.indexed cells do
+                                      fromPort.Enqueue((destination, cell, (position = cells.Length - 1)))
+
+                  if up "accept_take" then
+                      let local = up "accept_local"
+                      let queue = if local then fromThreads else fromPort
+
+                      if queue.Count = 0 then
+                          yield "the layer takes a beat of a message that nobody sent"
+                      else
+                          let destination, cell, last = queue.Dequeue()
+                          let name = nameOfCell layout destination
+
+                          if name.node <> build.node then
+                              lost <- true
+                          elif name.creator then
+                              match building with
+                              | Some slot ->
+                                  threads[slot] <- pushCell threads[slot] cell
+                                  if last then building <- None
+                              | None ->
+                                  startingAt <- Some cell
+                                  startsWhole <- last
+                          elif threads.ContainsKey name.slot && generations[name.slot] = name.generation then
+                              mail[name.slot].Enqueue(cell, last)
+                          else
+                              lost <- true ]
+
+            let taken = offering && up "messages_in_ready"
             let completes = up "completes"
             let retries = up "retries"
 
-            match List.tryHead wrong |> Option.orElse (turn ()) with
+            match List.tryHead wrong |> Option.orElse (List.tryHead messageWrong) |> Option.orElse (turn ()) with
             | Some difference -> ended (Some $"cycle %d{cycle}: {difference}")
             | None ->
                 sim.Tick()
 
                 go
-                    (if taken then pending.Tail else pending)
-                    (if taken then spawned + 1 else spawned)
+                    (offering && not taken)
                     (cycle + 1)
                     (if completes then completed + 1 else completed)
                     (if retries then retried + 1 else retried)
@@ -314,5 +457,6 @@ let runLayer
     for _, pins, _, _ in sent do
         pokeFlag $"{pins}_ready" false
 
-    pokeFlag "spawn_valid" false
-    go starts 0 0 0 0
+    pokeFlag "messages_in_valid" false
+    pokeFlag "messages_out_ready" false
+    go false 0 0 0

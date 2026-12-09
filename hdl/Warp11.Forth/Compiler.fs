@@ -97,6 +97,22 @@ let private stackEffect (comment: string) : (int * int) option =
     | -1 -> None
     | at -> Some(words (comment.Substring(0, at)), words (comment.Substring(at + 2)))
 
+/// A definition's body without its comments, but for the one after a
+/// `receive`: the names in it are the cells of the message, and the
+/// compiler counts on them. A `receive` with none is taken as one cell.
+let private receiveCounts (body: Token list) : Token list =
+    let names (comment: string) = comment.Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries).Length
+
+    let rec go (tokens: Token list) =
+        match tokens with
+        | word :: comment :: rest when not word.comment && word.text = "receive" && comment.comment ->
+            { word with text = $"receive %d{max 1 (names comment.text)}" } :: go rest
+        | word :: rest when word.comment -> go rest
+        | word :: rest -> word :: go rest
+        | [] -> []
+
+    go body
+
 let private parse (source: string) : Parsed =
     let rec top (tokens: Token list) (parsed: Parsed) (pending: (int64 * int) option) =
         let settled (token: Token) =
@@ -129,7 +145,7 @@ let private parse (source: string) : Parsed =
                 { name = name.text
                   line = colon.line
                   declared = declared
-                  body = body |> List.filter (fun token -> not token.comment) }
+                  body = receiveCounts body }
 
             top (List.skip (body.Length + 1) rest) { parsed with definitions = parsed.definitions @ [ definition ] } None
         | { text = "variable" } as word :: name :: rest ->
@@ -165,6 +181,8 @@ type private Emitted =
     | BranchTo of label: int
     | CallWord of name: string
     | JumpWord of name: string
+    /// A word's address as a literal, for the run that starts a thread there.
+    | AddressOf of name: string
     | Label of label: int
 
 type private Depths = { data: int; returns: int }
@@ -174,6 +192,7 @@ type private Control =
     | ElseOpen of endLabel: int * trueEnd: Depths option * line: int
     | BeginOpen of startLabel: int * entry: Depths * line: int
     | WhileOpen of startLabel: int * exitLabel: int * entry: Depths * exitDrop: bool * exitDepths: Depths * line: int
+    | WithOpen of depth: int * line: int
 
 type private Building =
     { emitted: Emitted list
@@ -291,6 +310,7 @@ let private fuse (kind: ForthKind) (body: Token list) : Token list =
             refuse
                 first.line
                 "`?dup` leaves one cell or two, so it must be followed by the test that says which: `?dup if`, `?dup while`, `?dup until` or `?dup 0= if`"
+        | first :: second :: rest when first.text = "spawn" -> { first with text = $"spawn {second.text}" } :: go rest
         | first :: second :: rest ->
             match findPort kind first.text, second.text with
             | Some(StreamIn _), "in" -> { first with text = $"{first.text} in" } :: go rest
@@ -307,8 +327,8 @@ let private fuse (kind: ForthKind) (body: Token list) : Token list =
 
     go body
 
-/// The name a program's entry point has. It is laid at address zero and
-/// never returns.
+/// The name a program's entry point has. It is laid at address zero; a
+/// thread started there ends when it returns.
 let entryWord = "main"
 
 /// Compile `source` for `kind`.
@@ -338,6 +358,7 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
         | None -> refuse line what
 
     let compiledWords = System.Collections.Generic.Dictionary<string, Compiled>()
+    let spawnedDepths = ResizeArray<int * int>()
     let compiling = System.Collections.Generic.HashSet<string>()
 
     let rec compiled (line: int) (name: string) : Compiled =
@@ -399,6 +420,13 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
         let literalWord (line: int) (text: string) (value: int64) =
             let instructions, rise = literal cellWidth value
             emit (List.map Fixed instructions) >> apply line text { consumes = 0; produces = 1; peak = rise; returnPeak = 0 } 0
+
+        let builtIn (line: int) (operation: ExternalOperation) =
+            operationIndex line "this operation is every kind's" ((=) operation)
+
+        let primitive (line: int) (word: string) =
+            let instruction, consumes, produces, returnMove = primitives[word]
+            emit [ Fixed instruction ] >> apply line word (simple consumes produces) returnMove
 
         let token (b: Building) (item: Token) : Building =
             let line = item.line
@@ -490,12 +518,68 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                         at exitDepths b
                 | _ -> mismatch "repeat" "while"
             | "exit" ->
-                if isEntry then refuse line $"'{entryWord}' has nowhere to return to"
                 if b.returnDepth <> 0 then refuse line $"`exit` in '{definition.name}' with %d{b.returnDepth} cells still on the return stack"
 
                 { emit [ Fixed exitInstruction ] b with
                     exits = (if b.alive then depths b :: b.exits else b.exits)
                     alive = false }
+            | "with" -> openControl (WithOpen(b.depth, line)) b
+            | "send" ->
+                match closeControl line "send" b with
+                | WithOpen(depth, _), b ->
+                    let cells = b.depth - depth - 1
+
+                    if cells < 1 then
+                        refuse line "`send` needs `with`, the message's cells and then its destination: `with 10 20 friend send`"
+
+                    let b = b |> emit [ builtIn line SendTo ] |> apply line "send" (simple 1 0) 0
+                    let b = (b, [ 2..cells ]) ||> List.fold (fun b _ -> primitive line ">r" b)
+
+                    (b, [ 1..cells ])
+                    ||> List.fold (fun b cell ->
+                        let b = if cell = 1 then b else primitive line "r>" b
+                        b |> emit [ builtIn line (SendCell(cell = cells)) ] |> apply line "send" (simple 1 0) 0)
+                | _ -> mismatch "send" "with"
+            | text when text.StartsWith "spawn " ->
+                let name = text.Substring 6
+
+                match closeControl line "spawn" b, Map.tryFind name definitions with
+                | (WithOpen(depth, _), b), Some definition ->
+                    let cells = b.depth - depth - 1
+
+                    if cells < 0 then
+                        refuse line $"`spawn` needs `with`, the thread's cells and then where to start it: `with 1 2 this-core spawn {name}`"
+
+                    let word = compiled line name
+
+                    match definition.declared with
+                    | Some(declared, _) when declared <> cells ->
+                        refuse line $"`spawn {name}` hands over %d{cells} cells and '{name}' says it takes %d{declared}"
+                    | _ when word.effect.consumes > cells ->
+                        refuse line $"`spawn {name}` hands over %d{cells} cells and '{name}' takes %d{word.effect.consumes}"
+                    | _ -> ()
+
+                    let b = b |> emit [ builtIn line SendTo ] |> apply line "spawn" (simple 1 0) 0
+                    let b = (b, [ 2..cells ]) ||> List.fold (fun b _ -> primitive line ">r" b)
+                    let b = b |> emit [ AddressOf name ] |> apply line "spawn" (simple 0 1) 0
+                    let b = b |> emit [ builtIn line (SendCell(cells = 0)) ] |> apply line "spawn" (simple 1 0) 0
+
+                    let b =
+                        (b, [ 1..cells ])
+                        ||> List.fold (fun b cell ->
+                            let b = if cell = 1 then b else primitive line "r>" b
+                            b |> emit [ builtIn line (SendCell(cell = cells)) ] |> apply line "spawn" (simple 1 0) 0)
+
+                    spawnedDepths.Add(cells + word.effect.peak, word.effect.returnPeak)
+                    { b with calls = name :: b.calls }
+                | (WithOpen _, _), None -> refuse line $"`spawn {name}`: '{name}' is not a word of this program"
+                | _ -> mismatch "spawn" "with"
+            | "self" -> b |> emit [ builtIn line OwnName ] |> apply line "self" (simple 0 1) 0
+            | "this-core" -> b |> emit [ builtIn line OwnCore ] |> apply line "this-core" (simple 0 1) 0
+            | "end-thread" -> { (b |> emit [ builtIn line EndThread ]) with alive = false }
+            | text when text.StartsWith "receive" && (text = "receive" || text.StartsWith "receive ") ->
+                let cells = if text = "receive" then 1 else int (text.Substring 8)
+                b |> emit [ builtIn line Receive ] |> apply line "receive" (simple 0 cells) 0
             | "@" -> b |> emit [ operationIndex line $"`@` reads the '{dataWindow}' window, which core kind '{kind.name}' does not have" ((=) (Exchange(dataWindow, 1))) ] |> apply line "@" (simple 1 1) 0
             | "!" ->
                 b
@@ -586,6 +670,7 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
         match built.control with
         | (IfOpen(_, _, _, line) | ElseOpen(_, _, line)) :: _ -> refuse line $"an `if` in '{definition.name}' has no `then`"
         | (BeginOpen(_, _, line) | WhileOpen(_, _, _, _, _, line)) :: _ -> refuse line $"a `begin` in '{definition.name}' is not closed"
+        | WithOpen(_, line) :: _ -> refuse line $"a `with` in '{definition.name}' has no `send` or `spawn`"
         | [] -> ()
 
         let final =
@@ -614,12 +699,10 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
         let emitted =
             let body = List.rev built.emitted
 
-            if isEntry then
-                if consumes > 0 then
-                    refuse definition.line $"'{entryWord}' takes %d{consumes} cells from an empty stack"
+            if isEntry && consumes > 0 then
+                refuse definition.line $"'{entryWord}' takes %d{consumes} cells from an empty stack"
 
-                body @ [ Label built.labels; JumpTo built.labels ]
-            elif not built.alive then
+            if not built.alive then
                 body
             else
                 match List.tryLast body with
@@ -650,6 +733,7 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
 
     let sizeOf (word: Compiled) = word.emitted |> List.sumBy (function Label _ -> 0 | _ -> 1)
 
+
     let starts =
         order |> List.scan (fun address name -> address + sizeOf compiledWords[name]) 0 |> List.zip (order @ [ "" ]) |> List.take order.Length |> Map.ofList
 
@@ -672,12 +756,13 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                    | BranchTo label -> yield Branch labels[label]
                    | CallWord callee -> yield Call starts[callee]
                    | JumpWord callee -> yield Jump starts[callee]
+                   | AddressOf callee -> yield Literal starts[callee]
                    | Label _ -> () |]
 
     if instructions.Length > (1 <<< addressWidth) then
         raise (ForthError $"the program is %d{instructions.Length} instructions and a core holds %d{1 <<< addressWidth}")
 
     { instructions = instructions
-      dataDepth = max 1 entry.effect.peak
-      returnDepth = max 1 entry.effect.returnPeak
+      dataDepth = spawnedDepths |> Seq.map fst |> Seq.fold max (max 1 entry.effect.peak)
+      returnDepth = spawnedDepths |> Seq.map snd |> Seq.fold max (max 1 entry.effect.returnPeak)
       words = [ for name in order -> name, starts[name] ] }
