@@ -22,7 +22,7 @@ type CheckPorts =
 let checkKind (cellWidth: int) : ForthKind<CheckPorts> =
     let cell = unsignedInt cellWidth
 
-    forthKind $"ForthLayer%d{cellWidth}" cellWidth { data = 15; returns = 15; mailbox = 7; message = 4; outgoing = 128 } (fun k ->
+    forthKind $"ForthLayer%d{cellWidth}" cellWidth { data = 15; returns = 15; mailbox = 7; message = 4; outgoing = 128; incoming = 2 } (fun k ->
         { multiply = k.socketFor "multiply" (Fu.multiplierWrapping cell)
           sample = k.socket "sample" [ "index", cell ] ("value", cell)
           report = k.socket "report" [ "key", cell; "value", cell ] ("taken", unsignedInt 1) })
@@ -178,7 +178,7 @@ let private overrunStops (build: ForthBuild) () : string option =
     | None -> None
 
 let private refusesDeep () : string option =
-    let kind = forthKind "ForthShallow" 16 { data = 2; returns = 2; mailbox = 1; message = 1; outgoing = 2 } (fun k -> k.socket "multiply" [ "a", unsignedInt 16; "b", unsignedInt 16 ] ("product", unsignedInt 16))
+    let kind = forthKind "ForthShallow" 16 { data = 2; returns = 2; mailbox = 1; message = 1; outgoing = 2; incoming = 2 } (fun k -> k.socket "multiply" [ "a", unsignedInt 16; "b", unsignedInt 16 ] ("product", unsignedInt 16))
     let program = compile kind.kind ": main 1 2 3 4 + + + drop begin again ;"
 
     try
@@ -197,7 +197,7 @@ let private emitsFor (target: Target) (build: ForthBuild) () : string option =
         None
     | problems -> Some(String.concat "; " problems)
 
-let private depths = { data = 15; returns = 15; mailbox = 7; message = 4; outgoing = 128 }
+let private depths = { data = 15; returns = 15; mailbox = 7; message = 4; outgoing = 128; incoming = 2 }
 
 /// One of the check programs — streams, a window, a socket, as it
 /// declares — on the layer, one thread, against what must come out.
@@ -533,7 +533,7 @@ let private farmSource =
 
 /// A node that is nothing but its ports, for whatever is outside the
 /// fabric to send and receive through.
-let private farmTap (nodeBits: int) =
+let farmTap (nodeBits: int) =
     defModule
         "ForthFarmTap"
         (fun p ->
@@ -610,6 +610,158 @@ let private farmIsOneModule () : string option =
     let copies = System.Text.RegularExpressions.Regex.Matches(verilog, @"^module ForthFarm\b", System.Text.RegularExpressions.RegexOptions.Multiline).Count
     if copies = 1 then None else Some $"the three cores are %d{copies} modules in the Verilog"
 
+/// Plain hardware on the network: it is sent a name to answer and two
+/// numbers, and answers that name with their product.
+let multiplyNode (nodeBits: int) =
+    defModule
+        "ForthMultiplyNode"
+        (fun p -> (messagePorts p "network" 16 nodeBits, p.outPort "address" 16))
+        (fun (network, address) ->
+            messageAddress 16 network.node (lit 0UL (16 - nodeBits)) ==> address
+            let arriving = streamSource network.arriving
+            let at = reg "at" 2
+            let answering = regBit "answering"
+            let second = regBit "second"
+            let replyTo = reg "reply_to" 16
+            let a = reg "a" 16
+            let b = reg "b" 16
+            bnot answering ==> arriving.ready
+            let takes = wireBit "takes"
+            (arriving.valid &&& bnot answering) ==> takes
+
+            If takes (fun () ->
+                (at + 1UL) ==> at
+                If (eq at 1UL) (fun () -> arriving.payload[0] ==> replyTo)
+                If (eq at 2UL) (fun () -> arriving.payload[0] ==> a)
+                If (eq at 3UL) (fun () -> arriving.payload[0] ==> b)
+
+                If arriving.payload[1] (fun () ->
+                    0UL ==> at
+                    1UL ==> answering
+                    0UL ==> second))
+
+            let product = wire "product" 32
+            mul a b ==> product
+            let cell = wire "answer_cell" 16
+            mux second (slice 15 0 product) replyTo ==> cell
+            streamDrive network.leaving answering [ cell; second ]
+
+            If (answering &&& network.leaving.ready) (fun () ->
+                1UL ==> second
+                If second (fun () -> 0UL ==> answering)))
+
+/// Where the placed program's threads send: a placing unit to start
+/// threads through, a multiplier, and whoever is to be told the answer.
+type PlacedPorts =
+    { workers: Input
+      multiplier: Input
+      host: Input }
+
+let private placedKind =
+    forthKind "ForthPlaced" 16 depths (fun k ->
+        { workers = k.destination "workers"
+          multiplier = k.destination "multiplier"
+          host = k.destination "host" })
+
+let private placedSource =
+    """
+: worker ( parent n -- )
+  swap >r
+  with self over 3 multiplier send
+  receive nip
+  with dup r> send  drop ;
+
+: main
+  with self 5 workers spawn worker
+  with self 7 workers spawn worker
+  with self 9 workers spawn worker
+  with self 11 workers spawn worker
+  receive receive receive receive + + +
+  with dup host send  drop ;
+"""
+
+let private placedCores = 3
+
+/// A tap, a placing unit, a multiplier and three cores on a grid. The
+/// first core's thread starts four through the placing unit, each asks
+/// the multiplier and answers its parent, and the sum reaches the tap.
+let placedInParent (build: ForthBuild) =
+    let build = { build with reports = 8 }
+    let program = compile placedKind.kind placedSource
+    let aliveBits = bitsToHold (2 * build.slots + 1)
+
+    defModule
+        "ForthPlacedInParent"
+        (fun p ->
+            (streamInputPortsAs p "send" (messageLayout 16),
+             streamOutputPortsAs p "receive" (messageLayout 16),
+             [ for core in 0 .. placedCores - 1 -> p.outPort $"alive_%d{core}" aliveBits ],
+             p.outPort "fault" 1,
+             p.outPort "undelivered" 1))
+        (fun (send, receive, alive, fault, undelivered) ->
+            let network, tapSend, tapReceive, host = farmTap build.nodeBits |> instanceNamed "tap"
+            streamSource send |> streamToInputPorts tapSend
+            streamOfOutputPorts tapReceive |> streamSink receive
+            let placing = Placer.placer 16 build.nodeBits placedCores build.slots |> instanceNamed "placing"
+            let multiplying, multiplier = multiplyNode build.nodeBits |> instanceNamed "multiplying"
+            let cores = [ for at in 0 .. placedCores - 1 -> forthCore build placedKind program |> instanceNamed $"core_%d{at}" ]
+
+            for core, wired in List.zip cores placing.cores do
+                core.address ==> wired
+                placing.address ==> core.ports.workers
+                multiplier ==> core.ports.multiplier
+                host ==> core.ports.host
+                core.reports |> Option.iter (fun reports -> placing.reports ==> reports)
+
+            for count, out in List.zip placing.alive alive do
+                count ==> out
+
+            let grid = messageGrid "grid" 2 2 (network :: placing.messages :: multiplying :: [ for core in cores -> core.messages ])
+            (cores |> List.map (fun core -> core.fault) |> List.reduce (|||)) ==> fault
+            (cores |> List.fold (fun any core -> any ||| core.undelivered) grid.undelivered) ==> undelivered)
+
+let private placedAnswers (build: ForthBuild) (stalls: bool) () : string option =
+    let sim = Sim((placedInParent build).def, checkAsserts = true)
+    sim.Reset()
+    let random = System.Random 9
+    let first = nameCell (build.names 16) { node = 3; creator = true; slot = 0; generation = 0 }
+    let mutable toSend = [ first, 0UL; 0UL, 1UL ]
+    let mutable got: (uint64 * uint64) list = []
+    let mutable cycles = 0
+    let most = Array.zeroCreate placedCores
+    let alive () = [ for core in 0 .. placedCores - 1 -> int (sim.Peek $"alive_%d{core}") ]
+    let mutable settle = 0
+
+    while settle < 400 && cycles < 40000 do
+        let ready = not stalls || random.Next 3 <> 0
+        sim.Poke("receive_ready", (if ready then 1UL else 0UL))
+        sim.Poke("send_valid", (if toSend.IsEmpty then 0UL else 1UL))
+
+        match toSend with
+        | (cell, last) :: _ ->
+            sim.Poke("send_cell", cell)
+            sim.Poke("send_last", last)
+        | [] -> ()
+
+        if not toSend.IsEmpty && sim.Peek "send_ready" = 1UL then toSend <- toSend.Tail
+        if ready && sim.Peek "receive_valid" = 1UL then got <- got @ [ sim.Peek "receive_cell", sim.Peek "receive_last" ]
+
+        for core, count in List.indexed (alive ()) do
+            most[core] <- max most[core] count
+
+        if got.Length >= 2 then settle <- settle + 1
+        sim.Tick()
+        cycles <- cycles + 1
+
+    if sim.ViolationCount > 0 then Some $"the design's own claims failed: %A{sim.Violations}"
+    elif got <> [ 0UL, 0UL; 96UL, 1UL ] then Some $"the tap received %A{got} in %d{cycles} cycles"
+    elif sim.Peek "fault" = 1UL then Some "the fault is up"
+    elif sim.Peek "undelivered" = 1UL then Some "undelivered is up"
+    elif alive () <> List.replicate placedCores 0 then Some $"every thread has ended and the placing unit counts %A{alive ()} alive"
+    elif Array.exists ((=) 0) most then Some $"a core was given no thread: the most alive on each was %A{most}"
+    elif Array.max most > 3 then Some $"the threads were not spread: the most alive on each core was %A{most}"
+    else None
+
 let private parentComputes (build: ForthBuild) (stallEvery: int) () : string option =
     let sim = Sim((squaresInParent build).def, checkAsserts = true)
     sim.Reset()
@@ -680,6 +832,14 @@ let checks: (string * (unit -> string option)) list =
               yield
                   $"layer: threads started on two other cores through a grid answer their parent by message ({label}, {manner})",
                   farmAnswers build stalls
+
+      for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", lutMemory 4 ] do
+          for stalls in [ false; true ] do
+              let manner = if stalls then "the outside stalling" else "the outside prompt"
+
+              yield
+                  $"layer: a placing unit spreads threads over three cores from their reports, and a hardware node answers them ({label}, {manner})",
+                  placedAnswers build stalls
 
       for label, build in builds do
           yield $"layer: emits ({label})", emitsFor Target.Xilinx build

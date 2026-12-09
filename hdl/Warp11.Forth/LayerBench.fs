@@ -155,6 +155,7 @@ let runLayer
     let generations: int[] = Array.zeroCreate build.slots
     let mail = Array.init build.slots (fun _ -> System.Collections.Generic.Queue<uint64 * bool>())
     let fromPort = System.Collections.Generic.Queue<uint64 * bool>()
+    let atPort = System.Collections.Generic.Queue<uint64 * bool>()
     let fromThreads = System.Collections.Generic.Queue<uint64 * bool>()
     let toOthers = System.Collections.Generic.Queue<uint64 * bool>()
     let mutable accepting: (uint64 * bool) option = None
@@ -171,6 +172,7 @@ let runLayer
 
     for address in starts do
         enqueue fromPort [ coreName; uint64 address ]
+        enqueue atPort [ coreName; uint64 address ]
 
     let mutable started = 0
     let mutable arrivingSent = false
@@ -298,11 +300,11 @@ let runLayer
         if finished () || cycle >= limit then
             ended None
         else
-            let offering = fromPort.Count > 0 && (offered || chance ())
+            let offering = atPort.Count > 0 && (offered || chance ())
             pokeFlag "messages_arriving_valid" offering
 
             if offering then
-                let cell, last = fromPort.Peek()
+                let cell, last = atPort.Peek()
                 poke "messages_arriving_cell" cell
                 pokeFlag "messages_arriving_last" last
 
@@ -427,6 +429,7 @@ let runLayer
 
                               for destination, cells in outside.Arriving do
                                   enqueue fromPort (destination :: cells)
+                                  enqueue atPort (destination :: cells)
 
                   if up "accept_head" then
                       let local = sim.Peek "inbox_grant" = 1UL
@@ -463,6 +466,7 @@ let runLayer
                               lost <- true ]
 
             let taken = offering && up "messages_arriving_ready"
+            if taken then atPort.Dequeue() |> ignore
             let completes = up "completes"
             let retries = up "retries"
 

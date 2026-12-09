@@ -182,6 +182,10 @@ let main argv =
         let design = (LayerChecks.squaresInParent (Layer.ForthBuild.allBlock (int slots))).def
         System.IO.File.WriteAllText(System.IO.Path.Combine(directory, "ForthSquaresInParent.v"), emitDesign design + "\n")
         0
+    | [ "load" ] ->
+        printfn "Warp 11 Forth: the message network under load"
+        Load.report ()
+        0
     | _ ->
         printfn "Warp 11 Forth: the living checks"
         let results = checks ()

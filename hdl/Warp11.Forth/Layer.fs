@@ -21,7 +21,11 @@ type StackDepths =
       /// counted.
       message: int
       /// The most beats of finished messages that wait to leave the core.
-      outgoing: int }
+      outgoing: int
+      /// The most beats of arriving messages the core holds ahead of its
+      /// mailboxes, so a message leaves the network as fast as it arrives
+      /// and does not hold its way while a thread is slow to receive.
+      incoming: int }
 
 /// A port as the layer sees it, whatever its pins are typed as.
 type LayerPort =
@@ -149,8 +153,8 @@ let forthKind (name: string) (cellWidth: int) (depths: StackDepths) (ports: Kind
     if depths.data < 1 || depths.returns < 1 then
         failwith $"core kind '{name}': a stack holds one cell at least"
 
-    if depths.mailbox < 1 || depths.message < 1 || depths.outgoing < 2 then
-        failwith $"core kind '{name}': a mailbox and a message hold one cell at least, and two beats wait to leave"
+    if depths.mailbox < 1 || depths.message < 1 || depths.outgoing < 2 || depths.incoming < 2 then
+        failwith $"core kind '{name}': a mailbox and a message hold one cell at least, and two beats wait to leave and two to arrive"
 
     { kind = kind
       depths = depths
@@ -190,7 +194,12 @@ type ForthBuild =
       /// Bits of a name that say the node.
       nodeBits: int
       /// Bits of a name that count how often its slot has been reused.
-      generationBits: int }
+      generationBits: int
+      /// How many reports may wait to be sent: a core with any sends one
+      /// to whatever the parent wires to `reports` when a thread starts,
+      /// ends or faults, and when a message is undelivered. None when
+      /// zero.
+      reports: int }
 
     /// `slots` threads, every memory in block RAM, among sixteen nodes.
     static member allBlock(slots: int) : ForthBuild =
@@ -203,7 +212,8 @@ type ForthBuild =
           ring = InBlock
           mailboxes = InBlock
           nodeBits = 4
-          generationBits = 4 }
+          generationBits = 4
+          reports = 0 }
 
     /// How this build lays a thread's name in a cell of `cellWidth` bits.
     member this.names(cellWidth: int) : NameLayout =
@@ -225,7 +235,9 @@ type ForthCore<'ports> =
       /// A thread overran a stack and was stopped. Stays up.
       fault: Expr
       /// A message was for a thread that is not there. Stays up.
-      undelivered: Expr }
+      undelivered: Expr
+      /// Where this core's reports go, when its build asks for them.
+      reports: Input option }
 
 let private memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) (wordBits: int) =
     match storage with
@@ -265,6 +277,9 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
     if names.width > cellWidth then
         failwith $"core kind '{name}': a name is %d{names.width} bits (node, slot, generation count) and a cell is %d{cellWidth}"
+
+    if build.reports <> 0 && build.reports < 4 then
+        failwith $"core kind '{name}': %d{build.reports} reports may wait; a core that reports keeps room for four at least"
 
     if program.messageCells > kind.depths.message then
         failwith $"core kind '{name}': the program sends a message of %d{program.messageCells} cells and the kind states %d{kind.depths.message}"
@@ -307,7 +322,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
               messages = messagePorts p "messages" cellWidth build.nodeBits
               address = p.outPort "address" cellWidth
               fault = p.outPort "fault" 1
-              undelivered = p.outPort "undelivered" 1 })
+              undelivered = p.outPort "undelivered" 1
+              reports = if build.reports > 0 then Some(p.inPort "reports" cellWidth) else None })
         (fun io ->
             let pack (pc: Expr) (top: Expr) (dataPointer: Expr) (returnPointer: Expr) (awaiting: Expr) (generation: Expr) =
                 cat generation (cat awaiting (cat returnPointer (cat dataPointer (cat top pc))))
@@ -385,7 +401,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   ready = localReady
                   layout = messageLayout cellWidth }
 
-            let accepted = messageMerge "inbox" [ streamSource io.messages.arriving; localMessages ]
+            let arriving = streamSource io.messages.arriving |> streamFifo "arrive_queue" kind.depths.incoming
+            let accepted = messageMerge "inbox" [ arriving; localMessages ]
             let acceptInside = regBit "accept_inside"
             let acceptState = reg "accept_state" 2
             let beatValid = wireBit "accept_valid"
@@ -439,7 +456,14 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             (beatValid &&& eq acceptState 0UL &&& bnot elsewhere &&& toCreator) ==> buildWanted
             let buildTake = wireBit "build_take"
 
-            (buildWanted &&& bnot wakeValid &&& eq buildWait 0UL &&& (buildActive ||| (freeThere &&& mailIdle)))
+            let reportsRoomy = wireBit "reports_roomy"
+            let reportsFull = wireBit "reports_full"
+
+            (buildWanted
+             &&& bnot wakeValid
+             &&& eq buildWait 0UL
+             &&& (buildActive ||| (freeThere &&& mailIdle))
+             &&& (bnot beatLast ||| reportsRoomy))
             ==> buildTake
 
             let buildFirst = wireBit "build_first"
@@ -613,9 +637,84 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let asks = wireBit "asks"
             (turn &&& isExternal &&& bnot isPut &&& bnot isLaterTake &&& bnot isImmediate &&& bnot awaiting) ==> asks
             let runs = wireBit "runs"
+            let would = wireBit "would_run"
 
             (turn &&& (bnot isExternal ||| isLaterTake ||| isImmediate ||| (isPut &&& putOpen) ||| (bnot isPut &&& awaiting)))
-            ==> runs
+            ==> would
+
+            let leavesThread = wireBit "leaves_thread"
+            let endWaits = wireBit "end_waits"
+            (would &&& leavesThread &&& reportsFull) ==> endWaits
+            (would &&& bnot endWaits) ==> runs
+            let acceptDrops = wireBit "accept_dropped"
+            let reportStarted = wireBit "report_started"
+            let reportFaulted = wireBit "report_faulted"
+            let reportName = wire "report_name" cellWidth
+
+            // Reports: what happened, about which thread, and where; each
+            // a message of three cells to wherever the parent says. A
+            // start and an end are never lost: a thread's last beat and
+            // its end wait for room. A fault and an undelivered message
+            // are reported when there is room.
+            let reportMessages: Stream<Expr list> option =
+                match io.reports with
+                | None ->
+                    lit 1UL 1 ==> reportsRoomy
+                    lit 0UL 1 ==> reportsFull
+                    None
+                | Some address ->
+                    let depth = uint64 build.reports
+                    let held = reg "reports_held" (bitsToHold (build.reports + 1))
+                    let event = wireBit "report_event"
+                    (reportStarted ||| ends ||| reportFaulted) ==> event
+                    let code = wire "report_code" cellWidth
+
+                    mux reportStarted (lit 1UL cellWidth) (mux ends (lit 2UL cellWidth) (mux reportFaulted (lit 3UL cellWidth) (lit 4UL cellWidth)))
+                    ==> code
+
+                    let about = wire "report_about" cellWidth
+                    mux event reportName beatDestination ==> about
+                    let detail = wire "report_detail" cellWidth
+                    mux reportFaulted (pad cellWidth pc) (lit 0UL cellWidth) ==> detail
+                    let pushing = wireBit "report_pushing"
+                    ((event ||| acceptDrops) &&& bnot (eq held depth)) ==> pushing
+                    let inReady = wireBit "report_in_ready"
+                    registerStreamReady inReady
+                    let cell = unsignedInt cellWidth
+
+                    let waiting: Stream<Expr list> =
+                        { payload = [ code; about; detail ]
+                          valid = pushing
+                          ready = inReady
+                          layout = layoutOfList [ "code", cell; "about", cell; "detail", cell ] }
+
+                    let queued = waiting |> streamFifo "reports_queue" build.reports
+                    let at = reg "report_at" 2
+                    let outReady = wireBit "report_out_ready"
+                    registerStreamReady outReady
+                    let beat = wire "report_cell" cellWidth
+                    selectIndexed at (address :: queued.payload) ==> beat
+                    let last = wireBit "report_last"
+                    eq at 3UL ==> last
+                    let moves = wireBit "report_moves"
+                    (queued.valid &&& outReady) ==> moves
+                    If moves (fun () -> (at + 1UL) ==> at)
+                    let pops = wireBit "report_pops"
+                    (moves &&& last) ==> pops
+                    pops ==> queued.ready
+
+                    ifElse
+                        [ pushing &&& bnot pops, (fun () -> (held + 1UL) ==> held)
+                          pops &&& bnot pushing, (fun () -> (held - 1UL) ==> held) ]
+
+                    eq held depth ==> reportsFull
+                    lt held (lit (depth - 2UL) (width held)) ==> reportsRoomy
+
+                    Some
+                        { payload = [ beat; last ]
+                          valid = queued.valid
+                          ready = outReady
+                          layout = messageLayout cellWidth }
 
             (asks &&& isReceive) ==> receiveAsks
 
@@ -853,7 +952,12 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                       cell ==> head
                       mux (eq (slice (cellWidth - 1) (cellWidth - build.nodeBits) head) node) (lit 0UL 1) (lit 1UL 1)
 
-                  match outgoing |> streamFifo "send_queue" kind.depths.outgoing |> messageRoute "send_route" 2 toHere with
+                  let leavingMessages =
+                      match reportMessages with
+                      | Some reports -> messageMerge "send_merge" [ outgoing; reports ]
+                      | None -> outgoing
+
+                  match leavingMessages |> streamFifo "send_queue" kind.depths.outgoing |> messageRoute "send_route" 2 toHere with
                   | [ here; away ] ->
                       here.payload[0] ==> localMessages.payload[0]
                       here.payload[1] ==> localMessages.payload[1]
@@ -961,6 +1065,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   ((beatValid &&& eq acceptState 0UL &&& elsewhere) ||| (eq acceptState 1UL &&& bnot known))
                   ==> drops
 
+                  drops ==> acceptDrops
+
                   (drops ||| buildTake ||| (eq acceptState 3UL &&& (hands ||| stores))) ==> acceptTake
 
                   ifElse
@@ -991,7 +1097,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             ==> putOpen
 
             let retries = wireBit "retries"
-            ((asks &&& bnot parks) ||| (turn &&& isPut &&& bnot putOpen)) ==> retries
+            ((asks &&& bnot parks) ||| (turn &&& isPut &&& bnot putOpen) ||| endWaits) ==> retries
 
             (lit 0UL 1, devices)
             ||> List.fold (fun earlier (_, wants, landed, _, _, _) ->
@@ -1026,6 +1132,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let ownCore = wire "own_core" cellWidth
             nameOf true (lit 0UL slotBits) (lit 0UL generationBits) ==> ownCore
             ownCore ==> io.address
+            ownName ==> reportName
             let boundTo = wire "destination_address" cellWidth
             bound |> List.fold (fun chosen (is, address) -> mux is address chosen) (lit 0UL cellWidth) ==> boundTo
 
@@ -1091,7 +1198,6 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             mux isCall (lit 1UL 2) (mux isCompute (slice 6 5 instruction) (mux (isExternal &&& returns &&& bnot more) (lit 3UL 2) (lit 0UL 2)))
             ==> returnMove
 
-            let leavesThread = wireBit "leaves_thread"
             ((returns &&& bnot more &&& eq returnPointer 0UL) ||| (isExternal &&& isEnd)) ==> leavesThread
 
             let movedBy (move: Expr) (pointer: Expr) =
@@ -1117,6 +1223,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let fault = regBit "fault_held"
             If (overruns ||| (pushes &&& bnot stacks) ||| sendSpills) (fun () -> 1UL ==> fault)
+            overruns ==> reportFaulted
+            ((starts ||| stacks) &&& last3) ==> reportStarted
             fault ==> io.fault
 
             let following = wire "following" addressWidth

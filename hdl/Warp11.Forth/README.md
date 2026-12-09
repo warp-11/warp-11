@@ -155,9 +155,33 @@ the body's, an `if` whose sides leave different depths, a loop that does not
 leave the stack as it found it, a bare `?dup`, a port the kind does not
 declare, recursion.
 
+**Reports.** A build with `reports = 8` (how many may wait) gives the
+core a `reports` input, and the core sends whatever is wired there a
+message of three cells when a thread starts (1), ends (2) or faults (3),
+and when a message is undelivered (4): the code, the thread's name, and
+for a fault where it was. A start and an end are never lost; the other
+two are sent when there is room.
+
+**The placing unit** (`Placer.fs`) is a node that is sent the message
+that starts a thread and passes it to whichever of its cores has the
+fewest threads, counted from their reports:
+
+```fsharp
+let placing = Placer.placer 16 nodeBits 3 slots |> instanceNamed "placing"
+
+for core, wired in List.zip cores placing.cores do
+    core.address ==> wired                    // the cores it places on
+    placing.address ==> core.ports.workers    // where their threads spawn
+    core.reports |> Option.iter (fun reports -> placing.reports ==> reports)
+```
+
+**Hardware on the network.** Anything with a `MessagePorts` is a node.
+`multiplyNode` in `LayerChecks.fs` is the example: it is sent a name and
+two numbers and answers the name with their product, so a thread uses it
+with `with self 6 7 multiplier send  receive`.
+
 ## What is not here yet
 
-A core's reports, the placing unit, a hardware node as an example, and
-the tree and the ring beside the grid (increment 4c); the debug port, breakpoints and the
+The tree and the ring beside the grid; the debug port, breakpoints and the
 REPL (increment 5); `do … loop`, `execute`, arrays, `m*`, printing
 (increment 6).
