@@ -14,16 +14,20 @@
         <Compile Include="Bench.fs"/>
         <Compile Include="Layer.fs"/>
         <Compile Include="Placer.fs"/>
+        <Compile Include="Repl.fs"/>
+        <Compile Include="OnBoard.fs"/>
         <Compile Include="LayerBench.fs"/>
         <Compile Include="Programs.fs"/>
         <Compile Include="Cases.fs"/>
         <Compile Include="LayerChecks.fs"/>
         <Compile Include="Load.fs"/>
+        <Compile Include="Benchmarks.fs"/>
         <Compile Include="Main.fs"/>
     </ItemGroup>
 
     <ItemGroup>
         <ProjectReference Include="../Warp11/Warp11.fsproj"/>
+        <ProjectReference Include="../Warp11.Host/Warp11.Host.fsproj"/>
     </ItemGroup>
 
 </Project>

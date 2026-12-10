@@ -63,18 +63,22 @@ let placer (cellWidth: int) (nodeBits: int) (cores: int) (slots: int) : TypedMod
                       (alive[core] + pending[core]) ==> load
                       load ]
 
-            let choice = wire "choice" indexBits
+            // The least loaded core, the lowest numbered among equals, found
+            // by halves so the depth grows with the logarithm of the cores,
+            // and held in a register. A count changes at the earliest two
+            // cycles before the next message's first beat, so the register
+            // has the choice those counts give by the time it is used.
+            let rec least (among: (int * Expr) list) : Expr * Expr =
+                match among with
+                | [ core, load ] -> lit (uint64 core) indexBits, load
+                | _ ->
+                    let low, lowLoad = least (List.take (among.Length / 2) among)
+                    let high, highLoad = least (List.skip (among.Length / 2) among)
+                    let better = lt highLoad lowLoad
+                    mux better high low, mux better highLoad lowLoad
 
-            loads
-            |> List.indexed
-            |> List.tail
-            |> List.fold
-                (fun (best: Expr, bestLoad: Expr) (core, load) ->
-                    let better = lt load bestLoad
-                    mux better (lit (uint64 core) indexBits) best, mux better load bestLoad)
-                (lit 0UL indexBits, loads.Head)
-            |> fst
-            ==> choice
+            let choice = reg "choice" indexBits
+            fst (least (List.indexed loads)) ==> choice
 
             let outReady = wireBit "leaving_ready"
             registerStreamReady outReady

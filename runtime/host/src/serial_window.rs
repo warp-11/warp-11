@@ -281,6 +281,50 @@ extern "C" {
     fn cfsetispeed(termios: *mut Termios, speed: u32) -> i32;
     fn cfsetospeed(termios: *mut Termios, speed: u32) -> i32;
     fn tcflush(fd: i32, queue_selector: i32) -> i32;
+    fn ioctl(fd: i32, request: std::ffi::c_ulong, argument: *mut std::ffi::c_void) -> i32;
+}
+
+/// Linux's `struct serial_struct` on a 64-bit host, as bytes: only its
+/// flags are touched, and they sit sixteen bytes in.
+#[repr(C, align(8))]
+struct SerialStruct([u8; 72]);
+
+const TIOCGSERIAL: std::ffi::c_ulong = 0x541E;
+const TIOCSSERIAL: std::ffi::c_ulong = 0x541F;
+const SERIAL_FLAGS_AT: usize = 16;
+const ASYNC_LOW_LATENCY: u32 = 0x2000;
+
+/// Ask the adapter not to hold replies back. A USB serial adapter waits
+/// for more bytes before it hands any over — sixteen milliseconds on an
+/// FTDI — and a register exchange is a few bytes each way, so that wait is
+/// nearly the whole of it. Any user may ask; an adapter that has no such
+/// setting refuses, and the link works as it did. Returns whether the
+/// setting was changed.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn ask_low_latency(fd: i32) -> bool {
+    let mut settings = SerialStruct([0; 72]);
+
+    unsafe {
+        let argument = &mut settings as *mut SerialStruct as *mut std::ffi::c_void;
+
+        if ioctl(fd, TIOCGSERIAL, argument) != 0 {
+            return false;
+        }
+
+        let at = SERIAL_FLAGS_AT..SERIAL_FLAGS_AT + 4;
+        let flags = u32::from_ne_bytes([settings.0[16], settings.0[17], settings.0[18], settings.0[19]]);
+        if flags & ASYNC_LOW_LATENCY != 0 {
+            return false;
+        }
+
+        settings.0[at].copy_from_slice(&(flags | ASYNC_LOW_LATENCY).to_ne_bytes());
+        ioctl(fd, TIOCSSERIAL, argument) == 0
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn ask_low_latency(_fd: i32) -> bool {
+    false
 }
 
 const TCSANOW: i32 = 0;
@@ -357,6 +401,16 @@ impl SerialWindow {
         let speed = speed_code(baud).ok_or_else(|| {
             SerialError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("no termios code for {baud} baud")))
         })?;
+        // Asked before the port is set up, and given a moment when it
+        // took: an FTDI whose setting had just changed lost the first
+        // exchange after it about one time in seven (measured on an
+        // iCEBreaker), and not once in fifteen after this pause.
+        let changed = OpenOptions::new().read(true).write(true).open(path).map(|asking| ask_low_latency(asking.as_raw_fd())).unwrap_or(false);
+
+        if changed {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+
         let tty = OpenOptions::new().read(true).write(true).open(path)?;
         let fd = tty.as_raw_fd();
 

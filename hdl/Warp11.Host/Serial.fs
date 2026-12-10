@@ -26,6 +26,53 @@ let maxStreamedPerExchange = 4096
 /// own latency, which is milliseconds, not the fabric.
 let defaultReplyTimeout = TimeSpan.FromMilliseconds 500.0
 
+module private Tty =
+    [<System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open")>]
+    extern int openTty(string path, int flags)
+
+    [<System.Runtime.InteropServices.DllImport("libc", EntryPoint = "close")>]
+    extern int closeTty(int fd)
+
+    [<System.Runtime.InteropServices.DllImport("libc", EntryPoint = "ioctl")>]
+    extern int ioctlTty(int fd, unativeint request, byte[] settings)
+
+    let private readWriteNoTerminalNoWait = 0o4402
+    let private getSerial = 0x541Eun
+    let private setSerial = 0x541Fun
+    let private serialStructBytes = 72
+    let private flagsAt = 16
+    let private lowLatency = 0x2000
+
+    /// Ask the adapter on `port` not to hold replies back. A USB serial
+    /// adapter waits for more bytes before it hands any over — sixteen
+    /// milliseconds on an FTDI — and a register exchange is a few bytes
+    /// each way, so that wait is nearly the whole of it. Any user may ask,
+    /// and the setting stays with the port; an adapter with no such
+    /// setting refuses, and the link works as it did. Linux on a 64-bit
+    /// host only, where `struct serial_struct` is laid out as here. When
+    /// the setting changes it waits a moment: an FTDI lost the first
+    /// exchange after the change about one time in seven without.
+    let askLowLatency (port: string) =
+        let linux = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Linux
+
+        if linux && IntPtr.Size = 8 then
+            try
+                let fd = openTty (port, readWriteNoTerminalNoWait)
+
+                if fd >= 0 then
+                    let settings = Array.zeroCreate<byte> serialStructBytes
+
+                    let changed =
+                        ioctlTty (fd, getSerial, settings) = 0
+                        && BitConverter.ToInt32(settings, flagsAt) &&& lowLatency = 0
+                        && (BitConverter.GetBytes(BitConverter.ToInt32(settings, flagsAt) ||| lowLatency).CopyTo(settings, flagsAt)
+                            ioctlTty (fd, setSerial, settings) = 0)
+
+                    closeTty fd |> ignore
+                    if changed then Threading.Thread.Sleep 200
+            with _ ->
+                ()
+
 /// A serial port speaking the register protocol for a map needing
 /// `addressBytes` address bytes (one, or two for a map wider than the command
 /// byte addresses — `serialAddressBytes` says which from the map's width).
@@ -37,6 +84,7 @@ type SerialLink(port: string, baud: int, addressBytes: int, replyTimeout: TimeSp
     let gate = obj ()
 
     do
+        Tty.askLowLatency port
         serial.ReadTimeout <- int replyTimeout.TotalMilliseconds
         serial.WriteTimeout <- int replyTimeout.TotalMilliseconds
         serial.Open()

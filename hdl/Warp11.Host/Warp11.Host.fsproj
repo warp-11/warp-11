@@ -10,6 +10,7 @@
 
     <ItemGroup>
         <Compile Include="Serial.fs"/>
+        <Compile Include="Network.fs"/>
     </ItemGroup>
 
     <ItemGroup>

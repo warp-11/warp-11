@@ -137,6 +137,7 @@ let drive (twin: Twin) (state: TwinState) : Drive =
         | OwnName
         | OwnCore
         | SendTo
+        | Break
         | EndThread -> Quiet
     | _ -> Quiet
 
@@ -247,3 +248,4 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
             else
                 finish answer.result
         | EndThread -> { state with ended = true }
+        | Break -> state

@@ -180,8 +180,121 @@ for core, wired in List.zip cores placing.cores do
 two numbers and answers the name with their product, so a thread uses it
 with `with self 6 7 multiplier send  receive`.
 
+**The debug port and the REPL.** A build with `debug = true` and a
+stated `codeWords` gives the core a second `MessagePorts`, `debug`, and a
+code memory that can be written. Commands are messages: write an
+instruction, start a thread at an address, resume a stopped thread at an
+address, read a stopped thread. A thread that runs `break` stops, and the
+core says so to whoever sent the last command. `messageBridge`
+(`Warp11/Messages.fs`) is the host's end as registers, and `Repl.fs` the
+host's program: it compiles each line, appends it to the core's code and
+runs it on one thread whose stack is kept from line to line.
+
+```sh
+dotnet run --project Warp11.Forth -- repl     # a core in the simulator
+> 2 3 +
+  ok  5
+> : twice dup + ;
+  ok  5
+> twice
+  ok  10
+```
+
+A line that begins with `/` is for the debugger. It is never compiled and
+costs the core nothing:
+
+```
+> /break inner            break at inner
+> /start outer            thread 1
+> /wait                   thread 1 stopped at inner
+> /read 1                 thread 1 at inner, waiting
+                            data stack: 4
+                            return stack: 9
+> /continue
+```
+
+| command | what it does |
+|---|---|
+| `/start word` | start a thread on a word; prints its slot |
+| `/stop n`, `/resume n` | stop or let go the thread in slot `n` |
+| `/step n`, `/step n 10` | run one instruction, or ten, then print the thread |
+| `/read n` | where the thread is and both its stacks |
+| `/break word`, `/break word 4` | break at a word's first instruction, or four in |
+| `/clear word`, `/clear word 4` | take that break away |
+| `/threads` | the threads the core holds, each with where it is |
+| `/wait` | wait up to five seconds for a thread to reach a break |
+| `/continue`, `/continue n` | let the thread that last stopped at a break go on, or thread `n` |
+| `/freeze on`, `/freeze off`, `/release` | whether a break stops the whole core, and letting a frozen core go |
+
+In the simulator the design only moves while the host talks to it, so a
+break is reported at `/wait` or after the next command. A typed line
+whose thread reaches a break says where; `/continue` lets it finish. A
+start says nothing back, so a thread is started at a break of the
+session's own and reports its slot from there. A parent wires every
+core's `breaking` to every core's `freeze`. The commands are methods of
+`Repl.Session`, and `Repl.Console` is the typed form.
+
+**Several cores.** The debug ports go on a network of their own, built
+with the same `messageGrid`, with the host's bridge as one node. One
+`Repl.DebugLink` is shared, with a `Repl.Session` for each core, and the
+console has a current core: `/core 1` switches. Typed lines, definitions
+and commands go to the current core, so a definition is laid in that
+core's code only. A break names its core (`core 1 thread 2 stopped at
+walker+4`), and `/continue` continues that thread wherever the prompt is.
+`/freeze on`, `/freeze off` and `/release` are for every core.
+`LayerChecks.replGridInParent` is the worked parent.
+
+**On a board.** `OnBoard.replDesign` is the same core behind
+`messageBridgeOver`, its controls the board's values and pulses, so the
+register map and the seam come from the build and the host reaches them
+the way the board says. `OnBoard.replBoards` names the boards it is built
+for and states each one's sizes: the iCEBreaker at 12 MHz with 16 threads,
+the KV260 at 100 MHz with 64.
+
+```sh
+dotnet run --project Warp11.Forth -- board icebreaker out/   # the build directory
+PROG=1 out/build.sh                                          # build and load
+dotnet run --project Warp11.Forth -- repl icebreaker /dev/ttyUSB1
+> 1 2 +
+  ok  3
+```
+
+A board whose registers only its own operating system reaches, the KV260,
+runs `warp11_forward` (`runtime/host`), which answers the UART boards'
+register protocol on a network port; the prompt is given the board's
+address in place of a serial port:
+
+```sh
+dotnet run --project Warp11.Forth -- board kv260 out/ && out/build.sh
+# install and load the app as build.sh says, then on the board:
+#   warp11_forward --board forth_repl_axi_layout.rs
+dotnet run --project Warp11.Forth -- repl kv260 192.168.1.20
+```
+
+On the KV260: 1,502 LUTs for the whole block design, 172 MHz reached
+against the 100 asked.
+
+On the iCEBreaker: 2,542 of 5,280 cells, 18 of 30 block RAMs, 18.1 MHz
+against 12. At 24 MHz it misses (19.8 MHz); the long path is a message
+arriving, from the inbox through the acceptor to the mailbox, in one cycle.
+A session assumes a core fresh from reset (`iceprog -t` resets this board). A line takes about two
+seconds, nearly all of it the USB serial adapter's 16 ms a register
+access. On a board a break arrives by itself and is printed after the
+next command; `/wait` is only for one that has not happened yet.
+
+**A word may call itself.** It needs its stack comment, which is what the
+compiler takes the call to consume and leave. How deep it goes is the
+program's affair: the compiler no longer derives the stacks' depths for
+such a program, and a thread that outgrows the stacks its core was built
+with is stopped by the core's fault, as any overrun is.
+
+**A core's first thread is started by its parent**, as any thread is: a
+message to the core's `address` whose one cell is where the thread begins,
+0 for `main`. A parent that sends none runs nothing. `Benchmarks.inParent`
+is the smallest parent that does it; `BENCHMARKS.md` is the log of what
+the benchmarks there measured.
+
 ## What is not here yet
 
-The tree and the ring beside the grid; the debug port, breakpoints and the
-REPL (increment 5); `do … loop`, `execute`, arrays, `m*`, printing
+The tree and the ring beside the grid; `do … loop`, `execute`, arrays, `m*`, printing
 (increment 6).

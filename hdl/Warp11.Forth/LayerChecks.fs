@@ -165,7 +165,8 @@ let private overrunStops (build: ForthBuild) () : string option =
           dataDepth = kind.depths.data
           returnDepth = 1
           words = []
-          messageCells = 0 }
+          messageCells = 0
+          recursive = false }
 
     let quiet () = Outside(kind.kind, [], [ for name in [ "multiply"; "sample"; "report" ] -> name, (fun (_: uint64 list) -> 0UL) ])
     let before = runLayer build kind program [ 0; 2 ] (quiet ()) Prompt 400 (fun () -> false)
@@ -680,14 +681,31 @@ let private placedSource =
   with dup host send  drop ;
 """
 
+/// Every core's first thread starts two workers at once, so the starts
+/// reach the placing unit closer together than a report's trip.
+let private placedTogetherSource =
+    """
+: worker ( parent n -- )
+  swap >r
+  with self over 3 multiplier send
+  receive nip
+  with dup r> send  drop ;
+
+: main
+  with self 5 workers spawn worker
+  with self 7 workers spawn worker
+  receive receive +
+  with dup host send  drop ;
+"""
+
 let private placedCores = 3
 
 /// A tap, a placing unit, a multiplier and three cores on a grid. The
 /// first core's thread starts four through the placing unit, each asks
 /// the multiplier and answers its parent, and the sum reaches the tap.
-let placedInParent (build: ForthBuild) =
+let placedInParent (build: ForthBuild) (source: string) =
     let build = { build with reports = 8 }
-    let program = compile placedKind.kind placedSource
+    let program = compile placedKind.kind source
     let aliveBits = bitsToHold (2 * build.slots + 1)
 
     defModule
@@ -720,12 +738,16 @@ let placedInParent (build: ForthBuild) =
             (cores |> List.map (fun core -> core.fault) |> List.reduce (|||)) ==> fault
             (cores |> List.fold (fun any core -> any ||| core.undelivered) grid.undelivered) ==> undelivered)
 
-let private placedAnswers (build: ForthBuild) (stalls: bool) () : string option =
-    let sim = Sim((placedInParent build).def, checkAsserts = true)
+let private placedAnswers (build: ForthBuild) (source: string) (started: int) (sum: uint64) (stalls: bool) () : string option =
+    let sim = Sim((placedInParent build source).def, checkAsserts = true)
     sim.Reset()
     let random = System.Random 9
-    let first = nameCell (build.names 16) { node = 3; creator = true; slot = 0; generation = 0 }
-    let mutable toSend = [ first, 0UL; 0UL, 1UL ]
+
+    let mutable toSend =
+        [ for core in 0 .. started - 1 do
+              yield nameCell (build.names 16) { node = 3 + core; creator = true; slot = 0; generation = 0 }, 0UL
+              yield 0UL, 1UL ]
+
     let mutable got: (uint64 * uint64) list = []
     let mutable cycles = 0
     let most = Array.zeroCreate placedCores
@@ -749,18 +771,475 @@ let private placedAnswers (build: ForthBuild) (stalls: bool) () : string option 
         for core, count in List.indexed (alive ()) do
             most[core] <- max most[core] count
 
-        if got.Length >= 2 then settle <- settle + 1
+        if got.Length >= 2 * started then settle <- settle + 1
         sim.Tick()
         cycles <- cycles + 1
 
     if sim.ViolationCount > 0 then Some $"the design's own claims failed: %A{sim.Violations}"
-    elif got <> [ 0UL, 0UL; 96UL, 1UL ] then Some $"the tap received %A{got} in %d{cycles} cycles"
+    elif got <> List.concat (List.replicate started [ 0UL, 0UL; sum, 1UL ]) then Some $"the tap received %A{got} in %d{cycles} cycles"
     elif sim.Peek "fault" = 1UL then Some "the fault is up"
     elif sim.Peek "undelivered" = 1UL then Some "undelivered is up"
     elif alive () <> List.replicate placedCores 0 then Some $"every thread has ended and the placing unit counts %A{alive ()} alive"
     elif Array.exists ((=) 0) most then Some $"a core was given no thread: the most alive on each was %A{most}"
     elif Array.max most > 3 then Some $"the threads were not spread: the most alive on each core was %A{most}"
     else None
+
+let private reportingKind = forthKind "ForthReporting" 16 depths (fun _ -> ())
+
+/// One core whose reports go to a tap, room for four to wait.
+let reportingInParent (build: ForthBuild) (source: string) =
+    let build = { build with reports = 4 }
+    let program = compile reportingKind.kind source
+
+    defModule
+        "ForthReportingInParent"
+        (fun p -> (streamInputPortsAs p "send" (messageLayout 16), streamOutputPortsAs p "receive" (messageLayout 16)))
+        (fun (send, receive) ->
+            let network, tapSend, tapReceive, host = farmTap build.nodeBits |> instanceNamed "tap"
+            streamSource send |> streamToInputPorts tapSend
+            streamOfOutputPorts tapReceive |> streamSink receive
+            let core = forthCore build reportingKind program |> instanceNamed "core"
+            core.reports |> Option.iter (fun reports -> host ==> reports)
+            messageGrid "grid" 2 1 [ network; core.messages ] |> ignore)
+
+/// The reports a core sends while `source` runs, each its code, the
+/// name it is about and its detail; the tap takes nothing for the first
+/// `deaf` cycles.
+let private reportsOf (build: ForthBuild) (source: string) (deaf: int) (cycles: int) : (uint64 * uint64 * uint64) list =
+    let sim = Sim((reportingInParent build source).def, checkAsserts = true)
+    sim.Reset()
+    let mutable toSend = [ nameCell (build.names 16) { node = 1; creator = true; slot = 0; generation = 0 }, 0UL; 0UL, 1UL ]
+    let mutable cells: uint64 list = []
+    let mutable reports: (uint64 * uint64 * uint64) list = []
+
+    for cycle in 0 .. cycles - 1 do
+        let ready = cycle >= deaf
+        sim.Poke("receive_ready", (if ready then 1UL else 0UL))
+        sim.Poke("send_valid", (if toSend.IsEmpty then 0UL else 1UL))
+
+        match toSend with
+        | (cell, last) :: _ ->
+            sim.Poke("send_cell", cell)
+            sim.Poke("send_last", last)
+        | [] -> ()
+
+        if not toSend.IsEmpty && sim.Peek "send_ready" = 1UL then toSend <- toSend.Tail
+
+        if ready && sim.Peek "receive_valid" = 1UL then
+            cells <- cells @ [ sim.Peek "receive_cell" ]
+
+            if sim.Peek "receive_last" = 1UL then
+                match cells with
+                | [ _; code; about; detail ] -> reports <- reports @ [ code, about, detail ]
+                | other -> reports <- reports @ [ 99UL, uint64 other.Length, 0UL ]
+
+                cells <- []
+
+        sim.Tick()
+
+    reports
+
+let private troubleSource =
+    """
+: leaky ( parent -- ) >r with self r> send  begin receive drop again ;
+
+: main
+  with self this-core spawn leaky
+  receive >r
+  with 7 self 1 + send
+  20 begin dup while with 1 2 r@ send 1- repeat drop
+  r> drop ;
+"""
+
+/// A thread handed two cells where it takes one overruns its stack, and
+/// a message goes to a name that is one generation old: both are
+/// reported, with the thread, where it was, and the name refused.
+let private troubleIsReported (build: ForthBuild) () : string option =
+    let names = build.names 16
+    let name (slot: int) (generation: int) = nameCell names { node = 1; creator = false; slot = slot; generation = generation }
+    let reports = reportsOf build troubleSource 0 6000
+    let program = compile reportingKind.kind troubleSource
+    let has (code: uint64) (about: uint64) = reports |> List.exists (fun (c, a, _) -> c = code && a = about)
+
+    if not (has 1UL (name 0 0)) || not (has 1UL (name 1 0)) then Some $"the two starts are not both reported: %A{reports}"
+    elif not (has 4UL (name 0 1)) then Some $"the message to the old name is not reported: %A{reports}"
+    else
+        match reports |> List.tryFind (fun (code, _, _) -> code = 3UL) with
+        | None -> Some $"the fault is not reported: %A{reports}"
+        | Some(_, about, _) when about <> name 1 0 -> Some $"the fault is reported about 0x%x{about}, not the thread that overran"
+        | Some(_, _, at) when int at >= program.instructions.Length -> Some $"the fault is reported at %d{at}, past the program"
+        | Some _ -> None
+
+let private briefSource =
+    "\n: brief ( -- ) ;\n: main\n"
+    + String.replicate 10 "  with this-core spawn brief\n"
+    + ";\n"
+
+/// Eleven threads start and end while nobody takes the reports and four
+/// may wait: every start and every end is reported once the tap listens.
+let private noReportIsLost (build: ForthBuild) () : string option =
+    let reports = reportsOf build briefSource 1500 6000
+    let count (code: uint64) = reports |> List.filter (fun (c, _, _) -> c = code) |> List.length
+
+    if count 1UL <> 11 || count 2UL <> 11 then
+        Some $"%d{count 1UL} starts and %d{count 2UL} ends are reported; eleven threads ran: %A{reports}"
+    elif reports.Length <> 22 then
+        Some $"there are %d{reports.Length} reports, some neither a start nor an end: %A{reports}"
+    else
+        None
+
+let private replKind = forthKind "ForthRepl" 16 depths (fun _ -> ())
+let private replSource =
+    """
+: count ( -- ) 0 begin 1 + again ;
+: trap ( -- ) 5 break drop ;
+: inner ( n -- n ) 1 + ;
+: outer ( -- ) 0 begin inner again ;
+: main ;
+"""
+let private replBuild (build: ForthBuild) = { build with debug = true; codeWords = 256 }
+
+/// A core with the debug port behind a host's registers, wired straight
+/// to it: the host is node zero and the core node one.
+let replInParent (build: ForthBuild) =
+    let build = replBuild build
+    let program = compile replKind.kind replSource
+
+    defModuleClocked
+        axiClock
+        "ForthReplInParent"
+        (fun p -> (axiLiteSlavePorts p messageBridgeMap.apertureAddrWidth, p.outPort "fault" 1))
+        (fun (slave, fault) ->
+            let regs = regMapSlave slave messageBridgeMap
+            let core = forthCore build replKind program |> instanceNamed "core"
+            core.fault ==> fault
+            lit 0UL build.nodeBits ==> core.messages.node
+            lit 0UL 1 ==> core.messages.arriving.valid
+            lit 0UL 16 ==> (core.messages.arriving.layout.pack core.messages.arriving.payload)[0]
+            lit 0UL 1 ==> (core.messages.arriving.layout.pack core.messages.arriving.payload)[1]
+            lit 1UL 1 ==> (streamOfOutputPorts core.messages.leaving).ready
+
+            match core.breaking, core.freeze with
+            | Some breaking, Some freeze -> breaking ==> freeze
+            | _ -> ()
+
+            match core.debug with
+            | Some debug ->
+                lit 1UL build.nodeBits ==> debug.node
+                streamOfOutputPorts debug.leaving |> messageBridge regs messageBridgeRegs 16 |> streamToInputPorts debug.arriving
+            | None -> ())
+
+/// Two cores with the debug port, and a host's registers, on a grid of
+/// their own: the host is node zero there and the cores one and two. The
+/// cores' messages go straight to each other, and a break on either can
+/// freeze both.
+let replGridInParent (build: ForthBuild) =
+    let build = replBuild build
+    let program = compile replKind.kind replSource
+
+    defModuleClocked
+        axiClock
+        "ForthReplGridInParent"
+        (fun p -> (axiLiteSlavePorts p messageBridgeMap.apertureAddrWidth, p.outPort "fault" 1))
+        (fun (slave, fault) ->
+            let regs = regMapSlave slave messageBridgeMap
+            let cores = [ for name in [ "first"; "second" ] -> forthCore build replKind program |> instanceNamed name ]
+            (cores[0].fault ||| cores[1].fault) ==> fault
+            messagePair cores[0].messages cores[1].messages
+            let network, tapSend, tapReceive, _ = farmTap build.nodeBits |> instanceNamed "tap"
+            streamOfOutputPorts tapReceive |> messageBridge regs messageBridgeRegs 16 |> streamToInputPorts tapSend
+            messageGrid "debug" 2 1 (network :: (cores |> List.choose (fun core -> core.debug))) |> ignore
+            let breaking = cores |> List.choose (fun core -> core.breaking) |> List.reduce (|||)
+            for core in cores do core.freeze |> Option.iter (fun freeze -> breaking ==> freeze))
+
+let private debugAddress (build: ForthBuild) (node: int) = uint64 node <<< (16 - build.nodeBits)
+
+/// A session at `replInParent` in the simulator, and its console.
+let replSession (build: ForthBuild) : Sim * Repl.Session * Repl.Console =
+    let sim = Sim((replInParent build).def, checkAsserts = true)
+    sim.Reset()
+    let link = Repl.DebugLink(Repl.MessageLink(Warp11.SimAxi.client sim, messageBridgeRegs))
+    let session = Repl.Session(link, replKind.kind, replBuild build, replSource, debugAddress build 1, debugAddress build 0, 0)
+    sim, session, Repl.Console(link, [ session ])
+
+/// A session at each core of `replGridInParent`, and the console over both.
+let replGridSession (build: ForthBuild) : Sim * Repl.Session list * Repl.Console =
+    let sim = Sim((replGridInParent build).def, checkAsserts = true)
+    sim.Reset()
+    let link = Repl.DebugLink(Repl.MessageLink(Warp11.SimAxi.client sim, messageBridgeRegs))
+
+    let sessions =
+        [ for core in 0..1 -> Repl.Session(link, replKind.kind, replBuild build, replSource, debugAddress build (core + 1), debugAddress build 0, core) ]
+
+    sim, sessions, Repl.Console(link, sessions)
+
+/// The REPL design as a board top, its bridge behind the registers the
+/// build lays, typed at in the simulator: a line, a definition, and a
+/// thread started. The KV260's top, whose host path is quick to simulate.
+let private boardAnswers () : string option =
+    let on = OnBoard.replOn "kv260"
+    let sim = Sim((OnBoard.replTop on).top, checkAsserts = true)
+    sim.Reset()
+    let console = OnBoard.replConsoleOn (Warp11.SimAxi.client sim) on
+
+    try
+        let stack = console.Session.Line "1 2 +"
+        let defined = console.Session.Line ": twice ( n -- n ) dup + ;"
+        let doubled = console.Session.Line "twice"
+        let started = console.Run "/start twice"
+
+        if (stack, defined, doubled) <> ([ 3UL ], [ 3UL ], [ 6UL ]) then Some $"the stacks were %A{stack}, %A{defined} and %A{doubled}"
+        elif started <> [ "thread 1" ] then Some $"a start printed %A{started}"
+        elif sim.ViolationCount > 0 then Some "the design's own claims failed"
+        else None
+    with
+    | Failure message
+    | ForthError message -> Some message
+
+let private boardEmits (name: string) () : string option =
+    try
+        emitDesign (OnBoard.replTop (OnBoard.replOn name)).top |> ignore
+        None
+    with Failure message -> Some message
+
+/// Forth typed at a running core: each line compiled on the host,
+/// appended to the core's code and run on one thread, whose stack is read
+/// back after it.
+let private replAnswers (build: ForthBuild) () : string option =
+    let sim, session, _ = replSession build
+
+    let typed =
+        [ "1 2 +", [ 3UL ]
+          "dup +", [ 6UL ]
+          ": double ( n -- n ) dup + ;", [ 6UL ]
+          "double", [ 12UL ]
+          "5 over", [ 12UL; 5UL; 12UL ]
+          "+ + double", [ 58UL ]
+          "drop", [] ]
+
+    typed
+    |> List.tryPick (fun (line, wanted) ->
+        try
+            let stack = session.Line line
+            if stack = wanted then None else Some $"after `{line}` the stack is %A{stack}, not %A{wanted}"
+        with
+        | Failure message
+        | ForthError message -> Some $"`{line}`: {message}")
+    |> Option.orElse (
+        let sizes = [ for _ in 1..3 -> (session.Line "1 drop" |> ignore; session.CodeSize) ]
+        if List.distinct sizes = [ sizes.Head ] then None else Some $"the same line typed three times left the code at %A{sizes} instructions"
+    )
+    |> Option.orElse (if sim.ViolationCount > 0 then Some "the design's own claims failed" else None)
+    |> Option.orElse (if sim.Peek "fault" = 1UL then Some "the fault is up" else None)
+
+/// A thread that counts without end is stopped, stepped an instruction
+/// at a time, let go, caught at a breakpoint and continued from it, and
+/// held by the freeze when another thread breaks.
+let private debugs (build: ForthBuild) () : string option =
+    let sim, session, _ = replSession build
+
+    let problem =
+        try
+            let counting = session.Start "count"
+            let literal = session.Address "count" + 1
+
+            let atLiteral () =
+                let rec go (tries: int) =
+                    let seen = session.Read(0, 0)
+
+                    if seen.pc = literal then seen
+                    elif tries = 0 then failwith $"three steps did not bring the thread back to %d{literal}; it is at %d{seen.pc}"
+                    else
+                        session.Step 0
+                        go (tries - 1)
+
+                go 3
+
+            session.Stop 0
+            let first = session.Read(0, 0)
+            let again = session.Read(0, 0)
+            let before = atLiteral ()
+            session.Step 0
+            session.Step 0
+            session.Step 0
+            let after = session.Read(0, 0)
+            session.Resume 0
+            session.Stop 0
+            let later = atLiteral ()
+            session.Resume 0
+            let add = literal + 1
+            session.SetBreak add
+            let slot, where = session.AwaitBreak()
+            let caught = session.Read(0, 2)
+            session.Continue 0
+            let _ = session.AwaitBreak()
+            let next = session.Read(0, 2)
+            session.ClearBreak add
+            session.Continue 0
+            session.Freeze true
+            let trap = session.Start "trap"
+            let trapped, _ = session.AwaitBreak()
+            let frozen = session.Read(0, 0)
+            let stillFrozen = session.Read(0, 0)
+            session.Unfreeze()
+
+            let moved =
+                let rec go (tries: int) = tries > 0 && (session.Read(0, 0) <> frozen || go (tries - 1))
+                go 20
+
+            if (counting, trap) <> (0, 1) then Some $"the two threads were started in slots %d{counting} and %d{trap}"
+            elif first <> again then Some $"a stopped thread changed between two reads: %A{first} then %A{again}"
+            elif after.pc <> literal || after.top <> before.top + 1UL then
+                Some $"three steps from pc %d{before.pc} with a count of %d{before.top} left pc %d{after.pc} and %d{after.top}"
+            elif later.top <= after.top then Some $"let go and stopped again, the count went from %d{after.top} to %d{later.top}"
+            elif (slot, where) <> (0, add) then Some $"the break was reported in slot %d{slot} at %d{where}, not slot 0 at %d{add}"
+            elif caught.top <> 1UL then Some $"at the break the top is %d{caught.top}, not the 1 about to be added"
+            elif next.dataCell <> caught.dataCell + 1UL then
+                Some $"continued to the same break, the count went from %d{caught.dataCell} to %d{next.dataCell}"
+            elif trapped <> 1 then Some $"the second thread's break was reported in slot %d{trapped}"
+            elif frozen <> stillFrozen then Some $"with the core frozen the counting thread moved: %A{frozen} then %A{stillFrozen}"
+            elif not moved then Some "let go, the core did not move"
+            else None
+        with
+        | Failure message
+        | ForthError message -> Some message
+
+    problem
+    |> Option.orElse (if sim.ViolationCount > 0 then Some "the design's own claims failed" else None)
+    |> Option.orElse (if sim.Peek "fault" = 1UL then Some "the fault is up" else None)
+
+/// The debugger's commands as typed at the prompt, by what each prints.
+let private consoleAnswers (build: ForthBuild) () : string option =
+    let sim, session, console = replSession build
+
+    let problem =
+        try
+            let expect (line: string) (wanted: string list) =
+                let got = console.Run line
+                if got <> wanted then failwith $"'{line}' printed %A{got}, not %A{wanted}"
+
+            expect "/break inner" [ "break at inner" ]
+            expect "/start outer" [ "thread 0" ]
+            expect "/wait" [ "thread 0 stopped at inner" ]
+            let returnsTo = session.Address "outer" + 2
+
+
+            let count =
+                match console.Run "/read 0" with
+                | [ "thread 0 at inner, waiting"; data; returns ] when returns = $"  return stack: %d{returnsTo}" ->
+                    int (data.Replace("  data stack: ", ""))
+                | other -> failwith $"'/read 0' at the break printed %A{other}; the return stack should be %d{returnsTo}"
+
+            expect "/continue" []
+            expect "/wait" [ "thread 0 stopped at inner" ]
+            expect "/read 0" [ "thread 0 at inner, waiting"; $"  data stack: %d{count + 1}"; $"  return stack: %d{returnsTo}" ]
+            expect "/clear inner" []
+            expect "/continue" []
+            if session.Line "2 3 +" <> [ 5UL ] then failwith "a line typed beside a running thread did not leave 5"
+            expect "/stop 0" []
+
+            match console.Run "/step 0 2" with
+            | [ _; _; _ ] -> ()
+            | other -> failwith $"a step printed %A{other}"
+
+            expect "/break inner 1" [ "break at inner+1" ]
+
+            let stopped =
+                try
+                    session.Line "7 inner" |> ignore
+                    "the line ran through the break"
+                with ForthError message -> message
+
+            if not (stopped.Contains "thread, 1, stopped at the break at inner+1") then failwith $"a line reaching a break said: {stopped}"
+            expect "/clear inner 1" []
+            expect "/continue 1" []
+
+            let rec finished (tries: int) =
+                match console.Events() with
+                | [] when tries > 0 -> finished (tries - 1)
+                | events -> events
+
+            match finished 50 with
+            | [ "thread 1: the typed line finished" ] -> ()
+            | other -> failwith $"the line let go at its break ended with %A{other}"
+
+            if session.Stack() <> [ 5UL; 8UL ] then failwith $"the line's stack is %A{session.Stack()}, not 5 8"
+            expect "/start trap" [ "thread 2" ]
+            expect "/wait" [ "thread 2 stopped at trap+1" ]
+            expect "/continue" []
+
+            match finished 20 with
+            | [] -> ()
+            | other -> failwith $"a thread continued from a break of the program's own then said %A{other}"
+
+            expect "/threads" [ "thread 0 at inner+1"; "thread 1, waiting for a typed line" ]
+            expect "/read 2" [ "thread 2 is not there: the slot is empty" ]
+            expect "/wait" [ "no thread reached a break in five seconds" ]
+
+            if (console.Run "/bogus").Length <> 2 then failwith "an unknown command did not list the commands"
+            None
+        with
+        | Failure message
+        | ForthError message -> Some message
+
+    problem
+    |> Option.orElse (if sim.ViolationCount > 0 then Some "the design's own claims failed" else None)
+    |> Option.orElse (if sim.Peek "fault" = 1UL then Some "the fault is up" else None)
+
+/// Two cores behind one prompt: lines and definitions go to the current
+/// core only, a break names its core, and a break on one freezes both.
+let private consoleOverCores (build: ForthBuild) () : string option =
+    let sim, sessions, console = replGridSession build
+
+    let problem =
+        try
+            let expect (line: string) (wanted: string list) =
+                let got = console.Run line
+                if got <> wanted then failwith $"'{line}' printed %A{got}, not %A{wanted}"
+
+            let typed (line: string) (wanted: uint64 list) =
+                let got = console.Session.Line line
+                if got <> wanted then failwith $"after `{line}` the stack is %A{got}, not %A{wanted}"
+
+            typed "1 2 +" [ 3UL ]
+            expect "/core 1" []
+            typed ": triple ( n -- n ) dup dup + + ;" []
+            typed "4 triple" [ 12UL ]
+            expect "/core 0" []
+
+            let refused =
+                try
+                    console.Session.Line "triple" |> ignore
+                    false
+                with ForthError _ -> true
+
+            if not refused then failwith "a word defined on core 1 ran on core 0"
+            typed "10 +" [ 13UL ]
+            expect "/start count" [ "core 0 thread 1" ]
+            expect "/freeze on" []
+            expect "/core 1" []
+            expect "/start trap" [ "core 1 thread 1" ]
+            expect "/wait" [ "core 1 thread 1 stopped at trap+1" ]
+            let frozen = sessions[0].Read(1, 0)
+            let still = sessions[0].Read(1, 0)
+            if frozen <> still then failwith $"with core 1 at a break, core 0's thread moved: %A{frozen} then %A{still}"
+            expect "/release" []
+
+            let moved =
+                let rec go (tries: int) = tries > 0 && (sessions[0].Read(1, 0) <> frozen || go (tries - 1))
+                go 20
+
+            if not moved then failwith "let go, core 0 did not move"
+            expect "/continue" []
+            expect "/core 2" [] |> ignore
+            None
+        with
+        | Failure message -> Some message
+        | ForthError message -> if message.Contains "2 cores" then None else Some message
+
+    problem
+    |> Option.orElse (if sim.ViolationCount > 0 then Some "the design's own claims failed" else None)
+    |> Option.orElse (if sim.Peek "fault" = 1UL then Some "the fault is up" else None)
 
 let private parentComputes (build: ForthBuild) (stallEvery: int) () : string option =
     let sim = Sim((squaresInParent build).def, checkAsserts = true)
@@ -825,6 +1304,16 @@ let checks: (string * (unit -> string option)) list =
 
       yield "layer: three cores of one kind on a grid are one module", farmIsOneModule
 
+      yield "host: the REPL design as a board top, typed at through the registers the build lays", boardAnswers
+      for name, _ in OnBoard.replBoards do
+          yield $"host: the REPL design emits for the {name}", boardEmits name
+
+      for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", lutMemory 4 ] do
+          yield $"host: Forth typed at a running core is compiled, appended and run, the stack kept from line to line ({label})", replAnswers build
+          yield $"host: a thread is stopped, stepped, let go, caught at a breakpoint and continued, and held by the freeze ({label})", debugs build
+          yield $"host: the debugger's commands typed at the prompt, with both stacks read and a line that reaches a break ({label})", consoleAnswers build
+          yield $"host: two cores behind one prompt on a debug grid: lines go to the current core, a break names its core and freezes both ({label})", consoleOverCores build
+
       for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", lutMemory 4 ] do
           for stalls in [ false; true ] do
               let manner = if stalls then "the outside stalling" else "the outside prompt"
@@ -839,7 +1328,15 @@ let checks: (string * (unit -> string option)) list =
 
               yield
                   $"layer: a placing unit spreads threads over three cores from their reports, and a hardware node answers them ({label}, {manner})",
-                  placedAnswers build stalls
+                  placedAnswers build placedSource 1 96UL stalls
+
+              yield
+                  $"layer: starts that reach a placing unit together are spread before any is reported ({label}, {manner})",
+                  placedAnswers build placedTogetherSource 3 36UL stalls
+
+      for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", lutMemory 4 ] do
+          yield $"layer: a fault and a message to an old name are reported, with the thread and where ({label})", troubleIsReported build
+          yield $"layer: no start or end goes unreported while the reports cannot leave ({label})", noReportIsLost build
 
       for label, build in builds do
           yield $"layer: emits ({label})", emitsFor Target.Xilinx build

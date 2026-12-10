@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1010 500" role="img" aria-label="The parts of one core and what passes between them, with the synthesised LUT and flip-flop count of each part">
+<style>
+.b{fill:#ffffff;stroke:#5b6b7a;stroke-width:1.2}.hl{fill:#e3f1f4;stroke:#0b7285;stroke-width:1.8}.cell{fill:#e3f1f4;stroke:#0b7285;stroke-width:1}
+.frame{fill:#f4f6f8;stroke:#5b6b7a;stroke-width:1.2;stroke-dasharray:6 4}.dash{fill:#ffffff;stroke:#5b6b7a;stroke-width:1.2;stroke-dasharray:6 4}
+.bt{font:600 14px sans-serif;fill:#17212b}.ft{font:600 15px sans-serif;fill:#17212b}.bs{font:12.5px sans-serif;fill:#3f4d5a}
+.bc{font:600 12.5px ui-monospace,Menlo,Consolas,monospace;fill:#8a4b00}.al{font:12px sans-serif;fill:#3f4d5a}
+.a{fill:none;stroke:#3f4d5a;stroke-width:1.4}.ahp{fill:#3f4d5a}
+</style>
+<rect width="1010" height="500" fill="#ffffff"/>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahp" d="M0 0 L10 5 L0 10 z"/></marker>
+<marker id="as" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahp" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<text class="al" x="16" y="104">from the</text><text class="al" x="16" y="120">network</text>
+<path class="a" d="M72 110 L112 110" marker-end="url(#ah)"/>
+<rect class="b" x="112" y="66" width="190" height="88" rx="6"/>
+<text class="bt" x="124" y="88">Arriving</text>
+<text class="bs" x="124" y="105">incoming queue, inbox,</text>
+<text class="bs" x="124" y="122">acceptor</text>
+<text class="bc" x="124" y="143">35 LUTs · 53 FF</text>
+<rect class="b" x="402" y="24" width="210" height="88" rx="6"/>
+<text class="bt" x="414" y="46">Mailboxes</text>
+<text class="bs" x="414" y="63">a queue a thread,</text>
+<text class="bs" x="414" y="80">generation counts</text>
+<text class="bc" x="414" y="101">67 LUTs · 35 FF · 3 RAMs</text>
+<rect class="b" x="402" y="146" width="210" height="88" rx="6"/>
+<text class="bt" x="414" y="168">Thread creator</text>
+<text class="bs" x="414" y="185">free slots, first stack cells</text>
+<text class="bc" x="414" y="223">72 LUTs · 75 FF · 1 RAM</text>
+<path class="a" d="M302 95 L402 68" marker-end="url(#ah)"/>
+<text class="al" x="350" y="68" text-anchor="middle">a message</text>
+<path class="a" d="M302 125 L402 190" marker-end="url(#ah)"/>
+<text class="al" x="340" y="180" text-anchor="end">a spawn</text>
+<rect class="b" x="112" y="296" width="190" height="88" rx="6"/>
+<text class="bt" x="124" y="318">Run queue</text>
+<text class="bs" x="124" y="335">threads ready for a turn</text>
+<text class="bc" x="124" y="373">38 LUTs · 26 FF · 1 RAM</text>
+<rect class="hl" x="402" y="278" width="300" height="124" rx="6"/>
+<text class="bt" x="414" y="300">The turn, three stages</text>
+<text class="bs" x="414" y="317">1 read the thread's record</text>
+<text class="bs" x="414" y="334">2 fetch the instruction, read both stacks</text>
+<text class="bs" x="414" y="351">3 decode, compute, write back</text>
+<text class="bc" x="414" y="391">418 LUTs · 57 FF · 5 RAMs</text>
+<path class="a" d="M302 326 L402 326" marker-end="url(#ah)"/>
+<text class="al" x="352" y="318" text-anchor="middle">next thread</text>
+<path class="a" d="M402 372 L302 372" marker-end="url(#ah)"/>
+<text class="al" x="352" y="391" text-anchor="middle">back in line</text>
+<path class="a" d="M440 234 L250 296" marker-end="url(#ah)"/>
+<text class="al" x="300" y="258" text-anchor="end">new thread</text>
+<path class="a" d="M612 68 L662 68 L662 278" marker-end="url(#ah)"/>
+<text class="al" x="670" y="180" text-anchor="start">receive</text>
+<rect class="b" x="772" y="146" width="222" height="88" rx="6"/>
+<text class="bt" x="784" y="168">Sending</text>
+<text class="bs" x="784" y="185">the message being made,</text>
+<text class="bs" x="784" y="202">the outgoing queue</text>
+<text class="bc" x="784" y="223">126 LUTs · 152 FF · 1 RAM</text>
+<path class="a" d="M702 300 L772 216" marker-end="url(#ah)"/>
+<text class="al" x="722" y="244" text-anchor="end">send</text>
+<path class="a" d="M883 146 L883 96" marker-end="url(#ah)"/>
+<text class="al" x="883" y="72" text-anchor="middle">to the</text><text class="al" x="883" y="88" text-anchor="middle">network</text>
+<rect class="b" x="772" y="296" width="222" height="88" rx="6"/>
+<text class="bt" x="784" y="318">The kind's ports</text>
+<text class="bs" x="784" y="335">sockets, streams, windows</text>
+<text class="bs" x="784" y="352">the parent serves</text>
+<text class="bc" x="784" y="373">17 LUTs · 104 FF</text>
+<path class="a" d="M702 345 L772 345" marker-end="url(#ah)" marker-start="url(#as)"/>
+<rect class="dash" x="112" y="428" width="882" height="52" rx="6"/>
+<text class="bt" x="124" y="450">Debug port, in a debug build only</text>
+<text class="bs" x="124" y="467">stop, step, breakpoints, read a thread, write code</text>
+<text class="bc" x="982" y="459" text-anchor="end">+205 LUTs · +241 FF · +2 RAMs</text>
+</svg>

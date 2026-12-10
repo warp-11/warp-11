@@ -293,3 +293,124 @@ let messageGrid (name: string) (columns: int) (perRouter: int) (nodes: MessagePo
     let undelivered = regBit $"{name}_undelivered"
     If (List.reduce (|||) (List.ofSeq dropped)) (fun () -> 1UL ==> undelivered)
     { undelivered = undelivered }
+
+/// Two nodes wired straight to each other, numbered zero and one: what a
+/// network of two needs, with no router.
+let messagePair (first: MessagePorts) (second: MessagePorts) =
+    lit 0UL first.nodeBits ==> first.node
+    lit 1UL second.nodeBits ==> second.node
+    streamOfOutputPorts first.leaving |> streamToInputPorts second.arriving
+    streamOfOutputPorts second.leaving |> streamToInputPorts first.arriving
+
+/// The registers of `messageBridge`: what a host program writes to send a
+/// message a cell at a time, and reads to take one.
+type MessageBridgeRegs =
+    { /// The cell to send next.
+      sendCell: RegEntry
+      /// Send `sendCell`, with more of the message to come.
+      send: RegEntry
+      /// Send `sendCell` as the message's last.
+      sendLast: RegEntry
+      /// The cell waiting has been read; let the next come.
+      take: RegEntry
+      /// The last cell sent has gone and another may be sent.
+      sendReady: RegEntry
+      /// A cell of an arriving message is waiting.
+      arrived: RegEntry
+      /// The waiting cell is its message's last.
+      arrivedLast: RegEntry
+      /// The waiting cell.
+      arrivedCell: RegEntry }
+
+let messageBridgeRegs, messageBridgeMap =
+    buildRegMap (fun r ->
+        let sendCell = r.RwReg("send_cell", 32, 0UL)
+        let send, sendLast, take = r.Word(fun w -> w.Pulse "send", w.Pulse "send_last", w.Pulse "take")
+        let sendReady, arrived, arrivedLast = r.Word(fun w -> w.Field("send_ready", 1), w.Field("arrived", 1), w.Field("arrived_last", 1))
+        let arrivedCell = r.RoField("arrived_cell", 32)
+
+        { sendCell = sendCell
+          send = send
+          sendLast = sendLast
+          take = take
+          sendReady = sendReady
+          arrived = arrived
+          arrivedLast = arrivedLast
+          arrivedCell = arrivedCell })
+
+/// What a host sets to send and take messages a cell at a time.
+type MessageBridgeControls =
+    { /// The cell to send next.
+      sendCell: Expr
+      /// A cycle of this sends `sendCell`, with more of the message to come.
+      send: Expr
+      /// A cycle of this sends `sendCell` as the message's last.
+      sendLast: Expr
+      /// A cycle of this lets the next arriving cell come.
+      take: Expr }
+
+/// What a host reads back from `messageBridgeOver`.
+type MessageBridgeStatus =
+    { /// The last cell sent has gone and another may be sent.
+      sendReady: Expr
+      /// A cell of an arriving message is waiting.
+      arrived: Expr
+      /// The waiting cell is its message's last.
+      arrivedLast: Expr
+      /// The waiting cell.
+      arrivedCell: Expr }
+
+/// A host's end of a network of messages over whatever carries `controls`
+/// to the design and the status back: registers, or a board's values and
+/// pulses. Takes the messages for the host and hands back the ones it
+/// sends, with what the host reads.
+let messageBridgeOver (controls: MessageBridgeControls) (cellWidth: int) (forHost: Stream<Expr list>) : Stream<Expr list> * MessageBridgeStatus =
+    let sending = regBit "bridge_sending"
+    let sendingLast = regBit "bridge_sending_last"
+    let begins = wireBit "bridge_begins"
+    (controls.send ||| controls.sendLast) ==> begins
+    let outCell = wire "bridge_cell" cellWidth
+    slice (cellWidth - 1) 0 controls.sendCell ==> outCell
+    let outLast = wire "bridge_last" 1
+    sendingLast ==> outLast
+    let outReady = wireBit "bridge_ready"
+    registerStreamReady outReady
+
+    ifElse
+        [ begins,
+          (fun () ->
+              1UL ==> sending
+              controls.sendLast ==> sendingLast)
+          sending &&& outReady, (fun () -> 0UL ==> sending) ]
+
+    controls.take ==> forHost.ready
+
+    { payload = [ outCell; outLast ]
+      valid = sending
+      ready = outReady
+      layout = messageLayout cellWidth },
+    { sendReady = bnot sending
+      arrived = forHost.valid
+      arrivedLast = forHost.payload[1]
+      arrivedCell = forHost.payload[0] }
+
+/// `messageBridgeOver` as registers: a program on the host sends and takes
+/// messages through `entries` of `regs`, a cell a register access.
+let messageBridge (regs: SlaveRegs) (entries: MessageBridgeRegs) (cellWidth: int) (forHost: Stream<Expr list>) : Stream<Expr list> =
+    if cellWidth > 32 then
+        failwith $"messageBridge: a cell of %d{cellWidth} bits does not fit a register"
+
+    let toDesign, status =
+        messageBridgeOver
+            { sendCell = regs.value entries.sendCell
+              send = regs.pulse entries.send
+              sendLast = regs.pulse entries.sendLast
+              take = regs.pulse entries.take }
+            cellWidth
+            forHost
+
+    regs.drive entries.sendReady status.sendReady
+    regs.drive entries.arrived status.arrived
+    regs.drive entries.arrivedLast status.arrivedLast
+    regs.drive entries.arrivedCell (pad 32 status.arrivedCell)
+    toDesign

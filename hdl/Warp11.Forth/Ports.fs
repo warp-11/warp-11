@@ -78,6 +78,8 @@ type ExternalOperation =
     | Receive
     /// The thread ends and its slot is free.
     | EndThread
+    /// The thread stops where it is and whoever is debugging is told.
+    | Break
 
 /// How wide an index over `words` entries is.
 let indexWidthOf (words: int) = bitsToHold words
@@ -143,7 +145,7 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
                       yield WriteWord name
               | Destination name -> yield PushDestination name
 
-          yield! [ OwnName; OwnCore; SendTo; SendCell false; SendCell true; Receive; EndThread ] ]
+          yield! [ OwnName; OwnCore; SendTo; SendCell false; SendCell true; Receive; EndThread; Break ] ]
 
     if operations.Length > (1 <<< externalIndexWidth) then
         failwith
@@ -171,7 +173,8 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
     | SendTo
     | SendCell _
     | WriteWord _ -> shaped false -1
-    | EndThread -> shaped false 0
+    | EndThread
+    | Break -> shaped false 0
     | Exchange(_, 2) -> shaped true -1
     | Exchange _ -> shaped true 0
 
@@ -246,4 +249,10 @@ type ForthProgram =
       /// Where each compiled word starts.
       words: (string * int) list
       /// The most cells one message holds, its destination not counted.
-      messageCells: int }
+      messageCells: int
+      /// A word calls itself, directly or through another. The two depths
+      /// are then only what one pass through each word needs: how deep the
+      /// program really goes is the program's own affair, and a thread that
+      /// outgrows the stacks its core was built with is stopped by the
+      /// core's fault.
+      recursive: bool }

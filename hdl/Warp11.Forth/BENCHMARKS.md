@@ -1,0 +1,348 @@
+# Warp 11 Forth: the measurements
+
+A running log. Every row says what was measured, on what, and when, so a
+later row can be set against it. Add rows; do not rewrite old ones.
+
+## How the area is measured
+
+Vivado synthesis, out of context, for the KV260's part, 16-bit cells:
+
+```sh
+dotnet run --project Warp11.Forth -- emit-costs out/
+vivado -mode batch -nojournal -nolog -source hardware/vivado/forth_breakdown.tcl \
+    -tclargs ForthLayer16 out/CorePlain.v
+```
+
+These are synthesis estimates, not placed designs. The split by part
+counts each LUT and flip-flop by the first word of the signal it drives.
+Synthesis shares logic between parts, so the split is a guide; the totals
+are the measurement. LUTs in the split are counted before two small ones
+are packed into one, which is why they add up to more than the total.
+
+## Area: one core, by part (2026-12-09)
+
+64 threads, 16-bit cells, every memory in block RAM, stacks 15 deep,
+mailboxes 7 deep, messages up to 4 cells, outgoing queue 128, incoming
+queue 2. The kind has three ports (a multiply socket and two streams).
+
+**Totals: 651 LUTs, 502 flip-flops, 10 RAMB18 and 1 RAMB36, about 218 MHz.**
+
+| part | LUTs before packing | flip-flops | block RAMs |
+|---|---|---|---|
+| Datapath: decode, arithmetic, both stacks, the thread records | 418 | 57 | 5 |
+| Sending: the message being made, the outgoing queue | 126 | 152 | 1 |
+| Receiving: mailboxes, generations, undelivered | 67 | 35 | 3 |
+| Arriving: incoming queue, inbox, acceptor | 35 | 53 | 0 |
+| Thread creator and the free slots | 72 | 75 | 1 |
+| Run queue | 38 | 26 | 1 |
+| The kind's three ports | 17 | 104 | 0 |
+| **Sum** | **773** (651 packed) | **502** | **11** |
+
+## Area: what each option adds (2026-12-09)
+
+| build | LUTs | flip-flops | block RAMs | clock estimate |
+|---|---|---|---|---|
+| The core above | 651 | 502 | 11 | about 218 MHz |
+| With the debug port and 1024 code words | 856 | 743 | 13 | about 206 MHz |
+| With reports (8 waiting), measured 2026-12-08 | +32 | +18 | | |
+
+The debug port's own logic is about 200 LUTs before packing and 241
+flip-flops; the rest of its cost is spread over the creator, the inbox and
+the run queue.
+
+## Area: the other units
+
+| unit | LUTs | flip-flops | block RAMs | measured |
+|---|---|---|---|---|
+| Placing unit, three cores | 119 | 42 | 0 | 2026-12-09 |
+| One router of a grid (four routers: 811 LUTs, 625 flip-flops) | about 200 | about 160 | 0 | 2026-12-08 |
+
+## Area: on the iCEBreaker (2026-12-09)
+
+The REPL design: one core with the debug port, 16 threads, 256 code
+words, behind the UART register map. Placed and routed by nextpnr.
+
+| cells | block RAMs | clock reached | clock asked |
+|---|---|---|---|
+| 2,542 of 5,280 | 18 of 30 | 18.1 MHz | 12 MHz |
+
+At 24 MHz asked it reaches 19.8 MHz and fails.
+
+## Area: on the KV260 (2026-12-09)
+
+The REPL design: one core with the debug port, 64 threads, 1,024 code
+words, behind AXI-Lite. Placed and routed by Vivado, the whole block
+design, the interconnect to the processor included.
+
+| LUTs | flip-flops | block RAM tiles | clock reached | clock asked |
+|---|---|---|---|---|
+| 1,502 of 117,120 | 1,343 | 7 of 144 | 172 MHz | 100 MHz |
+
+## Speed: what is known so far
+
+| what | figure | measured |
+|---|---|---|
+| Instructions a cycle, three or more threads, one core | 0.83 | 2026-12-08, simulator |
+| Instructions a cycle, one thread | 0.277 | 2026-12-08, simulator |
+| Two-cell messages a cycle a core, sent and received | 0.051 | 2026-12-08, simulator |
+
+## Benchmarks
+
+```sh
+dotnet run --project Warp11.Forth -- bench              # all of them
+dotnet run --project Warp11.Forth -- bench ring         # the ones whose name has "ring"
+dotnet run --project Warp11.Forth -- bench-emit out/    # each one's Verilog, for the area
+```
+
+The programs are in `Benchmarks.fs`, each with a software model of its
+answer. Cycles and instructions are exact, from the simulator, counted
+from reset to the answer. Milliseconds are the cycles at 172 MHz, the
+clock the KV260's REPL design reached placed and routed; the benchmark
+designs themselves are only synthesised, and estimate about 217 MHz.
+LUTs, flip-flops and DSPs are each benchmark's whole design, synthesised.
+One core, 16-bit cells, every memory in block RAM, no debug port.
+
+### 2026-12-09: the baseline
+
+| benchmark | threads | cycles | ms at 172 MHz | instructions | instructions a cycle | LUTs | flip-flops | DSPs |
+|---|---|---|---|---|---|---|---|---|
+| Thread ring, 16 threads, 1,000 hops (the ring then left standing) | 16 | 39,351 | 0.229 | 12,392 | 0.315 | 540 | 364 | 0 |
+| Thread ring, 16 threads, 1,000 hops, taking itself down after | 16 | 48,313 | 0.281 | 15,380 | 0.318 | | | 0 |
+| Mandelbrot 32x24, 32 iterations, one thread | 1 | 1,526,600 | 8.876 | 480,652 | 0.315 | 530 | 338 | 1 |
+| Mandelbrot 32x24, 32 iterations, a thread a row | 25 | 526,389 | 3.060 | 481,062 | 0.914 | 569 | 386 | 1 |
+| Recursive `fib 24`, one thread | 1 | 4,051,325 | 23.554 | 1,350,439 | 0.333 | 514 | 336 | 0 |
+| Recursive `fib 21` on each of four threads | 5 | 1,275,345 | 7.415 | 1,275,265 | 1.000 | 550 | 366 | 0 |
+
+What the rows say:
+
+- **One thread runs an instruction every 3.2 cycles.** A thread has one
+  turn in the three-stage pipeline at a time, so a core with one runnable
+  thread is two thirds idle. The ring has one runnable thread at a time
+  too, which is why it shows the same 0.315.
+- **A hop of the ring is 39 cycles and 12 instructions**: about 4.4
+  million hops a second at 172 MHz. The ring that takes itself down, so
+  the core is left clean for the next run, tests each count twice and is
+  48 cycles a hop; that is the one the board runs.
+- **A Mandelbrot iteration is 54 instructions.** One thread: 173 cycles an
+  iteration, 87 thousand pixels a second. A thread a row: 60 cycles an
+  iteration, 251 thousand pixels a second, 2.9 times the one thread, on one
+  shared multiplier. The same picture in dedicated hardware here runs at 258
+  million pixels a second on 104 lanes.
+- **`fib 24` is 1.35 million instructions in 23.6 ms**: 57 million
+  instructions a second from one thread at 172 MHz.
+- **Four threads fill the core**: an instruction every cycle, 172 million
+  a second, three times the one thread.
+
+Fixed point is twelve bits after the point in a 16-bit cell, the multiply
+a socket served in place by a unit that holds at the largest number
+rather than wrapping.
+
+### 2026-12-09: on the KV260, 16 cores
+
+One bitstream (`-- bench-board <dir>`): 16 cores of 32 threads on a 4x4
+grid with a placing unit, 16-bit cells, node numbers of five bits, a
+multiplier a core, every benchmark compiled in as a word the host starts
+a thread at. A counter in the fabric runs from the start to the answer,
+so the board's count is in cycles and can be set against the simulator's
+exactly. Run with `-- bench-run <address>`; the same design in the
+simulator is `-- bench-sim [name-part]`.
+
+Placed and routed at 100 MHz asked: **132.7 MHz reached** (WNS +2.464 ns),
+18,039 LUTs (15.4%), 11,456 flip-flops, 92.5 of 144 block RAM tiles (64%),
+16 DSPs, the processor's interconnect included.
+
+| benchmark | cores used | predicted cycles | cycles on the board | ms at 100 MHz | ms at 132.7 MHz |
+|---|---|---|---|---|---|
+| Recursive `fib 24`, one thread | 1 | 4,051,328 | 4,051,328 | 40.513 | 30.530 |
+| Recursive `fib 21` on each of four threads | 1 | 1,275,348 | 1,275,348 | 12.753 | 9.611 |
+| Thread ring, 16 threads, 1,000 hops | 1 | 48,316 | 48,316 | 0.483 | 0.364 |
+| Mandelbrot 32x24, 32 iterations, one thread | 1 | 1,526,603 | 1,526,603 | 15.266 | 11.504 |
+| Mandelbrot, a thread a row, one core | 1 | 526,392 | 526,392 | 5.264 | 3.967 |
+| Mandelbrot, a thread a row, placed over the cores | 16 | 131,449 | 131,449 | 1.314 | 0.991 |
+
+Every count on the board is the predicted count, and every answer is
+right, three runs in a row with nothing reset between them. The board ran
+at 100 MHz; the last column is what the same cycles take at the clock the
+build reached, not a run at that clock.
+
+The predictions: the ring and the two threaded Mandelbrots were simulated
+on this design; the others are the one-core simulation plus three cycles
+for the start message crossing the grid, a rule the threaded Mandelbrot on
+one core confirmed (526,389 + 3).
+
+What the rows say:
+
+- **The simulator predicts the board to the cycle.** Optimising against
+  the simulator is safe.
+- **Sixteen cores run Mandelbrot 4.0 times faster than one core** with the
+  same 24 threads, and 11.6 times faster than one thread. A core is full
+  at four runnable threads, so 24 rows need six cores' worth; the rest of
+  the gap to sixteen is rows of unequal length and the placing.
+- **The first build of this design missed 100 MHz** (92 MHz). The placing
+  unit chose the least busy of 16 cores through a chain 34 logic levels
+  long. It is now a tree held in a register. Outside the placing unit the
+  design had room to 138 MHz.
+
+### 2026-12-09: on the KV260, 16 cores, 32-bit cells, the standard sizes
+
+A second bitstream, for setting against what others publish: cells of 32
+bits, so the 34th Fibonacci number, a picture 16,000 across and a ring of
+503 threads fit. Fixed point is 28 bits after the point; the multiply's
+result is registered, a cycle more a multiply; the sieve's flags are a
+block RAM on the first core; the thread records, answers and run queue are
+in LUTs; the counter is 64 bits and stops when any core answers.
+
+Placed and routed at 100 MHz asked: **133.1 MHz reached** (WNS +2.485 ns),
+27,908 LUTs (23.8%), 20,692 flip-flops, 104.5 of 144 block RAM tiles (73%),
+64 DSPs.
+
+| benchmark | cores used | predicted cycles | cycles on the board | time at 100 MHz | rate |
+|---|---|---|---|---|---|
+| Recursive `fib 24`, one thread | 1 | 4,051,328 | 4,051,328 | 40.5 ms | 3.7 M calls a second |
+| Recursive `fib 34`, one thread | 1 | none | 498,283,088 | 4.98 s | 3.7 M calls a second |
+| Recursive `fib 21` on each of four threads | 1 | 1,275,348 | 1,275,348 | 12.8 ms | 11.1 M calls a second |
+| Recursive `fib 30` on each of 64 threads, placed | 16 | none | 96,933,521 | 0.969 s | 178 M calls a second |
+| BYTE sieve, 8,190 flags, ten passes | 1 | 12,150,760 | 12,150,760 | 121.5 ms | 82 passes a second |
+| Thread ring, 16 threads, 1,000 hops | 1 | 48,316 | 48,316 | 0.483 ms | 2.07 M hops a second |
+| Thread ring, 503 threads placed, 50 million hops | 16 | none | 2,550,247,965 | 25.5 s | 1.96 M hops a second |
+| Mandelbrot 32x24, 32 iterations, one thread | 1 | 1,679,348 | 1,679,348 | 16.8 ms | 46 k pixels a second |
+| Mandelbrot 32x24, a thread a row, one core | 1 | 571,169 | 571,169 | 5.71 ms | 134 k pixels a second |
+| Mandelbrot 32x24, a thread a row, placed | 16 | 144,289 | 144,289 | 1.44 ms | 532 k pixels a second |
+| Mandelbrot 16,000 square, 50 iterations, placed | 16 | none | 23,266,816,792 | 232.7 s | 1.10 M pixels a second |
+
+Every answer is the software model's, the 256 million pixels of the large
+picture included. Every count that had a prediction is the prediction.
+The four without one are too long to simulate.
+
+What the rows say:
+
+- **Fibonacci scales with the cores exactly**: 64 threads over 16 cores
+  make 178 million calls a second, sixteen times one full core.
+- **A hop between cores costs about what a hop inside one does**: 51
+  cycles a hop for 503 threads over 16 cores, 48 for 16 threads on one.
+- **`fib 24`, `fib 21` on four threads and the ring take the cycles they
+  took at 16 bits**; cell width does not change a count.
+- A prediction must be simulated on its own: the one-thread Mandelbrot
+  simulated straight after the ring came out 13 cycles long, the ring's
+  threads still ending.
+
+### The standard sizes, set against what others have published
+
+Gathered 2026-12-09. Only the Warp 11 rows were run here. Each column is
+one fixed workload, so the cells are times and can be set side by side;
+less is better. An empty cell is a figure nobody published or that was not
+found.
+
+| system | language | hardware | date | `fib 34`, recursive | BYTE sieve, 10 passes | thread ring, 503 threads, 50 million hops | Mandelbrot, 16,000 square, 50 iterations |
+|---|---|---|---|---|---|---|---|
+| **Warp 11 Forth, one thread** | Forth | one soft core on the KV260, 100 MHz | 2026-12-09 | **4.98 s** | **0.122 s** |  |  |
+| **Warp 11 Forth, 16 cores** | Forth | 16 soft cores on the KV260, 100 MHz | 2026-12-09 | not run |  | **25.5 s** | **232.7 s** |
+| C++, Benchmarks Game | C++ | four desktop cores | 2025-01 |  |  |  | 0.89 s |
+| Rust, Benchmarks Game | Rust | four desktop cores | 2025-02 |  |  |  | 0.95 s |
+| C, gcc -O3 | C | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.009 s * |  |  |  |
+| Java, OpenJDK 23 | Java | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.024 s * |  |  |  |
+| Go 1.23 | Go | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.034 s * |  |  |  |
+| Erlang/OTP 27 | Erlang | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.054 s * |  |  |  |
+| Node.js 23 | JavaScript | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.067 s * |  |  |  |
+| Lua 5.4 | Lua, interpreted | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.39 s * |  |  |  |
+| CPython 3.12 | Python, interpreted | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.81 s * |  |  |  |
+| C (f2c, optimised) | C | Intel 486DX2/66 | 1996 | 7.96 s | 0.052 s † |  |  |
+| bigForth 386 | Forth, native code | Intel 486DX2/66 | 1996 | about 10.9 s | about 0.097 s † |  |  |
+| Gforth 0.4.9 | Forth, threaded code | Intel 486DX2/66 | 1996 | about 30.2 s | about 0.26 s † |  |  |
+| 68000 assembly, BYTE | assembly | Motorola 68000, 8 MHz | 1981 |  | 1.12 s |  |  |
+| Pascal, BYTE | Pascal | PDP-11 | 1981 |  | 2.6 s |  |  |
+| PL/1, BYTE | PL/1 | Z80, 4 MHz | 1981 |  | 14 s |  |  |
+
+\* Worked out from a published `fib 47` run by the ratio of calls made; its
+time column has no unit and seconds is assumed.
+† Worked out from a published run of 1,000 passes.
+
+- **`fib 34`**: one thread is 1.6 times as fast as optimised C on a
+  486DX2/66 and a sixth of interpreted Python on a server processor.
+- **The sieve**: one thread is between bigForth and Gforth on the
+  486DX2/66, and nine times the 8 MHz 68000 in assembly.
+- **The thread ring**: nothing published was found to set it against.
+- **Mandelbrot**: sixteen cores take 232.7 s where four desktop cores take
+  0.89 s, about 260 times as long. The picture here is worked out in
+  32-bit fixed point and the Benchmarks Game's in floating point, so a few
+  points may differ; the comparison is of time.
+- The 1996 figures marked "about" are worked out from factors relative to
+  C read from a table that did not extract cleanly; check them at the
+  source before quoting.
+- The board ran at 100 MHz. At the 133 MHz the build reached the same
+  cycles are three quarters of the time; that was not run.
+
+### Rates, from the first gathering
+
+The table below was made before the standard sizes were run, from the
+16-bit build's smaller problems, each cell a rate. It is kept as it was.
+
+#### Set against what others have published, as rates
+
+Gathered 2026-12-09. Only the Warp 11 rows were run here. Every source
+uses its own problem size, so each cell is a rate, with the run it came
+from in brackets: calls a second for the recursive Fibonacci (a run of
+`fib n` makes `2 fib(n+1) - 1` calls), passes a second over the BYTE
+sieve's 8,190 flags, hops a second round a ring of threads, pixels a
+second for Mandelbrot. An empty cell is a figure nobody published or that
+was not found.
+
+| system | language | hardware | date | recursive Fibonacci, calls a second | sieve, passes a second | thread ring, hops a second | Mandelbrot, pixels a second |
+|---|---|---|---|---|---|---|---|
+| **Warp 11 Forth, one thread** | Forth | one soft core on the KV260, 100 MHz | 2026-12-09 | **3.7 M** (`fib 24`, 40.5 ms) | not run |  | **50 k** (32x24, 32 iterations) |
+| **Warp 11 Forth, one core, several threads** | Forth | one soft core on the KV260, 100 MHz | 2026-12-09 | **11.1 M** (four threads, `fib 21` each) | not run | **2.07 M** (16 threads, 1,000 hops) | **146 k** (24 threads) |
+| **Warp 11 Forth, 16 cores** | Forth | 16 soft cores on the KV260, 100 MHz | 2026-12-09 | not run | not run | not run | **584 k** (24 threads placed over the cores) |
+| Warp 11 dedicated hardware | F# hardware description, no processor | 104 lanes on the KV260, 166.67 MHz | 2026 |  |  |  | 258 M (1400x800, 256 iterations) |
+| C, gcc -O3 | C | Intel Xeon 3.1 GHz, one thread | 2024-12 | 2,036 M (`fib 47`, 4.72 s) |  |  |  |
+| Java, OpenJDK 23 | Java | Intel Xeon 3.1 GHz, one thread | 2024-12 | 781 M (`fib 47`, 12.3 s) |  |  |  |
+| Go 1.23 | Go | Intel Xeon 3.1 GHz, one thread | 2024-12 | 539 M (`fib 47`, 17.8 s) |  |  |  |
+| Erlang/OTP 27 | Erlang | Intel Xeon 3.1 GHz, one thread | 2024-12 | 344 M (`fib 47`, 28.0 s) |  |  |  |
+| Node.js 23 | JavaScript | Intel Xeon 3.1 GHz, one thread | 2024-12 | 277 M (`fib 47`, 34.7 s) |  |  |  |
+| Lua 5.4 | Lua, interpreted | Intel Xeon 3.1 GHz, one thread | 2024-12 | 47 M (`fib 47`, 204 s) |  |  |  |
+| CPython 3.12 | Python, interpreted | Intel Xeon 3.1 GHz, one thread | 2024-12 | 23 M (`fib 47`, 423 s) |  |  |  |
+| C++, Benchmarks Game | C++ | a four-core desktop, four threads | 2025-01 |  |  |  | 288 M (16,000 square, 50 iterations, 0.89 s) |
+| C (f2c, optimised) | C | Intel 486DX2/66 | 1996 | 2.3 M (`fib 34`, 7.96 s) | 193 (1,000 passes, 5.19 s) |  |  |
+| bigForth 386 | Forth, native code | Intel 486DX2/66 | 1996 | 1.7 M (`fib 34`, about 10.9 s) | 103 (about 9.7 s) |  |  |
+| Gforth 0.4.9 | Forth, threaded code | Intel 486DX2/66 | 1996 | 0.61 M (`fib 34`, about 30.2 s) | 38 (about 26.2 s) |  |  |
+| 68000 assembly, BYTE | assembly | Motorola 68000, 8 MHz | 1981 |  | 8.9 (10 passes, 1.12 s) |  |  |
+| PL/1, BYTE | PL/1 | Z80, 4 MHz | 1981 |  | 0.71 (10 passes, 14 s) |  |  |
+
+What the table says:
+
+- **One thread of one core is about a 486DX2/66 and a half** on the
+  recursive Fibonacci: 3.7 million calls a second against the 2.3 million
+  of optimised C there. It is a sixth of today's interpreted Python on a
+  server processor and one five-hundred-and-fiftieth of C on it.
+- **A full core, four threads, is half of interpreted Python.** Sixteen
+  cores of four threads would be 178 million calls a second if it scales
+  as Mandelbrot did; that has not been run.
+- **Mandelbrot on 16 cores is one five-hundredth of four desktop cores**,
+  and of this project's own dedicated hardware on the same board.
+- **Nothing was found to set the thread ring against.** The Benchmarks
+  Game's ring was 503 threads and its pages are gone; one old forum post
+  has Erlang and Go at about 75 s each for a ring whose size could not be
+  confirmed.
+- **The sieve column has no Warp 11 figure yet**: the sieve is not
+  written.
+
+Reading it fairly:
+
+- The Fibonacci figures for the server processor come from a table whose
+  run-time column has no unit; seconds is assumed.
+- The 1996 Forth figures are worked out from factors relative to C, read
+  from a table that did not extract cleanly; check them at the source
+  before quoting.
+- The Mandelbrot rows differ in size and in the most iterations a pixel
+  may take (32 here, 50 in the Benchmarks Game, 256 in the dedicated
+  hardware), so pixels a second flatters the smaller limit.
+- The J1 Forth core, the nearest relative, published no figure for these
+  problems: its paper gives 80 MHz on a Spartan-3E and about 100 million
+  Forth instructions a second, a call and most words in one cycle. One
+  thread here is 33 million instructions a second at 100 MHz, and four
+  threads 100 million.
+
+Sources: the J1 paper (excamera.com/files/j1.pdf); "Performance of Forth
+systems", Anton Ertl (complang.tuwien.ac.at/forth/performance.html); the
+recursive Fibonacci table at github.com/drujensen/fib; the Benchmarks
+Game's Mandelbrot pages (benchmarksgame-team.pages.debian.net); "Byte
+Sieve", Wikipedia.

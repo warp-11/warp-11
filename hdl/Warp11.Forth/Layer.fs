@@ -199,7 +199,13 @@ type ForthBuild =
       /// to whatever the parent wires to `reports` when a thread starts,
       /// ends or faults, and when a message is undelivered. None when
       /// zero.
-      reports: int }
+      reports: int
+      /// Whether the core has the debug port: messages that write its code,
+      /// start, stop and resume a thread and read one that is stopped.
+      debug: bool
+      /// Instructions the code memory holds when it can be written, a
+      /// power of two; the program's own size otherwise.
+      codeWords: int }
 
     /// `slots` threads, every memory in block RAM, among sixteen nodes.
     static member allBlock(slots: int) : ForthBuild =
@@ -213,7 +219,9 @@ type ForthBuild =
           mailboxes = InBlock
           nodeBits = 4
           generationBits = 4
-          reports = 0 }
+          reports = 0
+          debug = false
+          codeWords = 0 }
 
     /// How this build lays a thread's name in a cell of `cellWidth` bits.
     member this.names(cellWidth: int) : NameLayout =
@@ -237,7 +245,16 @@ type ForthCore<'ports> =
       /// A message was for a thread that is not there. Stays up.
       undelivered: Expr
       /// Where this core's reports go, when its build asks for them.
-      reports: Input option }
+      reports: Input option
+      /// The debug port's messages, when the build has it.
+      debug: MessagePorts option
+      /// With the debug port: up for the cycle a thread of this core runs
+      /// a break.
+      breaking: Expr option
+      /// With the debug port: a cycle of this, while the core's freeze
+      /// setting is on, stops its ring being popped until the host lets
+      /// it go. A parent wires every core's `breaking` to every `freeze`.
+      freeze: Input option }
 
 let private memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) (wordBits: int) =
     match storage with
@@ -298,7 +315,11 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
     let words =
         let encoded = program.instructions |> Array.map (encode >> uint64)
-        let size = 1 <<< max 1 (ceilLog2 encoded.Length)
+        let size = if build.debug then build.codeWords else 1 <<< max 1 (ceilLog2 encoded.Length)
+
+        if size < encoded.Length || size <> (1 <<< ceilLog2 size) then
+            failwith $"core kind '{name}': a code memory of %d{size} instructions; it is a power of two that holds the program's %d{encoded.Length}"
+
         Array.append encoded (Array.create (size - encoded.Length) (uint64 (encode (Jump 0))))
 
     let fetchBits = ceilLog2 words.Length
@@ -323,7 +344,10 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
               address = p.outPort "address" cellWidth
               fault = p.outPort "fault" 1
               undelivered = p.outPort "undelivered" 1
-              reports = if build.reports > 0 then Some(p.inPort "reports" cellWidth) else None })
+              reports = if build.reports > 0 then Some(p.inPort "reports" cellWidth) else None
+              debug = if build.debug then Some(messagePorts p "debug" cellWidth build.nodeBits) else None
+              breaking = if build.debug then Some(p.outPort "breaking" 1) else None
+              freeze = if build.debug then Some(p.inPort "freeze" 1) else None })
         (fun io ->
             let pack (pc: Expr) (top: Expr) (dataPointer: Expr) (returnPointer: Expr) (awaiting: Expr) (generation: Expr) =
                 cat generation (cat awaiting (cat returnPointer (cat dataPointer (cat top pc))))
@@ -340,9 +364,11 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let generations = memoryOf build.mailboxes "generations" slotBits (generationBits + 1)
 
             let code =
-                match build.code with
-                | InBlock -> blockRom "code" instructionWidth words
-                | InLutMemory -> distributedRom "code" instructionWidth words
+                match build.debug, build.code with
+                | true, InBlock -> preloadedBlockMem "code" fetchBits instructionWidth words
+                | true, InLutMemory -> preloadedDistributedMem "code" fetchBits instructionWidth words
+                | false, InBlock -> blockRom "code" instructionWidth words
+                | false, InLutMemory -> distributedRom "code" instructionWidth words
 
             let wakeValid = wireBit "wake_valid"
             let wakeSlot = wire "wake_slot" slotBits
@@ -402,7 +428,20 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   layout = messageLayout cellWidth }
 
             let arriving = streamSource io.messages.arriving |> streamFifo "arrive_queue" kind.depths.incoming
-            let accepted = messageMerge "inbox" [ arriving; localMessages ]
+            let debugStart: Stream<Expr list> option =
+                if build.debug then
+                    let ready = wireBit "debug_start_ready"
+                    registerStreamReady ready
+
+                    Some
+                        { payload = [ wire "debug_start_cell" cellWidth; wireBit "debug_start_last" ]
+                          valid = wireBit "debug_start_valid"
+                          ready = ready
+                          layout = messageLayout cellWidth }
+                else
+                    None
+
+            let accepted = messageMerge "inbox" ([ arriving; localMessages ] @ Option.toList debugStart)
             let acceptInside = regBit "accept_inside"
             let acceptState = reg "accept_state" 2
             let beatValid = wireBit "accept_valid"
@@ -482,12 +521,220 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             (buildFirst &&& freeNextValid) ==> freeUsed
             If (buildFirst &&& bnot freeNextValid) (fun () -> (fresh + 1UL) ==> fresh)
 
+            // The debug port: one command at a time, each a message. It
+            // writes an instruction, starts a thread, resumes a stopped
+            // one at an address, or reads a stopped one, borrowing a
+            // turn for the last two. A thread that runs a break is told
+            // of to whoever sent the last command.
+            let debugTake = wireBit "debug_take"
+            let debugSlot = wire "debug_slot" slotBits
+            let debugKind = wire "debug_kind" 2
+            let debugIndex = wire "debug_index" dataBits
+            let debugReturnIndex = wire "debug_return_index" returnBits
+            let stopHeld = wireBit "debug_stop_held"
+            let stepped = wireBit "debug_stepped"
+            let substitutes = wireBit "debug_substitutes"
+            let substitute = wire "debug_substitute" instructionWidth
+            let frozen = wireBit "debug_frozen"
+            let turnSlot = wire "debug_turn_slot" slotBits
+            let turnSlotNext = wire "debug_turn_slot_next" slotBits
+            let turnNext = wireBit "debug_turn_next"
+            let debugAlive = wireBit "debug_alive"
+            let turnThere = wireBit "debug_turn_there"
+            let turnDone = wireBit "debug_turn_done"
+            let debugAddress = wire "debug_address" addressWidth
+            let debugDone = wireBit "debug_done"
+            let breakHit = wireBit "break_hit"
+            let breakFree = wireBit "break_free"
+            let debugName = wire "debug_name" cellWidth
+            let debugCore = wire "debug_core" cellWidth
+            let seen = [ for part in [ "pc"; "top"; "pointer"; "next"; "return_pointer"; "return_top"; "state" ] -> wire $"debug_seen_{part}" cellWidth ]
+
+            match io.debug, debugStart with
+            | Some ports, Some start ->
+                let commands = streamSource ports.arriving
+                let state = reg "debug_state" 2
+                let at = reg "debug_at" 3
+                let replyTo = reg "debug_reply_to" cellWidth
+                let operation = reg "debug_operation" cellWidth
+                let first = reg "debug_first" cellWidth
+                let second = reg "debug_second" cellWidth
+                let outCells = [ for index in 0..7 -> reg $"debug_out_%d{index}" cellWidth ]
+                let outCount = reg "debug_out_count" 4
+                let outAt = reg "debug_out_at" 4
+                let stops = memoryOf build.mailboxes "debug_stops" slotBits 1
+                let dropped = memoryOf build.mailboxes "debug_dropped" slotBits 2
+                let settle = reg "debug_settle" 3
+                let stepArmed = regBit "debug_step_armed"
+                let stepSlot = reg "debug_step_slot" slotBits
+                let subArmed = regBit "debug_sub_armed"
+                let subSlot = reg "debug_sub_slot" slotBits
+                let subWord = reg "debug_sub_word" instructionWidth
+                let freezing = regBit "debug_freezing"
+                let froze = regBit "debug_froze"
+                let startAt = regBit "debug_start_at"
+                let broke = regBit "debug_broke"
+                let brokeName = reg "debug_broke_name" cellWidth
+                let brokePc = reg "debug_broke_pc" cellWidth
+                let parsing = wireBit "debug_parsing"
+                eq state 0UL ==> parsing
+                parsing ==> commands.ready
+                let acting = wireBit "debug_acting"
+                eq state 1UL ==> acting
+                let is (code: uint64) = eq operation code
+                let borrows = wireBit "debug_borrows"
+                slice (slotBits - 1) 0 first ==> debugSlot
+                // A stop bit a slot, and beside the dropped bit whether the
+                // slot holds a thread, in memory. A resume
+                // or a step first clears the stop or arms the step, then
+                // waits out the turns already under way before it reads
+                // whether the thread fell out of the ring and must rejoin.
+                let slotState = readOf build.mailboxes dropped "debug_slot_state" 2 debugSlot
+                let wasDropped = wireBit "debug_was_dropped"
+                slice 0 0 slotState ==> wasDropped
+                slice 1 1 slotState ==> debugAlive
+                let stopWrites = wireBit "debug_stop_writes"
+                let unsettled = wireBit "debug_unsettled"
+                eq settle 0UL ==> unsettled
+                (acting &&& (is 5UL ||| (is 6UL &&& unsettled)) &&& bnot starts) ==> stopWrites
+                memWrite stops (mux starts slot3 debugSlot) (mux starts (lit 0UL 1) (is 5UL)) (starts ||| stopWrites)
+                let stepArms = wireBit "debug_step_arms"
+                (acting &&& is 7UL &&& unsettled) ==> stepArms
+                let settled = wireBit "debug_settled"
+                (acting &&& (is 6UL ||| is 7UL) &&& eq settle 4UL) ==> settled
+                let rejoins = wireBit "debug_rejoins"
+                (settled &&& wasDropped) ==> rejoins
+                let rejoining = wireBit "debug_rejoining"
+                (eq state 2UL &&& (is 6UL ||| is 7UL)) ==> rejoining
+                memWrite dropped turnSlot (cat (bnot ends) stopHeld) (stopHeld ||| starts ||| ends ||| (debugDone &&& rejoining))
+
+                If (acting &&& (is 6UL ||| is 7UL) &&& bnot (eq settle 4UL)) (fun () ->
+                    If (bnot unsettled ||| stopWrites ||| stepArms) (fun () -> (settle + 1UL) ==> settle))
+
+                ((acting &&& (is 3UL ||| is 4UL ||| is 8UL)) ||| rejoins) ==> borrows
+                (borrows &&& bnot wakeValid &&& bnot buildTake) ==> debugTake
+                mux (is 4UL) (lit 3UL 2) (mux (is 3UL) (lit 2UL 2) (mux (is 8UL) (lit 1UL 2) (lit 0UL 2))) ==> debugKind
+                slice (dataBits - 1) 0 second ==> debugIndex
+                slice (returnBits - 1) 0 second ==> debugReturnIndex
+                let heldBit = readOf build.mailboxes stops "debug_held_bit" 1 turnSlotNext
+                let passes = wireBit "debug_passes"
+                (stepArmed &&& eq stepSlot turnSlot) ==> passes
+                (turnThere &&& heldBit &&& bnot passes) ==> stopHeld
+                (turnThere &&& passes) ==> stepped
+                let subHit = regBit "debug_sub_hit"
+                (turnNext &&& subArmed &&& eq subSlot turnSlotNext) ==> subHit
+                subHit ==> substitutes
+                subWord ==> substitute
+                froze ==> frozen
+                If (turnDone &&& stepped) (fun () -> 0UL ==> stepArmed)
+
+                ifElse
+                    [ acting &&& is 8UL, (fun () ->
+                          1UL ==> subArmed
+                          debugSlot ==> subSlot
+                          slice (instructionWidth - 1) 0 second ==> subWord)
+                      turnDone &&& substitutes, (fun () -> 0UL ==> subArmed) ]
+
+                If stepArms (fun () ->
+                    1UL ==> stepArmed
+                    debugSlot ==> stepSlot)
+
+                let freezeIn = io.freeze |> Option.defaultValue (lit 0UL 1)
+
+                ifElse
+                    [ acting &&& is 10UL, (fun () -> 0UL ==> froze)
+                      freezeIn &&& freezing, (fun () -> 1UL ==> froze) ]
+
+                If (acting &&& is 9UL) (fun () -> slice 0 0 first ==> freezing)
+                io.breaking |> Option.iter (fun out -> breakHit ==> out)
+                slice (addressWidth - 1) 0 second ==> debugAddress
+                memWrite code (slice (fetchBits - 1) 0 first) (slice (instructionWidth - 1) 0 second) (acting &&& is 1UL)
+                (acting &&& is 2UL) ==> start.valid
+                mux startAt (slice (cellWidth - 1) 0 first) debugCore ==> start.payload[0]
+                startAt ==> start.payload[1]
+                let startMoves = wireBit "debug_start_moves"
+                (acting &&& is 2UL &&& start.ready) ==> startMoves
+                If startMoves (fun () -> bnot startAt ==> startAt)
+                let outLast = wireBit "debug_out_last"
+                eq (outAt + 1UL) outCount ==> outLast
+                let outLastBit = wire "debug_out_last_bit" 1
+                outLast ==> outLastBit
+                let outCell = wire "debug_out_cell" cellWidth
+                selectIndexed outAt outCells ==> outCell
+                streamDrive ports.leaving (eq state 3UL) [ outCell; outLastBit ]
+                let outMoves = wireBit "debug_out_moves"
+                (eq state 3UL &&& ports.leaving.ready) ==> outMoves
+                let tells = wireBit "debug_tells"
+                (parsing &&& bnot commands.valid &&& eq at 0UL &&& broke) ==> tells
+                bnot broke ==> breakFree
+
+                let load (cells: Expr list) =
+                    for cell, value in List.zip outCells (cells @ List.replicate (8 - cells.Length) (lit 0UL cellWidth)) do
+                        value ==> cell
+
+                    uint64 cells.Length ==> outCount
+                    0UL ==> outAt
+                    3UL ==> state
+
+
+                ifElse
+                    [ breakHit,
+                      (fun () ->
+                          1UL ==> broke
+                          debugName ==> brokeName
+                          seen[0] ==> brokePc)
+                      tells, (fun () -> 0UL ==> broke) ]
+
+                ifElse
+                    [ parsing &&& commands.valid,
+                      (fun () ->
+                          (at + 1UL) ==> at
+                          If (eq at 1UL) (fun () -> commands.payload[0] ==> replyTo)
+                          If (eq at 2UL) (fun () -> commands.payload[0] ==> operation)
+                          If (eq at 3UL) (fun () -> commands.payload[0] ==> first)
+                          If (eq at 4UL) (fun () -> commands.payload[0] ==> second)
+
+                          If commands.payload[1] (fun () ->
+                              0UL ==> at
+                              0UL ==> settle
+                              1UL ==> state))
+                      tells, (fun () -> load [ replyTo; lit 0xBUL cellWidth; brokeName; brokePc ])
+                      acting &&& (is 1UL ||| (startMoves &&& startAt)), (fun () -> 0UL ==> state)
+                      debugTake, (fun () -> 2UL ==> state)
+                      (acting &&& is 5UL &&& stopWrites) ||| (settled &&& bnot wasDropped), (fun () -> 0UL ==> state)
+                      acting &&& bnot (is 2UL ||| is 3UL ||| is 4UL ||| is 5UL ||| is 6UL ||| is 7UL ||| is 8UL), (fun () -> 0UL ==> state)
+                      eq state 2UL &&& debugDone,
+                      (fun () ->
+                          ifElse
+                              [ is 4UL, (fun () -> load (replyTo :: seen))
+                                otherwise, (fun () -> 0UL ==> state) ])
+                      outMoves,
+                      (fun () ->
+                          (outAt + 1UL) ==> outAt
+                          If outLast (fun () -> 0UL ==> state)) ]
+            | _ ->
+                lit 0UL 1 ==> debugTake
+                lit 0UL slotBits ==> debugSlot
+                lit 0UL 2 ==> debugKind
+                lit 0UL dataBits ==> debugIndex
+                lit 0UL returnBits ==> debugReturnIndex
+                lit 0UL 1 ==> stopHeld
+                lit 0UL 1 ==> stepped
+                lit 0UL 1 ==> substitutes
+                lit 0UL instructionWidth ==> substitute
+                lit 0UL 1 ==> frozen
+                lit 0UL addressWidth ==> debugAddress
+                lit 0UL 1 ==> breakFree
+                lit 0UL 1 ==> debugAlive
+
             let head = reg "ring_head" slotBits
             let tail = reg "ring_tail" slotBits
             let waiting = reg "ring_waiting" countBits
             let ringHolds = bnot (eq waiting 0UL)
             let pop = wireBit "ring_pop"
-            (bnot wakeValid &&& bnot buildTake &&& ringHolds) ==> pop
+            let ringGoes = wireBit "ring_goes"
+            (ringHolds &&& bnot frozen) ==> ringGoes
+            (bnot wakeValid &&& bnot buildTake &&& bnot debugTake &&& ringGoes) ==> pop
             let headNext = wire "ring_head_next" slotBits
             mux pop (head + 1UL) head ==> headNext
             headNext ==> head
@@ -508,9 +755,9 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   pop &&& bnot push, (fun () -> (waiting - 1UL) ==> waiting) ]
 
             let take = wireBit "take"
-            (wakeValid ||| buildTake ||| ringHolds) ==> take
+            (wakeValid ||| buildTake ||| debugTake ||| ringGoes) ==> take
             let slot1 = wire "slot_1" slotBits
-            mux wakeValid wakeSlot (mux buildTake buildInto headSlot) ==> slot1
+            mux wakeValid wakeSlot (mux buildTake buildInto (mux debugTake debugSlot headSlot)) ==> slot1
 
             let valid2 = regBit "valid_2"
             let slot2 = reg "slot_2" slotBits
@@ -520,6 +767,14 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let cell2 = reg "building_cell_2" cellWidth
             take ==> valid2
             slot1 ==> slot2
+            slot2 ==> turnSlotNext
+            let debugging2 = regBit "debugging_2"
+            let debugging3 = regBit "debugging_3"
+            let debugRead2 = regBit "debug_read_2"
+            debugTake ==> debugging2
+            debugging2 ==> debugging3
+            (valid2 &&& bnot building2 &&& bnot debugging2) ==> turnNext
+            (debugTake &&& eq debugKind 3UL) ==> debugRead2
             buildTake ==> building2
             buildFirst ==> first2
             beatLast ==> last2
@@ -552,9 +807,12 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let fetch = wire "fetch_address" fetchBits
             slice (fetchBits - 1) 0 recordRead ==> fetch
-            let instruction = readOf build.code code "instruction" instructionWidth fetch
-            let next = readOf build.dataStack dataStack "next" cellWidth (cat slot2 (dataPointerOf recordRead))
-            let returnTop = readOf build.returnStack returnStack "return_top" cellWidth (cat slot2 (returnPointerOf recordRead))
+            let fetched = readOf build.code code "fetched" instructionWidth fetch
+            let instruction = wire "instruction" instructionWidth
+            mux substitutes substitute fetched ==> instruction
+            let next = readOf build.dataStack dataStack "next" cellWidth (cat slot2 (mux debugRead2 debugIndex (dataPointerOf recordRead)))
+            let returnTop =
+                readOf build.returnStack returnStack "return_top" cellWidth (cat slot2 (mux debugRead2 debugReturnIndex (returnPointerOf recordRead)))
             let answer = readOf build.answers answers "answer" answerWidth slot2
 
             let pc = wire "pc" addressWidth
@@ -584,7 +842,14 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let externalIndex = slice (externalIndexWidth - 1) 0 instruction
             let takesResult = flag 10
 
-            (valid3 &&& bnot building3) ==> turn
+            slot3 ==> turnSlot
+            (valid3 &&& bnot building3 &&& bnot debugging3) ==> turnThere
+            (turnThere &&& bnot stopHeld) ==> turn
+            (valid3 &&& debugging3) ==> debugDone
+            let resumed = wireBit "debug_resumed"
+            (debugDone &&& (eq debugKind 1UL ||| eq debugKind 2UL)) ==> resumed
+            let rejoined = wireBit "debug_rejoined"
+            (debugDone &&& bnot (eq debugKind 3UL)) ==> rejoined
             (valid3 &&& building3 &&& first3) ==> starts
             let pushes = wireBit "pushes"
             (valid3 &&& building3 &&& bnot first3) ==> pushes
@@ -887,6 +1152,13 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                               yield parks, gone, landed, asker, noAnswer, None
                           | Bound _ -> ()
 
+                  // A break: the thread stops as a parked thread does, with
+                  // nothing to wake it but the debug port.
+                  let breaks = wireBit "break_parks"
+                  (asks &&& named (indexOf Break) &&& breakFree) ==> breaks
+                  breaks ==> breakHit
+                  yield breaks, lit 0UL 1, wireBit "break_landed", slot3, noAnswer, None
+
                   // Sending: one thread holds the message being made from
                   // its destination to its first cell, which lets it go.
                   // It is filled as a stack and emptied from the bottom,
@@ -1090,6 +1362,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   yield parks, eq mailState 3UL, landed, mailSlot, received, None ]
 
             let parks = wireBit "parks"
+            (completes ||| parks) ==> turnDone
             devices |> List.fold (fun any (park, _, _, _, _, _) -> any ||| park) (lit 0UL 1) ==> parks
 
             devices
@@ -1133,6 +1406,15 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             nameOf true (lit 0UL slotBits) (lit 0UL generationBits) ==> ownCore
             ownCore ==> io.address
             ownName ==> reportName
+            ownName ==> debugName
+            ownCore ==> debugCore
+            pad cellWidth pc ==> seen[0]
+            top ==> seen[1]
+            pad cellWidth dataPointer ==> seen[2]
+            next ==> seen[3]
+            pad cellWidth returnPointer ==> seen[4]
+            returnTop ==> seen[5]
+            pad cellWidth (cat debugAlive awaiting) ==> seen[6]
             let boundTo = wire "destination_address" cellWidth
             bound |> List.fold (fun chosen (is, address) -> mux is address chosen) (lit 0UL cellWidth) ==> boundTo
 
@@ -1255,6 +1537,9 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 records
                 slot3
                 (mux
+                    resumed
+                    (pack (mux (eq debugKind 2UL) debugAddress pc) top dataPointer returnPointer (zero 1) generation)
+                 <| mux
                     starts
                     (pack builtPc (zero cellWidth) (zero dataBits) (zero returnBits) (zero 1) generation)
                     (mux
@@ -1264,9 +1549,9 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                             completes
                             (pack nextPc newTop dataPointerNext returnPointerNext (zero 1) (mux ends (generation + 1UL) generation))
                             (pack pc top dataPointer returnPointer (lit 1UL 1) generation))))
-                (starts ||| stacks ||| completes ||| parks)
+                (resumed ||| starts ||| stacks ||| completes ||| parks)
 
             memWrite generations slot3 (mux ends (cat (lit 0UL 1) (generation + 1UL)) (cat (lit 1UL 1) generation)) (starts ||| ends)
 
-            ((starts &&& last3) ||| (stacks &&& last3) ||| (completes &&& bnot ends) ||| retries) ==> push
+            (rejoined ||| (starts &&& last3) ||| (stacks &&& last3) ||| (completes &&& bnot ends) ||| retries) ==> push
             slot3 ==> pushed)

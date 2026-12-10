@@ -82,7 +82,7 @@ let private refusals =
       "a stream used without its direction", plain, ": main begin pair drop again ;", "stream in"
       "`*` with no multiply socket", plain, ": main begin 2 3 * drop again ;", "socket"
       "a variable with no data window", plain, "variable x : main begin x drop again ;", "window"
-      "recursion", plain, ": down ( n -- ) 1- down ; : main begin 3 down again ;", "recursion"
+      "a word that calls itself with no stack comment", plain, ": down 1- dup if down then ; : main begin 3 down drop again ;", "stack comment"
       "an entry word that takes cells", plain, ": main drop ;", "empty stack"
       "a word that returns with its own cells on the return stack", plain, ": keep ( n -- ) >r ; : main begin 1 keep again ;", "return stack"
       "a program with no entry word", plain, ": other ( -- ) ;", "main" ]
@@ -150,6 +150,9 @@ let private checks () =
           yield check $"{case.label}: derived stack depths are the depths reached" (depthsHold case)
 
       for label, run in LayerChecks.checks do
+          yield check label run
+
+      for label, run in Benchmarks.recursionChecks do
           yield check label run ]
 
 let private report () =
@@ -181,6 +184,128 @@ let main argv =
         System.IO.Directory.CreateDirectory directory |> ignore
         let design = (LayerChecks.squaresInParent (Layer.ForthBuild.allBlock (int slots))).def
         System.IO.File.WriteAllText(System.IO.Path.Combine(directory, "ForthSquaresInParent.v"), emitDesign design + "\n")
+        0
+    | [ "emit-repl"; directory ] ->
+        System.IO.Directory.CreateDirectory directory |> ignore
+        let design = (LayerChecks.replInParent (Layer.ForthBuild.allBlock 16)).def
+        System.IO.File.WriteAllText(System.IO.Path.Combine(directory, "ForthReplInParent.v"), emitDesign design + "\n")
+        0
+    | [ "emit-costs"; directory ] ->
+        System.IO.Directory.CreateDirectory directory |> ignore
+        let kind = LayerChecks.checkKind 16
+        let program = Compiler.compile kind.kind ": main begin again ;"
+        let write (name: string) (design: ModuleDef) = System.IO.File.WriteAllText(System.IO.Path.Combine(directory, name), emitDesign design + "\n")
+        write "Placer.v" (Placer.placer 16 4 3 16).def
+        write "CorePlain.v" (Layer.forthCore (Layer.ForthBuild.allBlock 64) kind program).def
+        write "CoreReports.v" (Layer.forthCore { Layer.ForthBuild.allBlock 64 with reports = 8 } kind program).def
+        write "CoreDebug.v" (Layer.forthCore { Layer.ForthBuild.allBlock 64 with debug = true; codeWords = 1024 } kind program).def
+        write "CoreCode.v" (Layer.forthCore { Layer.ForthBuild.allBlock 64 with debug = false } kind (Compiler.compile kind.kind (": main " + String.replicate 1000 "1 drop " + ";"))).def
+        0
+    | [ "board"; name; directory ] ->
+        let out = Warp11.Build.write directory (OnBoard.replTop (OnBoard.replOn name))
+
+        for file in out.files do
+            printfn $"wrote {file}"
+
+        printfn $"build with: {out.run}"
+        0
+    | "repl" :: where ->
+        let console =
+            match where with
+            | [] ->
+                printfn "Warp 11 Forth: a core in the simulator."
+                let _, _, console = LayerChecks.replSession (Layer.ForthBuild.allBlock 16)
+                console
+            | [ name; reach ] ->
+                let on = OnBoard.replOn name
+                let top = OnBoard.replTop on
+
+                match on.board.host with
+                | UartAt baud when reach.StartsWith "/" ->
+                    printfn $"Warp 11 Forth: a core on the {name}, over {reach} at %d{baud} baud."
+                    OnBoard.replConsoleOn (Warp11.Host.Serial.openForMap reach baud top.map).Client on
+                | NoHost -> failwith $"the {name} has no host"
+                | _ ->
+                    let host, port =
+                        match reach.Split ':' with
+                        | [| host; port |] -> host, int port
+                        | _ -> reach, Warp11.Host.Network.defaultPort
+
+                    printfn $"Warp 11 Forth: a core on the {name}, through warp11_forward at {host}:%d{port}."
+                    OnBoard.replConsoleOn (Warp11.Host.Network.openForMap host port top.map).Client on
+            | _ -> failwith "repl, or repl <board> <serial port, or the board's address>"
+
+        printfn "A line is run; one that begins with `:` is a definition, and one that begins with `/` is for the debugger."
+
+        let rec lines () =
+            printf "> "
+
+            match System.Console.ReadLine() with
+            | null -> ()
+            | line when line.Trim() = "" -> lines ()
+            | line ->
+                try
+                    if line.TrimStart().StartsWith "/" then
+                        for shown in console.Run line do
+                            printfn $"  {shown}"
+                    else
+                        let stack = console.Session.Line line
+                        let shown = stack |> List.map string |> String.concat " "
+                        printfn $"  ok  {shown}"
+
+                    for shown in console.Events() do
+                        printfn $"  {shown}"
+                with
+                | Compiler.ForthError message
+                | Failure message -> printfn $"  {message}"
+
+                lines ()
+
+        lines ()
+        0
+    | [ "bench-emit"; directory ] ->
+        System.IO.Directory.CreateDirectory directory |> ignore
+
+        for at, benchmark in List.indexed (Benchmarks.all ()) do
+            try
+                let file = System.IO.Path.Combine(directory, $"Benchmark%d{at}.v")
+                System.IO.File.WriteAllText(file, emitDesign (Benchmarks.inParent benchmark).def + "\n")
+                printfn $"{file}: {benchmark.name}"
+            with
+            | Compiler.ForthError message
+            | Failure message -> printfn $"{benchmark.name}: does not build: {message}"
+
+        0
+    | [ "bench-board"; directory ] ->
+        let out = Warp11.Build.write directory (Benchmarks.boardTop ())
+
+        for file in out.files do
+            printfn $"wrote {file}"
+
+        printfn $"build with: {out.run}"
+        0
+    | "bench-sim" :: cores :: only ->
+        let top = if cores = "1" then Benchmarks.boardTopOfOne () else Benchmarks.boardTop ()
+        let sim = Sim(top.top, checkAsserts = true)
+        sim.Reset()
+        printfn $"Warp 11 Forth: the board's benchmark design in the simulator, {cores} of its cores"
+        Benchmarks.runThrough (Warp11.SimAxi.client sim) top only 100_000_000 (Benchmarks.printRun (float top.board.fabricHz))
+        if sim.ViolationCount > 0 then printfn "the design's own claims failed"
+        0
+    | "bench-run" :: address :: only ->
+        let top = Benchmarks.boardTop ()
+        use link = Warp11.Host.Network.openForMap address Warp11.Host.Network.defaultPort top.map
+        printfn $"Warp 11 Forth: the benchmarks on the {top.board.name} at {address}"
+        Benchmarks.runThrough link.Client top only 1_000_000 (Benchmarks.printRun (float top.board.fabricHz))
+        0
+    | "bench" :: rest ->
+        printfn "Warp 11 Forth: benchmarks in the simulator, seconds at 172 MHz"
+
+        match rest with
+        | [] -> Benchmarks.report 172.0e6 "" 50_000_000
+        | [ only ] -> Benchmarks.report 172.0e6 only 50_000_000
+        | only :: limit :: _ -> Benchmarks.report 172.0e6 only (int limit)
+
         0
     | [ "load" ] ->
         printfn "Warp 11 Forth: the message network under load"

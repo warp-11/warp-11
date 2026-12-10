@@ -331,8 +331,10 @@ let private fuse (kind: ForthKind) (body: Token list) : Token list =
 /// thread started there ends when it returns.
 let entryWord = "main"
 
-/// Compile `source` for `kind`.
-let compile (kind: ForthKind) (source: string) : ForthProgram =
+/// Compile `source` for `kind`, with `roots` laid after everything `main`
+/// reaches, in order. A word keeps its address when more source and more
+/// roots are added, which is what lets code be appended to a running core.
+let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthProgram =
     let operations = externalOperations kind |> List.indexed
     let cellWidth = kind.cellWidth
     let user = parse source
@@ -361,18 +363,28 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
     let spawnedDepths = ResizeArray<int * int>()
     let longestMessage = ref 0
     let compiling = System.Collections.Generic.HashSet<string>()
+    let recursive = ref false
 
     let rec compiled (line: int) (name: string) : Compiled =
         match compiledWords.TryGetValue name with
         | true, word -> word
         | _ ->
-            if not (compiling.Add name) then
-                refuse line $"'{name}' calls itself, directly or through another word; recursion needs a stated depth, which is not built yet"
-
-            let word = compileWord definitions[name]
-            compiling.Remove name |> ignore
-            compiledWords[name] <- word
-            word
+            if compiling.Contains name then
+                // The word is still being compiled: it is reached from
+                // inside itself. What it takes and leaves is then what its
+                // stack comment says, and how deep it goes is not derived.
+                match definitions[name].declared with
+                | Some(takes, leaves) -> { emitted = []; effect = { consumes = takes; produces = leaves; peak = 0; returnPeak = 0 }; calls = [] }
+                | None ->
+                    refuse
+                        line
+                        $"'{name}' is reached from inside itself and has no stack comment; write `: {name} ( a -- b )` so the compiler knows what it takes and leaves"
+            else
+                compiling.Add name |> ignore
+                let word = compileWord definitions[name]
+                compiling.Remove name |> ignore
+                compiledWords[name] <- word
+                word
 
     and compileWord (definition: Definition) : Compiled =
         let isEntry = definition.name = entryWord
@@ -570,6 +582,7 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                 | _ -> mismatch "spawn" "with"
             | "self" -> b |> emit [ builtIn line OwnName ] |> apply line "self" (simple 0 1) 0
             | "this-core" -> b |> emit [ builtIn line OwnCore ] |> apply line "this-core" (simple 0 1) 0
+            | "break" -> b |> emit [ builtIn line Break ]
             | "end-thread" -> { (b |> emit [ builtIn line EndThread ]) with alive = false }
             | text when text.StartsWith "receive" && (text = "receive" || text.StartsWith "receive ") ->
                 let cells = if text = "receive" then 1 else int (text.Substring 8)
@@ -602,7 +615,7 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                         Some(emit [ operationIndex line text ((=) (Exchange(name, operands.Length))) ] >> apply line text (simple operands.Length 1) 0)
                     | _ -> None
 
-                let window (suffix: string) (access: WindowAccess) (pick: string -> ExternalOperation) (consumes: int) (after: Emitted list) =
+                let window (suffix: string) (access: WindowAccess) (pick: string -> ExternalOperation) (consumes: int) (produces: int) (after: Emitted list) =
                     if text.EndsWith suffix then
                         let name = text.Substring(0, text.Length - 1)
 
@@ -611,7 +624,7 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                             if has = access then
                                 refuse line $"`{text}`: window '{name}' is declared without that side"
 
-                            Some(emit (operationIndex line text ((=) (pick name)) :: after) >> apply line text (simple consumes (consumes - 1 - after.Length)) 0)
+                            Some(emit (operationIndex line text ((=) (pick name)) :: after) >> apply line text (simple consumes produces) 0)
                         | _ -> None
                     else
                         None
@@ -622,6 +635,7 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                           |> Map.tryFind text
                           |> Option.map (fun _ ->
                               fun (b: Building) ->
+                                  if compiling.Contains text then recursive.Value <- true
                                   let word = compiled line text
                                   let called = { word.effect with returnPeak = word.effect.returnPeak + 1 }
                                   { (b |> emit [ CallWord text ] |> apply line text called 0) with calls = text :: b.calls })
@@ -637,8 +651,8 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                           | _ -> None
                       fun () -> socket text
                       fun () -> socketWords |> Map.tryFind text |> Option.bind socket
-                      fun () -> window "@" WriteOnly (fun name -> Exchange(name, 1)) 1 []
-                      fun () -> window "!" ReadOnly WriteWord 2 [ Fixed dropInstruction ]
+                      fun () -> window "@" WriteOnly (fun name -> Exchange(name, 1)) 1 1 []
+                      fun () -> window "!" ReadOnly WriteWord 2 0 [ Fixed dropInstruction ]
                       fun () -> parseNumber text |> Option.map (literalWord line text) ]
                     |> List.tryPick (fun attempt -> attempt ())
 
@@ -684,7 +698,13 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
                 Some first.data
 
         let consumes = -built.low
-        let produces = consumes + Option.defaultValue 0 final
+        // A word that never returns leaves nothing behind it; what its
+        // caller counts on is then what its stack comment says.
+        let produces =
+            match final, definition.declared with
+            | Some change, _ -> consumes + change
+            | None, Some(declaredIn, declaredOut) -> max 0 (consumes - declaredIn + declaredOut)
+            | None, None -> consumes
 
         match definition.declared, final with
         | Some(declaredIn, declaredOut), Some _ ->
@@ -723,11 +743,18 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
 
     let entry = compiled 0 entryWord
 
+    for root in roots do
+        if not (Map.containsKey root definitions) then
+            raise (ForthError $"'{root}' is not a word of this program")
+
+        let word = compiled 0 root
+        spawnedDepths.Add(word.effect.consumes + word.effect.peak, word.effect.returnPeak)
+
     let order =
         let rec reach (seen: string list) (name: string) =
             if List.contains name seen then seen else compiledWords[name].calls |> List.fold reach (seen @ [ name ])
 
-        reach [] entryWord
+        roots |> List.fold reach (reach [] entryWord)
 
     let sizeOf (word: Compiled) = word.emitted |> List.sumBy (function Label _ -> 0 | _ -> 1)
 
@@ -764,4 +791,8 @@ let compile (kind: ForthKind) (source: string) : ForthProgram =
       dataDepth = spawnedDepths |> Seq.map fst |> Seq.fold max (max 1 entry.effect.peak)
       returnDepth = spawnedDepths |> Seq.map snd |> Seq.fold max (max 1 entry.effect.returnPeak)
       words = [ for name in order -> name, starts[name] ]
-      messageCells = longestMessage.Value }
+      messageCells = longestMessage.Value
+      recursive = recursive.Value }
+
+/// Compile `source` for `kind`.
+let compile (kind: ForthKind) (source: string) : ForthProgram = compileWith kind source []
