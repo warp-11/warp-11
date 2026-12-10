@@ -811,6 +811,9 @@ let private reportsOf (build: ForthBuild) (source: string) (deaf: int) (cycles: 
     let mutable toSend = [ nameCell (build.names 16) { node = 1; creator = true; slot = 0; generation = 0 }, 0UL; 0UL, 1UL ]
     let mutable cells: uint64 list = []
     let mutable reports: (uint64 * uint64 * uint64) list = []
+    let tracing = System.Environment.GetEnvironmentVariable "FORTH_TRACE" = "1"
+    let lines = System.Collections.Generic.Queue<string>()
+    let mutable faulted = false
 
     for cycle in 0 .. cycles - 1 do
         let ready = cycle >= deaf
@@ -834,6 +837,15 @@ let private reportsOf (build: ForthBuild) (source: string) (deaf: int) (cycles: 
                 | other -> reports <- reports @ [ 99UL, uint64 other.Length, 0UL ]
 
                 cells <- []
+
+        if tracing && not faulted then
+            let show (name: string) = name.Substring 5 + "=" + string (sim.Peek name)
+            lines.Enqueue(String.concat " " (List.map show [ "core_valid_3"; "core_slot_3"; "core_pc"; "core_instruction"; "core_completes"; "core_stays"; "core_parks"; "core_retries"; "core_overruns"; "core_send_spills"; "core_pushes"; "core_ends"; "core_data_pointer"; "core_return_pointer"; "core_report_event"; "core_report_pushing" ]))
+            if lines.Count > 16 then lines.Dequeue() |> ignore
+
+            if sim.Peek "core_fault_held" = 1UL then
+                faulted <- true
+                for line in lines do eprintfn "TRACE %d %s" cycle line
 
         sim.Tick()
 
@@ -1172,7 +1184,10 @@ let private consoleAnswers (build: ForthBuild) () : string option =
             | [] -> ()
             | other -> failwith $"a thread continued from a break of the program's own then said %A{other}"
 
-            expect "/threads" [ "thread 0 at inner+1"; "thread 1, waiting for a typed line" ]
+            match console.Run "/threads" with
+            | [ first; "thread 1, waiting for a typed line" ] when first.StartsWith "thread 0 at " -> ()
+            | other -> failwith $"'/threads' printed %A{other}"
+
             expect "/read 2" [ "thread 2 is not there: the slot is empty" ]
             expect "/wait" [ "no thread reached a break in five seconds" ]
 

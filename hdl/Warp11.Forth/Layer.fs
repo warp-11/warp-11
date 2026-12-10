@@ -205,7 +205,14 @@ type ForthBuild =
       debug: bool
       /// Instructions the code memory holds when it can be written, a
       /// power of two; the program's own size otherwise.
-      codeWords: int }
+      codeWords: int
+      /// Cycles a thread may keep the core while another waits its turn. A
+      /// thread runs an instruction a cycle for that long, and for as long
+      /// after as nothing waits; it gives way at once to a thread that is
+      /// woken or being made, and leaves on its own when it must wait or
+      /// ends. Zero is one instruction a turn, every thread in the ring
+      /// after every instruction.
+      slice: int }
 
     /// `slots` threads, every memory in block RAM, among sixteen nodes.
     static member allBlock(slots: int) : ForthBuild =
@@ -221,7 +228,8 @@ type ForthBuild =
           generationBits = 4
           reports = 0
           debug = false
-          codeWords = 0 }
+          codeWords = 0
+          slice = 256 }
 
     /// How this build lays a thread's name in a cell of `cellWidth` bits.
     member this.names(cellWidth: int) : NameLayout =
@@ -375,6 +383,9 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let wakeAnswer = wire "wake_answer" answerWidth
 
             let turn = wireBit "turn"
+            let stays = wireBit "stays"
+            let canTake = wireBit "can_take"
+            let debugWants = wireBit "debug_wants"
             let starts = wireBit "starts"
             let ends = wireBit "ends"
             let slot3 = reg "slot_3" slotBits
@@ -498,12 +509,12 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let reportsRoomy = wireBit "reports_roomy"
             let reportsFull = wireBit "reports_full"
 
-            (buildWanted
-             &&& bnot wakeValid
-             &&& eq buildWait 0UL
-             &&& (buildActive ||| (freeThere &&& mailIdle))
-             &&& (bnot beatLast ||| reportsRoomy))
-            ==> buildTake
+            let buildWants = wireBit "build_wants"
+
+            (buildWanted &&& eq buildWait 0UL &&& (buildActive ||| (freeThere &&& mailIdle)) &&& (bnot beatLast ||| reportsRoomy))
+            ==> buildWants
+
+            (buildWants &&& bnot wakeValid &&& canTake) ==> buildTake
 
             let buildFirst = wireBit "build_first"
             (buildTake &&& bnot buildActive) ==> buildFirst
@@ -612,7 +623,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                     If (bnot unsettled ||| stopWrites ||| stepArms) (fun () -> (settle + 1UL) ==> settle))
 
                 ((acting &&& (is 3UL ||| is 4UL ||| is 8UL)) ||| rejoins) ==> borrows
-                (borrows &&& bnot wakeValid &&& bnot buildTake) ==> debugTake
+                borrows ==> debugWants
+                (borrows &&& bnot wakeValid &&& bnot buildTake &&& canTake) ==> debugTake
                 mux (is 4UL) (lit 3UL 2) (mux (is 3UL) (lit 2UL 2) (mux (is 8UL) (lit 1UL 2) (lit 0UL 2))) ==> debugKind
                 slice (dataBits - 1) 0 second ==> debugIndex
                 slice (returnBits - 1) 0 second ==> debugReturnIndex
@@ -714,6 +726,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                           If outLast (fun () -> 0UL ==> state)) ]
             | _ ->
                 lit 0UL 1 ==> debugTake
+                lit 0UL 1 ==> debugWants
                 lit 0UL slotBits ==> debugSlot
                 lit 0UL 2 ==> debugKind
                 lit 0UL dataBits ==> debugIndex
@@ -733,7 +746,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let ringHolds = bnot (eq waiting 0UL)
             let pop = wireBit "ring_pop"
             let ringGoes = wireBit "ring_goes"
-            (ringHolds &&& bnot frozen) ==> ringGoes
+            (ringHolds &&& bnot frozen &&& canTake) ==> ringGoes
             (bnot wakeValid &&& bnot buildTake &&& bnot debugTake &&& ringGoes) ==> pop
             let headNext = wire "ring_head_next" slotBits
             mux pop (head + 1UL) head ==> headNext
@@ -754,31 +767,42 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 [ push &&& bnot pop, (fun () -> (waiting + 1UL) ==> waiting)
                   pop &&& bnot push, (fun () -> (waiting - 1UL) ==> waiting) ]
 
+            // Three stages. The first takes a thread: one a port has woken,
+            // one being made, one the debug port asks for, or the next in
+            // the ring. The second holds it while its record is read, and
+            // there it waits, staged, for as long as the third keeps the
+            // thread it has. The third runs an instruction, and may keep
+            // its thread and run the next.
             let take = wireBit "take"
             (wakeValid ||| buildTake ||| debugTake ||| ringGoes) ==> take
-            let slot1 = wire "slot_1" slotBits
-            mux wakeValid wakeSlot (mux buildTake buildInto (mux debugTake debugSlot headSlot)) ==> slot1
-
             let valid2 = regBit "valid_2"
             let slot2 = reg "slot_2" slotBits
             let building2 = regBit "building_2"
             let first2 = regBit "building_first_2"
             let last2 = regBit "building_last_2"
             let cell2 = reg "building_cell_2" cellWidth
-            take ==> valid2
-            slot1 ==> slot2
-            slot2 ==> turnSlotNext
             let debugging2 = regBit "debugging_2"
             let debugging3 = regBit "debugging_3"
             let debugRead2 = regBit "debug_read_2"
-            debugTake ==> debugging2
-            debugging2 ==> debugging3
-            (valid2 &&& bnot building2 &&& bnot debugging2) ==> turnNext
-            (debugTake &&& eq debugKind 3UL) ==> debugRead2
-            buildTake ==> building2
-            buildFirst ==> first2
-            beatLast ==> last2
-            beatCell ==> cell2
+            let woke2 = regBit "woke_2"
+            let hold2 = wireBit "stage_2_held"
+            bnot hold2 ==> canTake
+            let slot1 = wire "slot_1" slotBits
+            mux hold2 slot2 (mux wakeValid wakeSlot (mux buildTake buildInto (mux debugTake debugSlot headSlot))) ==> slot1
+
+            If canTake (fun () ->
+                take ==> valid2
+                slot1 ==> slot2
+                buildTake ==> building2
+                buildFirst ==> first2
+                beatLast ==> last2
+                beatCell ==> cell2
+                debugTake ==> debugging2
+                (debugTake &&& eq debugKind 3UL) ==> debugRead2
+                wakeValid ==> woke2)
+
+            mux stays slot3 slot2 ==> turnSlotNext
+            (bnot stays &&& valid2 &&& bnot building2 &&& bnot debugging2) ==> turnNext
 
             memWrite answers wakeSlot wakeAnswer wakeValid
             let recordRead = readOf build.records records "record_read" recordWidth slot1
@@ -797,23 +821,42 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let last3 = regBit "building_last_3"
             let cell3 = reg "building_cell_3" cellWidth
             let held = reg "record_held" recordWidth
-            valid2 ==> valid3
-            slot2 ==> slot3
-            building2 ==> building3
-            first2 ==> first3
-            last2 ==> last3
-            cell2 ==> cell3
-            recordRead ==> held
+            let advances = wireBit "stage_2_advances"
+            (valid2 &&& bnot hold2) ==> advances
+            (stays ||| advances) ==> valid3
+            (advances &&& building2) ==> building3
+            (advances &&& debugging2) ==> debugging3
 
+            If (bnot stays) (fun () ->
+                slot2 ==> slot3
+                first2 ==> first3
+                last2 ==> last3
+                cell2 ==> cell3)
+
+            // What the third stage reads: for a thread arriving, where its
+            // record says; for the thread it keeps, where the instruction
+            // it has just run leaves things.
             let fetch = wire "fetch_address" fetchBits
-            slice (fetchBits - 1) 0 recordRead ==> fetch
             let fetched = readOf build.code code "fetched" instructionWidth fetch
             let instruction = wire "instruction" instructionWidth
             mux substitutes substitute fetched ==> instruction
-            let next = readOf build.dataStack dataStack "next" cellWidth (cat slot2 (mux debugRead2 debugIndex (dataPointerOf recordRead)))
-            let returnTop =
-                readOf build.returnStack returnStack "return_top" cellWidth (cat slot2 (mux debugRead2 debugReturnIndex (returnPointerOf recordRead)))
-            let answer = readOf build.answers answers "answer" answerWidth slot2
+            let nextAt = wire "next_at" (slotBits + dataBits)
+            let nextRead = readOf build.dataStack dataStack "next_read" cellWidth nextAt
+            let returnTopAt = wire "return_top_at" (slotBits + returnBits)
+            let returnTopRead = readOf build.returnStack returnStack "return_top_read" cellWidth returnTopAt
+            let answerAt = wire "answer_at" slotBits
+            mux stays slot3 slot2 ==> answerAt
+            let answer = readOf build.answers answers "answer" answerWidth answerAt
+            // A cell the kept thread wrote this cycle is not yet in the
+            // memory its next instruction reads, so it is handed on.
+            let nextKept = regBit "next_kept"
+            let nextCell = reg "next_kept_cell" cellWidth
+            let next = wire "next" cellWidth
+            mux nextKept nextCell nextRead ==> next
+            let returnKept = regBit "return_top_kept"
+            let returnKeptCell = reg "return_top_kept_cell" cellWidth
+            let returnTop = wire "return_top" cellWidth
+            mux returnKept returnKeptCell returnTopRead ==> returnTop
 
             let pc = wire "pc" addressWidth
             pcOf held ==> pc
@@ -1334,7 +1377,14 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   (aliveBit &&& eq aliveGeneration toGeneration) ==> known
                   let drops = wireBit "accept_drops"
 
-                  ((beatValid &&& eq acceptState 0UL &&& elsewhere) ||| (eq acceptState 1UL &&& bnot known))
+                  // A beat is dropped when it is for another node, when its
+                  // thread is not there, and when it waits on a full
+                  // mailbox whose thread has since been stopped by a fault:
+                  // that thread will take nothing more, and a beat left
+                  // waiting for it would hold up every message behind.
+                  ((beatValid &&& eq acceptState 0UL &&& elsewhere)
+                   ||| (eq acceptState 1UL &&& bnot known)
+                   ||| (eq acceptState 2UL &&& mailStalled &&& bnot known))
                   ==> drops
 
                   drops ==> acceptDrops
@@ -1344,6 +1394,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   ifElse
                       [ beatValid &&& eq acceptState 0UL &&& bnot elsewhere &&& bnot toCreator, (fun () -> 1UL ==> acceptState)
                         eq acceptState 1UL, (fun () -> mux known (lit 2UL 2) (lit 0UL 2) ==> acceptState)
+                        eq acceptState 2UL &&& mailStalled &&& bnot known, (fun () -> 0UL ==> acceptState)
                         delivering, (fun () -> 3UL ==> acceptState)
                         eq acceptState 3UL, (fun () -> mux refuses (lit 2UL 2) (lit 0UL 2) ==> acceptState) ]
 
@@ -1370,11 +1421,11 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             ==> putOpen
 
             let retries = wireBit "retries"
-            ((asks &&& bnot parks) ||| (turn &&& isPut &&& bnot putOpen) ||| endWaits) ==> retries
+            ((asks &&& bnot parks) ||| (turn &&& isExternal &&& isPut &&& bnot putOpen) ||| endWaits) ==> retries
 
             (lit 0UL 1, devices)
             ||> List.fold (fun earlier (_, wants, landed, _, _, _) ->
-                (wants &&& bnot earlier) ==> landed
+                (wants &&& bnot earlier &&& canTake) ==> landed
                 earlier ||| landed)
             ==> wakeValid
 
@@ -1519,6 +1570,31 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 (mux more pc (mux returns (slice (addressWidth - 1) 0 returnTop) following))
             ==> nextPc
 
+            // Whether the thread keeps the third stage. It goes on when it
+            // has run an instruction and has another to run; it gives way
+            // to a thread staged behind it once its slice is spent, and at
+            // once to one a port has woken, one being made, a debug turn,
+            // or a frozen core.
+            let sliceBits = bitsToHold (max 1 build.slice)
+            let sliceLeft = reg "slice_left" sliceBits
+            let spent = wireBit "slice_spent"
+            eq sliceLeft 0UL ==> spent
+            let wakeWants = wireBit "wake_wants"
+            devices |> List.fold (fun any (_, wants, _, _, _, _) -> any ||| wants) (lit 0UL 1) ==> wakeWants
+            let givesWay = wireBit "gives_way"
+
+            ((valid2 &&& (spent ||| building2 ||| debugging2 ||| woke2)) ||| wakeWants ||| buildWants ||| debugWants ||| frozen)
+            ==> givesWay
+
+            (if build.slice = 0 then lit 0UL 1 else completes &&& bnot ends &&& bnot givesWay) ==> stays
+            // A debug turn for the very thread the third stage is running
+            // waits a cycle, for that thread's record to be written.
+            (valid2 &&& (stays ||| (debugging2 &&& turnThere &&& eq slot2 slot3))) ==> hold2
+
+            ifElse
+                [ advances, (fun () -> lit (uint64 (max 1 build.slice - 1)) sliceBits ==> sliceLeft)
+                  stays &&& bnot spent, (fun () -> (sliceLeft - 1UL) ==> sliceLeft) ]
+
             let writesNext = isLiteral ||| (isCompute &&& flag 10) ||| (isExternal &&& eq dataMove 1UL)
             let pushedPointer = wire "build_pointer" dataBits
             (dataPointer + 1UL) ==> pushedPointer
@@ -1529,6 +1605,16 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             memWrite returnStack (cat slot3 returnPointerNext) returnCell (completes &&& (isCall ||| (isCompute &&& flag 9)))
 
             let zero (bits: int) = lit 0UL bits
+            let writesReturn = isCall ||| (isCompute &&& flag 9)
+            (stays &&& writesNext) ==> nextKept
+            top ==> nextCell
+            (stays &&& writesReturn) ==> returnKept
+            returnCell ==> returnKeptCell
+            mux stays (cat slot3 dataPointerNext) (cat slot2 (mux debugRead2 debugIndex (dataPointerOf recordRead))) ==> nextAt
+            mux stays (cat slot3 returnPointerNext) (cat slot2 (mux debugRead2 debugReturnIndex (returnPointerOf recordRead))) ==> returnTopAt
+            mux stays (slice (fetchBits - 1) 0 nextPc) (slice (fetchBits - 1) 0 recordRead) ==> fetch
+            let advanced = pack nextPc newTop dataPointerNext returnPointerNext (zero 1) generation
+            mux stays advanced recordRead ==> held
 
             let builtPc = wire "build_address" addressWidth
             slice (addressWidth - 1) 0 cell3 ==> builtPc
@@ -1551,7 +1637,13 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                             (pack pc top dataPointer returnPointer (lit 1UL 1) generation))))
                 (resumed ||| starts ||| stacks ||| completes ||| parks)
 
-            memWrite generations slot3 (mux ends (cat (lit 0UL 1) (generation + 1UL)) (cat (lit 1UL 1) generation)) (starts ||| ends)
+            // A thread a fault stops is no longer there to be sent to: its
+            // slot is kept, for whoever looks into the fault, and marked.
+            memWrite
+                generations
+                slot3
+                (mux ends (cat (lit 0UL 1) (generation + 1UL)) (mux overruns (cat (lit 0UL 1) generation) (cat (lit 1UL 1) generation)))
+                (starts ||| ends ||| overruns)
 
-            (rejoined ||| (starts &&& last3) ||| (stacks &&& last3) ||| (completes &&& bnot ends) ||| retries) ==> push
+            (rejoined ||| (starts &&& last3) ||| (stacks &&& last3) ||| (completes &&& bnot ends &&& bnot stays) ||| retries) ==> push
             slot3 ==> pushed)

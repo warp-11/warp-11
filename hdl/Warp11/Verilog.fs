@@ -135,9 +135,12 @@ let rec internal emitAt target expr =
                 match signBitOf source with
                 | Some bit -> "{{" + string (w - width source) + "{" + bit + "}}, " + emitAt (width source) source + "}"
                 | None -> failwith "emit: sign extension of a computed value — assign it to a wire first"
-            // Reinterpretation moves no bits.
+            // Reinterpretation moves no bits. The value is written at its own
+            // width and widened once, below, with everything else: written at
+            // the target it was widened there and again here, and a multiply
+            // of two such came out wider than the wire it was assigned to.
             | AsUInt v
-            | AsSInt v -> emitAt target v
+            | AsSInt v -> emitAt w v
             | And (a, b) -> $"({emitAt w a} & {emitAt w b})"
             | Or (a, b) -> $"({emitAt w a} | {emitAt w b})"
             | Xor (a, b) -> $"({emitAt w a} ^ {emitAt w b})"

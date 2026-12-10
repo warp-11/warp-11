@@ -259,7 +259,11 @@ let messageGrid (name: string) (columns: int) (perRouter: int) (nodes: MessagePo
                     let has (side: string) = List.contains side outputs
                     let toLess = if has less then indexOf less else indexOf "nowhere"
                     let toMore = if has more then indexOf more else indexOf "nowhere"
-                    mux (eq value mine) otherwise (mux (lt value (lit mine (width value))) toLess toMore)
+                    // Nothing is less than a router in the first row or
+                    // column, and a comparison that is always false is
+                    // one a linter rightly refuses.
+                    let onward = if mine = 0UL then toMore else mux (lt value (lit mine (width value))) toLess toMore
+                    mux (eq value mine) otherwise onward
 
             mux there (along toColumn "west" "east" (along toRow "north" "south" local)) (indexOf "nowhere")
 

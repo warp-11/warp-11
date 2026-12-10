@@ -187,8 +187,13 @@ let runLayer
     let differs (what: string) (wanted: uint64) (actual: uint64) =
         if wanted = actual then None else Some $"{what}: the twin has 0x%x{wanted} and the layer 0x%x{actual}"
 
-    let turn () : string option =
+    let trace = System.Collections.Generic.Queue<string>()
+
+    let turnInner () : string option =
         let slot = int (sim.Peek "slot_3")
+        let show (name: string) = $"{name}=%d{sim.Peek name}"
+        trace.Enqueue(String.concat " " (List.map show [ "valid_3"; "slot_3"; "pc"; "completes"; "stays"; "parks"; "retries"; "take"; "valid_2"; "slot_2"; "woke_2"; "wake_valid"; "stage_2_advances"; "ring_push"; "ring_pop"; "gives_way" ]))
+        if trace.Count > 14 then trace.Dequeue() |> ignore
 
         if up "completes" || up "overruns" then
             match threads.TryGetValue slot with
@@ -273,6 +278,13 @@ let runLayer
             | false, _ -> Some $"the layer parks slot %d{slot}, which holds no thread"
         else
             None
+
+    let turn () : string option =
+        match turnInner () with
+        | Some message when System.Environment.GetEnvironmentVariable "FORTH_TRACE" = "1" ->
+            let lines = String.concat "\n          " trace
+            Some $"{message}\n          {lines}"
+        | other -> other
 
     let rec go (offered: bool) (cycle: int) (completed: int) (retried: int) =
         let ended (divergence: string option) =

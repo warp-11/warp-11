@@ -226,53 +226,124 @@ What the rows say:
   simulated straight after the ring came out 13 cycles long, the ring's
   threads still ending.
 
-### The standard sizes, set against what others have published
+### 2026-12-09: sixteen threads, and sixteen rings
 
-Gathered 2026-12-09. Only the Warp 11 rows were run here. Each column is
-one fixed workload, so the cells are times and can be set side by side;
-less is better. An empty cell is a figure nobody published or that was not
-found.
+A third bitstream: the one above with a set of sieve flags on every core
+and four more benchmarks. 119.9 MHz reached at 100 asked (WNS +1.656 ns),
+28,460 LUTs, 112 of 144 block RAM tiles, 64 DSPs. Run twice, the counts
+the same both times, every answer right.
 
-| system | language | hardware | date | `fib 34`, recursive | BYTE sieve, 10 passes | thread ring, 503 threads, 50 million hops | Mandelbrot, 16,000 square, 50 iterations |
-|---|---|---|---|---|---|---|---|
-| **Warp 11 Forth, one thread** | Forth | one soft core on the KV260, 100 MHz | 2026-12-09 | **4.98 s** | **0.122 s** |  |  |
-| **Warp 11 Forth, 16 cores** | Forth | 16 soft cores on the KV260, 100 MHz | 2026-12-09 | not run |  | **25.5 s** | **232.7 s** |
-| C++, Benchmarks Game | C++ | four desktop cores | 2025-01 |  |  |  | 0.89 s |
-| Rust, Benchmarks Game | Rust | four desktop cores | 2025-02 |  |  |  | 0.95 s |
-| C, gcc -O3 | C | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.009 s * |  |  |  |
-| Java, OpenJDK 23 | Java | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.024 s * |  |  |  |
-| Go 1.23 | Go | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.034 s * |  |  |  |
-| Erlang/OTP 27 | Erlang | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.054 s * |  |  |  |
-| Node.js 23 | JavaScript | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.067 s * |  |  |  |
-| Lua 5.4 | Lua, interpreted | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.39 s * |  |  |  |
-| CPython 3.12 | Python, interpreted | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.81 s * |  |  |  |
-| C (f2c, optimised) | C | Intel 486DX2/66 | 1996 | 7.96 s | 0.052 s † |  |  |
-| bigForth 386 | Forth, native code | Intel 486DX2/66 | 1996 | about 10.9 s | about 0.097 s † |  |  |
-| Gforth 0.4.9 | Forth, threaded code | Intel 486DX2/66 | 1996 | about 30.2 s | about 0.26 s † |  |  |
-| 68000 assembly, BYTE | assembly | Motorola 68000, 8 MHz | 1981 |  | 1.12 s |  |  |
-| Pascal, BYTE | Pascal | PDP-11 | 1981 |  | 2.6 s |  |  |
-| PL/1, BYTE | PL/1 | Z80, 4 MHz | 1981 |  | 14 s |  |  |
+| benchmark | cycles on the board | time at 100 MHz | rate |
+|---|---|---|---|
+| `fib 34` on each of 16 threads, one a core | 498,283,681 | 4.98 s | 59 M calls a second |
+| `fib 34` on each of 64 threads, four a core | 664,379,633 | 6.64 s | 178 M calls a second |
+| BYTE sieve, ten passes, on each of 16 threads, one a core | 12,151,750 | 121.5 ms | 1,317 passes a second |
+| 16 rings of 16 threads, a ring a core, 3 million hops each | 141,002,061 | 1.41 s | 34.0 M hops a second |
+| BYTE sieve, one thread (now behind one more call) | 12,150,763 | 121.5 ms | 82 passes a second |
 
-\* Worked out from a published `fib 47` run by the ratio of calls made; its
-time column has no unit and seconds is assumed.
-† Worked out from a published run of 1,000 passes.
+Erlang/OTP 28 on this desktop (Core i7-11800H, the machine idle), three
+runs each: one ring of 503 threads and 50 million hops 13.4 to 13.6 s with
+16 schedulers and 13.0 s with one; 16 rings of 16 threads and 3 million
+hops each 7.9 to 8.4 s with 16 schedulers, 9.3 s with eight, 12.0 s with
+one.
 
-- **`fib 34`**: one thread is 1.6 times as fast as optimised C on a
-  486DX2/66 and a sixth of interpreted Python on a server processor.
-- **The sieve**: one thread is between bigForth and Gforth on the
-  486DX2/66, and nine times the 8 MHz 68000 in assembly.
-- **The thread ring**: nothing published was found to set it against.
-- **Mandelbrot**: sixteen cores take 232.7 s where four desktop cores take
-  0.89 s, about 260 times as long. The picture here is worked out in
-  32-bit fixed point and the Benchmarks Game's in floating point, so a few
-  points may differ; the comparison is of time.
-- The 1996 figures marked "about" are worked out from factors relative to
-  C read from a table that did not extract cleanly; check them at the
-  source before quoting.
-- The board ran at 100 MHz. At the 133 MHz the build reached the same
-  cycles are three quarters of the time; that was not run.
+### 2026-12-09: the resident thread
 
-### Rates, from the first gathering
+A thread now keeps the core and runs an instruction a cycle (`slice`, 256
+cycles while another waits; it gives way at once to a thread a port has
+woken or one being made, and leaves when it must wait or ends). The next
+thread waits in the stage behind, so a switch costs no empty cycle.
+
+One core, 16-bit cells, the simulator:
+
+| benchmark | cycles before | cycles now | |
+|---|---|---|---|
+| Recursive `fib 24`, one thread | 4,051,325 | 1,350,447 | 3.00 times |
+| Recursive `fib 21` on each of four threads | 1,275,345 | 1,275,295 | the same |
+| Thread ring, 16 threads, 1,000 hops | 48,313 | 23,733 | 2.04 times |
+| Mandelbrot 32x24, one thread | 1,526,600 | 565,296 | 2.70 times |
+| Mandelbrot 32x24, a thread a row | 526,389 | 515,600 | 1.02 times |
+
+One core synthesised: 670 LUTs (651 before), 545 flip-flops (502), about
+201 MHz (218).
+
+On the KV260, 16 cores, 32-bit cells: **127.1 MHz reached** at 100 asked
+(WNS +2.132 ns; the build before reached 119.9), 29,925 LUTs (28,460
+before), 112 block RAM tiles, 64 DSPs. Every answer right; every count
+that had a prediction is the prediction.
+
+| benchmark | cycles before | cycles now | time at 100 MHz | |
+|---|---|---|---|---|
+| Recursive `fib 24`, one thread | 4,051,328 | 1,350,450 | 13.5 ms | 3.00 times |
+| Recursive `fib 34`, one thread | 498,283,088 | 166,094,370 | 1.66 s | 3.00 times |
+| `fib 34` on each of 16 threads, one a core | 498,283,681 | 166,094,765 | 1.66 s | 3.00 times |
+| `fib 34` on each of 64 threads, four a core | 664,379,633 | 664,378,849 | 6.64 s | the same |
+| `fib 30` on each of 64 threads, placed | 96,933,521 | 96,932,736 | 0.969 s | the same |
+| `fib 21` on each of four threads, one core | 1,275,348 | 1,275,298 | 12.8 ms | the same |
+| BYTE sieve, ten passes, one thread | 12,150,763 | 4,941,555 | 49.4 ms | 2.46 times |
+| BYTE sieve on each of 16 threads, one a core | 12,151,750 | 4,941,934 | 49.4 ms | 2.46 times |
+| Thread ring, 16 threads, 1,000 hops, one core | 48,316 | 23,736 | 0.237 ms | 2.04 times |
+| Thread ring, 503 threads placed, 50 million hops | 2,550,247,965 | 1,350,228,875 | 13.5 s | 1.89 times |
+| 16 rings of 16 threads, 3 million hops each | 141,002,061 | 69,001,480 | 0.690 s | 2.04 times |
+| Mandelbrot 32x24, one thread | 1,679,348 | 634,998 | 6.35 ms | 2.64 times |
+| Mandelbrot 32x24, a thread a row, one core | 571,169 | 558,981 | 5.59 ms | 1.02 times |
+| Mandelbrot 32x24, a thread a row, placed | 144,289 | 54,613 | 0.546 ms | 2.64 times |
+| Mandelbrot 16,000 square, 50 iterations, placed | 23,266,816,792 | 23,424,429,453 | 234.2 s | 0.99 times |
+
+What the rows say:
+
+- **A thread alone runs an instruction a cycle**: three times what it did.
+- **A full core is what it was.** Four threads filled a core before.
+- **A hop of a ring is 24 cycles**, from 48.
+- **Whatever leaves the core costs a round trip**: the sieve's flags and
+  Mandelbrot's multiply keep a lone thread from the full three times.
+- **The large Mandelbrot is no faster**: 320 rows at a time over 16 cores
+  is 20 threads a core, full either way.
+
+### 2026-12-10: the arithmetic in hardware
+
+The question was how a processor is orders of magnitude faster. Core for
+core the desktop is about a thousand times faster on Mandelbrot, from its
+clock, several instructions a cycle, several numbers an instruction and
+nearly every instruction doing arithmetic; a soft core does not win that.
+What the board is good at is not running instructions: Forth for the
+control and the messages, hardware for the work.
+
+Two ways a thread hands the arithmetic over, in one bitstream, both
+giving the picture's 256 million counts to the bit:
+
+- **`escape`, a socket**: a point in, its count out, a unit a core. The
+  thread's row loop is what it was, with one word where the iteration was.
+- **A row farm, a node among the messages**: 64 lanes; a thread sends
+  `[the farm; itself; a row]` and receives the row's sum, a new row each
+  time a sum comes back.
+
+Each lane and unit takes two cycles an iteration, three 32-bit saturating
+multiplies. Placed and routed at 100 MHz asked: **111.5 MHz reached** (WNS
++1.034 ns), 61,735 LUTs (53%), 112 block RAM tiles, **1,024 of 1,248
+DSPs** (64 before).
+
+| Mandelbrot 16,000 square, 50 iterations | cycles | time at 100 MHz | against Forth alone |
+|---|---|---|---|
+| Forth does the arithmetic, 320 threads at a time | 23,424,429,453 | 234.2 s | |
+| Each point by a hardware unit, a unit a core | 946,457,087 | 9.46 s | 25 times |
+| Each row by the hardware farm, 64 lanes | 204,085,458 | 2.04 s | 115 times |
+| Four desktop cores, C++ (published) | | 0.89 s | |
+
+In the simulator, the small picture at the same limit on one core: 32,966
+cycles a point at a time, 6,801 through a farm of four lanes.
+
+What the rows say:
+
+- **The size of the job handed over decides the speed.** A core waits for
+  each point it asks a socket for; a thread can have 76 rows with the farm
+  at once.
+- **The farm is the lanes' speed**: 64 lanes, two cycles an iteration. A
+  third more lanes fit the DSPs left if the per-point units go; one cycle
+  an iteration would halve it again. Neither is done.
+- The Forth for the farm is three short words: ask, take, and the loop.
+
+### Rates, from the first gathering (kept as history)
 
 The table below was made before the standard sizes were run, from the
 16-bit build's smaller problems, each cell a rate. It is kept as it was.
@@ -346,3 +417,70 @@ systems", Anton Ertl (complang.tuwien.ac.at/forth/performance.html); the
 recursive Fibonacci table at github.com/drujensen/fib; the Benchmarks
 Game's Mandelbrot pages (benchmarksgame-team.pages.debian.net); "Byte
 Sieve", Wikipedia.
+
+## The table to look at: the standard sizes, set against what others have published
+
+Gathered 2026-12-09. The Warp 11 rows and the Erlang/OTP 28 rows were run
+here; the rest is published. Each column is one fixed workload, so the
+cells are times and can be set side by side; less is better. "For 16
+runs" is that many copies of the workload at once, one a thread. An empty
+cell is a figure nobody published or that was not found.
+
+| system | language | hardware | date | `fib 34`, recursive | BYTE sieve, 10 passes | thread ring, 503 threads, 50 million hops | 16 rings of 16 threads, 3 million hops each | Mandelbrot, 16,000 square, 50 iterations |
+|---|---|---|---|---|---|---|---|---|
+| **Warp 11 Forth, one thread** | Forth | one soft core on the KV260, 100 MHz | 2026-12-09 | **1.66 s** | **0.049 s** |  |  |  |
+| **Warp 11 Forth, 16 threads, one a core** | Forth | 16 soft cores on the KV260, 100 MHz | 2026-12-09 | **1.66 s for 16 runs** | **0.049 s for 16 runs** | **13.5 s** | **0.69 s** | **234.2 s** |
+| **Warp 11 Forth, rows by a hardware farm of 64 lanes** | Forth and hardware | 16 soft cores and the farm on the KV260, 100 MHz | 2026-12-10 |  |  |  |  | **2.04 s** |
+| **Warp 11 Forth, points by a hardware unit a core** | Forth and hardware | 16 soft cores, a unit each, on the KV260, 100 MHz | 2026-12-10 |  |  |  |  | **9.46 s** |
+| **Warp 11 Forth, 64 threads, four a core** | Forth | 16 soft cores on the KV260, 100 MHz | 2026-12-09 | **6.64 s for 64 runs** |  |  |  |  |
+| Erlang/OTP 28, 16 schedulers | Erlang | Core i7-11800H, 8 cores, this desktop | 2026-12-09 |  |  | 13.4 s | 7.9 s |  |
+| Warp 11 Forth before the resident thread | Forth | the same, one instruction a turn | 2026-12-09 | 4.98 s | 0.122 s | 25.5 s | 1.41 s | 232.7 s |
+| Erlang/OTP 28, one scheduler | Erlang | Core i7-11800H, this desktop | 2026-12-09 |  |  | 13.0 s | 12.0 s |  |
+| C++, Benchmarks Game | C++ | four desktop cores | 2025-01 |  |  |  |  | 0.89 s |
+| Rust, Benchmarks Game | Rust | four desktop cores | 2025-02 |  |  |  |  | 0.95 s |
+| C, gcc -O3 | C | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.009 s * |  |  |  |  |
+| Java, OpenJDK 23 | Java | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.024 s * |  |  |  |  |
+| Go 1.23 | Go | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.034 s * |  |  |  |  |
+| Erlang/OTP 27 | Erlang | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.054 s * |  |  |  |  |
+| Node.js 23 | JavaScript | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.067 s * |  |  |  |  |
+| Lua 5.4 | Lua, interpreted | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.39 s * |  |  |  |  |
+| CPython 3.12 | Python, interpreted | Intel Xeon 3.1 GHz, one thread | 2024-12 | 0.81 s * |  |  |  |  |
+| C (f2c, optimised) | C | Intel 486DX2/66 | 1996 | 7.96 s | 0.052 s † |  |  |  |
+| bigForth 386 | Forth, native code | Intel 486DX2/66 | 1996 | about 10.9 s | about 0.097 s † |  |  |  |
+| Gforth 0.4.9 | Forth, threaded code | Intel 486DX2/66 | 1996 | about 30.2 s | about 0.26 s † |  |  |  |
+| 68000 assembly, BYTE | assembly | Motorola 68000, 8 MHz | 1981 |  | 1.12 s |  |  |  |
+| Pascal, BYTE | Pascal | PDP-11 | 1981 |  | 2.6 s |  |  |  |
+| PL/1, BYTE | PL/1 | Z80, 4 MHz | 1981 |  | 14 s |  |  |  |
+
+\* Worked out from a published `fib 47` run by the ratio of calls made; its
+time column has no unit and seconds is assumed.
+† Worked out from a published run of 1,000 passes.
+
+- **Messages are where this is level, and ahead.** One ring of 503 threads
+  takes 13.5 s here and 13.4 s in Erlang on a desktop processor. Sixteen
+  rings at once take 0.69 s here and 7.9 s in Erlang: 70 million hops a
+  second against 6 million.
+- **Sixteen runs take the time of one.** Sixteen `fib 34` or sixteen
+  sieves, one a core, finish when one would. Sixty-four `fib 34`, four a
+  core, take 6.64 s: a core is full at four threads, and was before.
+- **`fib 34`**: one thread is 4.8 times as fast as optimised C on a
+  486DX2/66 and half of interpreted Python on a server processor.
+- **The sieve**: one thread is level with optimised C on the 486DX2/66,
+  twice bigForth there.
+- **Mandelbrot is the arithmetic's, not the cores'.** With Forth doing
+  every multiply, sixteen cores take 234.2 s where four desktop cores take
+  0.89 s. With a thread asking a hardware unit for each point it is 9.46 s;
+  with a thread asking a hardware farm for each row, by message, it is
+  2.04 s: 115 times the Forth, and 2.3 times the desktop's time. The
+  answer is the same 256 million points to the bit each way. The picture here is worked out in
+  32-bit fixed point and the Benchmarks Game's in floating point, so a few
+  points may differ; the comparison is of time.
+- The Erlang program is `reference/threadring.erl`, written here to be
+  the same problem: a count passed round and made one lower each hop, the
+  holder saying so when it runs out.
+- The 1996 figures marked "about" are worked out from factors relative to
+  C read from a table that did not extract cleanly; check them at the
+  source before quoting.
+- The board ran at 100 MHz. The build reached 127 MHz, which was not run.
+- The "before" row is the same benchmarks on the build of earlier the same
+  day, a thread giving up the core after every instruction.

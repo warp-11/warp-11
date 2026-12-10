@@ -286,17 +286,29 @@ let main argv =
         0
     | "bench-sim" :: cores :: only ->
         let top = if cores = "1" then Benchmarks.boardTopOfOne () else Benchmarks.boardTop ()
+        let hardware = if cores = "1" then Benchmarks.smallHardware else Benchmarks.boardHardware
         let sim = Sim(top.top, checkAsserts = true)
         sim.Reset()
         printfn $"Warp 11 Forth: the board's benchmark design in the simulator, {cores} of its cores"
-        Benchmarks.runThrough (Warp11.SimAxi.client sim) top only 100_000_000 (Benchmarks.printRun (float top.board.fabricHz))
+        Benchmarks.runThrough (Warp11.SimAxi.client sim) top hardware only 100_000_000 (Benchmarks.printRun (float top.board.fabricHz))
         if sim.ViolationCount > 0 then printfn "the design's own claims failed"
         0
     | "bench-run" :: address :: only ->
         let top = Benchmarks.boardTop ()
         use link = Warp11.Host.Network.openForMap address Warp11.Host.Network.defaultPort top.map
         printfn $"Warp 11 Forth: the benchmarks on the {top.board.name} at {address}"
-        Benchmarks.runThrough link.Client top only 1_000_000 (Benchmarks.printRun (float top.board.fabricHz))
+        Benchmarks.runThrough link.Client top Benchmarks.boardHardware only 1_000_000 (Benchmarks.printRun (float top.board.fabricHz))
+        0
+    | [ "bench-mix" ] ->
+        printfn "Warp 11 Forth: what the benchmarks' instructions are"
+
+        for benchmark in [ Benchmarks.fibonacci 20; Benchmarks.threadRing 16 1000; Benchmarks.mandelbrot (); Benchmarks.mandelbrotThreads () ] do
+            let mix = Benchmarks.instructionMix 20_000_000 benchmark
+            let total = mix.counts |> Map.toSeq |> Seq.sumBy snd
+            let shares = [ for kind in [ "literal"; "compute"; "call"; "jump"; "branch"; "external" ] -> let n = mix.counts |> Map.tryFind kind |> Option.defaultValue 0 in $"{kind} %.0f{100.0 * float n / float total}%%" ]
+            let shown = String.concat ", " shares
+            printfn $"{benchmark.name}: %d{total} instructions; {shown}; %.1f{mix.betweenExternals} between externals; %.2f{mix.sameKindRun} in a row of one kind; %.1f{mix.betweenCallsAndExternals} between calls, returns and externals; %.0f{100.0 * mix.inLongRuns}%% of instructions in runs of ten or more between externals"
+
         0
     | "bench" :: rest ->
         printfn "Warp 11 Forth: benchmarks in the simulator, seconds at 172 MHz"
@@ -304,7 +316,10 @@ let main argv =
         match rest with
         | [] -> Benchmarks.report 172.0e6 "" 50_000_000
         | [ only ] -> Benchmarks.report 172.0e6 only 50_000_000
-        | only :: limit :: _ -> Benchmarks.report 172.0e6 only (int limit)
+        | [ only; limit ] -> Benchmarks.report 172.0e6 only (int limit)
+        | only :: limit :: slice :: _ ->
+            Benchmarks.benchSlice <- int slice
+            Benchmarks.report 172.0e6 only (int limit)
 
         0
     | [ "load" ] ->
