@@ -99,15 +99,18 @@ fn main() {
     println!("finished {finished}; cycles {cycles}; stored {stored} of {cells}; fault {fault}; undelivered {undelivered}; host waited {:?}", began.elapsed());
 
     let mut counts = Vec::new();
-    for what in ["working", "no_row", "blocked", "row_end", "held"] {
-        if let (Ok(low), Ok(high)) = (resolve(&format!("lanes_{what}"), &registers), resolve(&format!("lanes_{what}_high"), &registers)) {
+    for what in ["lanes_working", "lanes_no_row", "lanes_blocked", "lanes_row_end", "farm_held", "farm_sent", "cores_refusing", "cores_taking"] {
+        if let (Ok(low), Ok(high)) = (resolve(what, &registers), resolve(&format!("{what}_high"), &registers)) {
             counts.push((what, ((device.get(high).unwrap_or(0) as u64) << 32) | device.get(low).unwrap_or(0) as u64));
         }
     }
-    let lane_cycles: u64 = counts.iter().filter(|(what, _)| *what != "held").map(|(_, count)| count).sum();
+    let lane_cycles: u64 = counts.iter().filter(|(what, _)| what.starts_with("lanes_")).map(|(_, count)| count).sum();
     for (what, count) in &counts {
-        let among = if *what == "held" { cycles } else { lane_cycles };
-        println!("lanes {what}: {count} ({:.1}% of {})", 100.0 * *count as f64 / among as f64, if *what == "held" { "cycles" } else { "lane-cycles" });
+        if what.starts_with("lanes_") {
+            println!("{what}: {count} ({:.1}% of lane-cycles)", 100.0 * *count as f64 / lane_cycles as f64);
+        } else {
+            println!("{what}: {count} ({:.3} a cycle)", *count as f64 / cycles as f64);
+        }
     }
 
     if let Err(e) = device.disarm() {

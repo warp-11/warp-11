@@ -121,13 +121,20 @@ let ringLane (watch: Ring.Watch -> unit) (picture: Picture) : Fu.Fu<Expr * Expr 
 
 // ---- the farm, a node among the messages -------------------------------------
 
-/// What a measured farm counts: for each, how many lanes it was so for
-/// this cycle, and whether a message leaving the farm was held.
-let watched = [ "working"; "no_row"; "blocked"; "row_end"; "held" ]
+/// What a measured farm counts each cycle: how many of its lanes were
+/// each of the four things a lane can be, whether a beat of a message
+/// leaving it was held, and whether one was sent.
+let farmWatched = [ "lanes_working"; "lanes_no_row"; "lanes_blocked"; "lanes_row_end"; "farm_held"; "farm_sent" ]
+
+/// What a measured design counts of its cores each cycle: how many had a
+/// beat arriving and did not take it, and how many took one.
+let coreWatched = [ "cores_refusing"; "cores_taking" ]
+
+let watched = farmWatched @ coreWatched
 
 type RingFarmPorts =
     { node: MessageNodePorts
-      /// A measured farm's counts for the cycle, in the order of `watched`.
+      /// A measured farm's counts for the cycle, in the order of `farmWatched`.
       watch: Expr list }
 
 /// `lanes` ring lanes as a node: `[its address; the row's cy; the place of
@@ -141,7 +148,7 @@ let ringFarm (nodeBits: int) (picture: Picture) (lanes: int) (measured: bool) : 
         $"MandelbrotRingFarm%d{lanes}"
         (fun p ->
             { node = messageNodePorts p cellWidth nodeBits
-              watch = [ if measured then for what in watched -> p.outPort what countBits ] })
+              watch = [ if measured then for what in farmWatched -> p.outPort what countBits ] })
         (fun io ->
             let seen = ResizeArray<Ring.Watch>()
             let lane = ringLane (if measured then seen.Add else ignore) picture
@@ -164,7 +171,8 @@ let ringFarm (nodeBits: int) (picture: Picture) (lanes: int) (measured: bool) : 
                       among "no_row" (fun watch -> watch.noJob)
                       among "blocked" (fun watch -> watch.blocked)
                       among "row_end" (fun watch -> watch.jobEnd)
-                      pad countBits (leaving.valid &&& bnot leaving.ready) ]
+                      pad countBits (leaving.valid &&& bnot leaving.ready)
+                      pad countBits (leaving.valid &&& leaving.ready) ]
 
                 for count, port in List.zip counts io.watch do
                     count ==> port)
@@ -178,12 +186,14 @@ type Shape =
     { picture: Picture
       lanes: int
       cores: int
+      /// Threads that store on each core, each with one that asks.
+      storers: int
       /// Whether the design counts what its lanes do with their cycles.
       measured: bool }
 
 /// The Benchmarks Game's picture on the board: every lane the KV260's
 /// multipliers hold at twelve a lane.
-let boardShape = { picture = gamePicture; lanes = 104; cores = boardCores; measured = false }
+let boardShape = { picture = gamePicture; lanes = 104; cores = boardCores; storers = 1; measured = false }
 
 /// A picture the simulator can finish.
 let smallShape =
@@ -196,6 +206,7 @@ let smallShape =
           limit = 50 }
       lanes = 4
       cores = 2
+      storers = 1
       measured = false }
 
 type MandelbrotPorts =
@@ -211,7 +222,7 @@ let private kindOf (shape: Shape) =
     forthKind
         "ForthMandelbrot"
         cellWidth
-        { data = 63; returns = 63; mailbox = 7; message = 4; outgoing = 128; incoming = 2 }
+        { data = 63; returns = 63; mailbox = 7; message = 4; outgoing = 128; incoming = 256 }
         (fun k ->
             { answer = k.streamOut "answer" [ "value", cell ]
               workers = k.destination "workers"
@@ -222,7 +233,7 @@ let private kindOf (shape: Shape) =
 /// cell as it comes; the first thread keeps `window` of them at work.
 let sourceOf (shape: Shape) =
     let picture = shape.picture
-    let pairs = shape.cores
+    let pairs = shape.cores * shape.storers
 
     if picture.rows % pairs <> 0 then
         failwith $"%d{picture.rows} rows are not a whole number for each of %d{pairs} threads that ask"
@@ -291,7 +302,7 @@ let designOf (shape: Shape) : BoardTop.Design =
               undelivered = n.valueOut ("undelivered", unsignedInt 1)
               watch =
                 [ if shape.measured then
-                      for what in watched -> n.valueOut ($"lanes_{what}", unsignedInt 32), n.valueOut ($"lanes_{what}_high", unsignedInt 32) ]
+                      for what in watched -> n.valueOut (what, unsignedInt 32), n.valueOut ($"{what}_high", unsignedInt 32) ]
               picture = n.region ("picture", pictureRecord, cells, Writes, SharedWithHost) })
         (fun io ->
             let farm = ringFarm build.nodeBits shape.picture shape.lanes shape.measured |> instanceNamed "farm"
@@ -347,15 +358,26 @@ let designOf (shape: Shape) : BoardTop.Design =
                       (cycles + 1UL) ==> cycles
                       If cluster.answering (fun () -> 1UL ==> answered)) ]
 
-            for what, (count, (low, high)) in List.zip (List.truncate farm.watch.Length watched) (List.zip farm.watch io.watch) do
-                let total = reg $"lanes_{what}_total" 64
+            if shape.measured then
+                let coreBits = bitsToHold (shape.cores + 1)
 
-                ifElse
-                    [ io.start, (fun () -> 0UL ==> total)
-                      running, (fun () -> (total + pad 64 count) ==> total) ]
+                let among (what: string) (pick: StreamInputPorts<Expr list> -> Expr) =
+                    reduceTreeRegistered $"watch_{what}" coreBits (+) [ for core in all -> pad coreBits (pick core.messages.arriving) ]
 
-                low (slice 31 0 total)
-                high (slice 63 32 total)
+                let counts =
+                    farm.watch
+                    @ [ among "cores_refusing" (fun arriving -> arriving.valid &&& bnot arriving.ready)
+                        among "cores_taking" (fun arriving -> arriving.valid &&& arriving.ready) ]
+
+                for what, (count, (low, high)) in List.zip watched (List.zip counts io.watch) do
+                    let total = reg $"{what}_total" 64
+
+                    ifElse
+                        [ io.start, (fun () -> 0UL ==> total)
+                          running, (fun () -> (total + pad 64 count) ==> total) ]
+
+                    low (slice 31 0 total)
+                    high (slice 63 32 total)
 
             io.cycles (slice 31 0 cycles)
             io.cyclesHigh (slice 63 32 cycles)
@@ -390,7 +412,7 @@ type SimRun =
       atBest: int64
       fault: bool
       undelivered: bool
-      /// A measured design's counts, in lane-cycles, by name.
+      /// A measured design's counts, by name.
       watch: (string * uint64) list }
 
 /// The example in the simulator, the host's memory behind it: the picture
@@ -422,7 +444,7 @@ let runInSimulator (shape: Shape) (limit: int) : SimRun =
       undelivered = host.read "undelivered" <> 0UL
       watch =
         [ if shape.measured then
-              for what in watched -> what, (host.read $"lanes_{what}_high" <<< 32) ||| host.read $"lanes_{what}" ] }
+              for what in watched -> what, (host.read $"{what}_high" <<< 32) ||| host.read what ] }
 
 /// The example's own claim: the picture in the host's memory is software's,
 /// cell for cell, with rows of two cells and of four.
@@ -441,7 +463,7 @@ let checks: (string * (unit -> string option)) list =
         fun () ->
             let run = runInSimulator { smallShape with measured = true } 400_000
             let plain = runInSimulator smallShape 400_000
-            let lanes = run.watch |> List.filter (fst >> (<>) "held") |> List.sumBy snd
+            let lanes = run.watch |> List.filter (fun (what, _) -> what.StartsWith "lanes_") |> List.sumBy snd
             let whole = uint64 smallShape.lanes * (run.cycles + 1UL)
 
             if run.wrong <> 0 then Some $"%d{run.wrong} of %d{run.cells} cells differ"

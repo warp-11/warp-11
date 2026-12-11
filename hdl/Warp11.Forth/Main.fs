@@ -346,11 +346,12 @@ let main argv =
 
         let shape =
             match sizes |> List.map int with
-            | [ columns; rows; lanes; cores ] ->
+            | columns :: rows :: lanes :: cores :: storers when storers.Length <= 1 ->
                 { small with
                     picture = { small.picture with columns = columns; rows = rows; step = int32 (3L * (1L <<< Benchmarks.boardFractionBits) / int64 columns) }
                     lanes = lanes
-                    cores = cores }
+                    cores = cores
+                    storers = (match storers with | [ storers ] -> storers | _ -> 1) }
             | _ -> small
 
         let limit = match System.Environment.GetEnvironmentVariable "MANDEL_LIMIT" with | null -> 50_000_000 | text -> int text
@@ -361,9 +362,12 @@ let main argv =
         if measured then
             let lanes = uint64 shape.lanes * run.cycles
             let share (count: uint64) (among: uint64) = 100.0 * float count / float among
-            let shown = run.watch |> List.filter (fst >> (<>) "held") |> List.map (fun (what, count) -> $"{what} %.1f{share count lanes}%%") |> String.concat ", "
-            let held = run.watch |> List.find (fst >> (=) "held") |> snd
-            printfn $"of %d{lanes} lane-cycles: {shown}; a message leaving the farm was held for %.1f{share held run.cycles}%% of the cycles"
+            let shown = run.watch |> List.filter (fun (what, _) -> what.StartsWith "lanes_") |> List.map (fun (what, count) -> $"{what} %.1f{share count lanes}%%") |> String.concat ", "
+            printfn $"of %d{lanes} lane-cycles: {shown}"
+
+            for what, count in run.watch do
+                if not (what.StartsWith "lanes_") then
+                    printfn $"{what}: %d{count}, %.3f{float count / float run.cycles} a cycle"
 
         if run.wrong = 0 && not run.fault && not run.undelivered then 0 else 1
     | "bench-run" :: address :: only ->
