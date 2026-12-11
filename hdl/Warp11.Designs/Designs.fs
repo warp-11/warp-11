@@ -2794,6 +2794,17 @@ let messageGridToy =
             let grid = messageGrid "grid" 2 2 [ for network, _, _, _ in taps -> network ]
             grid.undelivered ==> undelivered)
 
+/// What `messageSumNode` works out: who to answer and two numbers in, who
+/// to answer and their sum out.
+let messageSum: Fu.Fu<Expr * Expr * Expr, Expr * Expr> =
+    let cell = unsignedInt messageCellWidth
+    Fu.fu "message_sum" (pins3 ("reply", cell) ("a", cell) ("b", cell)) (pins2 ("reply", cell) ("sum", cell)) (fun (reply, a, b) -> reply, a + b)
+
+/// A unit as a node: `[its address; who to answer; a; b]` arrives, and
+/// `[who to answer; a + b]` leaves.
+let messageSumNode =
+    messageNode "MessageSumNode" messageCellWidth messageNodeBits messageSum (Fu.stage [] messageSum "sum")
+
 /// The stereo gain, each channel's multiply served by the caller in place:
 /// two multipliers, the stage as it has always been.
 let audioGainInPlace =
@@ -3456,3 +3467,36 @@ let asyncFifoCrossing =
             streamSource inPorts
             |> asyncFifo audioDomain "cross" 8
             |> streamSink outPorts)
+
+/// What `ringCountdown` works out, as a ring lane: a job is a tag and a seed, and its
+/// sixteen elements are the seed and every fifth number after it, four bits
+/// each. An element counts down to nothing, a lap a count, so elements
+/// finish in an order of their own; its result is its low two bits.
+let ringCountdownLane: Ring.Lane<Expr * Expr, Expr, Expr * Expr> =
+    let nibble = unsignedInt 4
+
+    { job = pins2 ("tag", unsignedInt 8) ("seed", nibble)
+      walk = pins1 ("value", nibble)
+      element = pins2 ("left", nibble) ("start", nibble)
+      elements = 16
+      resultBits = 2
+      begins = snd
+      advances = fun value -> value + lit 5UL 4
+      starts = fun _ value -> value, value
+      lap =
+        Ring.stage (fun _ element -> element)
+        |> Ring.cut 1 (pins2 ("left", nibble) ("start", nibble))
+        |> Ring.finish (fun _ (left, start) ->
+            { next = left - lit 1UL 4, start
+              finished = eq left 0UL
+              result = slice 1 0 start }) }
+
+/// A ring lane on its own: `(a tag, a seed)` in, and the job beside each
+/// of its four cells of results out, in order.
+let ringCountdown =
+    let unit = Ring.lane "ring_countdown" 8 ringCountdownLane
+
+    defModule
+        "RingCountdown"
+        (fun p -> streamInputPorts p "in" unit.operands, streamOutputPorts p "out" unit.results)
+        (fun (jobs, cells) -> streamSource jobs |> Fu.stage [] unit "ring" |> streamSink cells)

@@ -257,6 +257,7 @@ which has the most familiar set.
 | fair pick | `RRArbiter` | `roundRobinPick bits baseIdx width`; `streamMergeWith` for streams |
 | a fair pick held for a whole packet | `LockingRRArbiter` | `messageMerge name inputs`: a message at a time, held to the beat marked last |
 | addressed messages between units | not in the library; a TileLink or AXI crossbar from a generator | `messageGrid name columns perRouter nodes` over each unit's `MessagePorts`: routers in rows and columns, a registered stage a hop and no queue, a message holding its way from first beat to last |
+| a unit as a node among the messages | not in the library | `messageNode name cellWidth nodeBits unit work`: a message's cells after its address are the unit's operands in order, and a beat of its results is a message whose first result is where it goes; `work` is the unit as placed, one copy or a farm |
 | a reduction | `Vec.reduceTree` | `reduceTree combine xs`; `reduceTreePipelined` / `adderTreePipelined` as a stream stage, every level registered; `reduceTreeRegistered` for a value nothing is aligned to |
 | pseudo-random | `LFSR` | `lfsr name width seed step` (maximal-length taps, with `lfsrNext` the software reference); `xoshiro128pp` |
 | an edge | by hand, `x && !RegNext(x)` | `edgeDetect name enable signal` |
@@ -1421,6 +1422,18 @@ control is not — Mandelbrot free-runs its turn counter and refills empty slots
 issue, GEP nests thread inside program counter inside case-wave under a
 six-state scheduler — and a shape that covered both would be a parameter list,
 not an abstraction. A third barrel design is what would settle it.
+
+**One family of that control is a stdlib entry: the ring lane** (`Ring.lane`).
+Where a job is a run of elements, each worked on until it says it is finished,
+the pipeline's own registers are where elements wait: the arithmetic is cut by
+registers and joined end to start, so as many elements as there are registers go
+round at once and what is between them works every cycle. A design states what
+an element is, how one starts, and a lap as `Ring.stage … |> Ring.cut n pins |>
+Ring.finish …`; every register of the arithmetic is one a `cut` asked for. The
+lane brings the control: taking a job, issuing its elements, putting the next
+element where a finished one was in the same cycle, and gathering results into
+cells that leave in order though elements finish in any. It does not cover a
+barrel whose state lives in a memory beside the cone, or GEP's nested scheduler.
 
 ### 2. Scaling as a number you edit
 

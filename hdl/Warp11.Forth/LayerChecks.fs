@@ -166,7 +166,8 @@ let private overrunStops (build: ForthBuild) () : string option =
           returnDepth = 1
           words = []
           messageCells = 0
-          recursive = false }
+          recursive = false
+          kernels = [] }
 
     let quiet () = Outside(kind.kind, [], [ for name in [ "multiply"; "sample"; "report" ] -> name, (fun (_: uint64 list) -> 0UL) ])
     let before = runLayer build kind program [ 0; 2 ] (quiet ()) Prompt 400 (fun () -> false)

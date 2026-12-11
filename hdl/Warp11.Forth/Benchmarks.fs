@@ -555,34 +555,37 @@ let gamePicture =
       top = int32 (-1L <<< boardFractionBits)
       limit = 50 }
 
+/// A point's escape count in software, as the cores and the hardware
+/// work it out: `limit` when the point never left.
+let escapeCount (limit: int) (cx: int32) (cy: int32) : int =
+    let four = uint32 (4L <<< boardFractionBits)
+    let mutable n = 0
+    let mutable x = 0
+    let mutable y = 0
+    let mutable going = true
+
+    while going do
+        let nextY = 2 * boardMultiply x y + cy
+        let y2 = boardMultiply y y
+        let x2 = boardMultiply x x
+
+        if uint32 (x2 + y2) >= four then
+            going <- false
+        else
+            n <- n + 1
+
+            if n = limit then
+                going <- false
+            else
+                x <- x2 - y2 + cx
+                y <- nextY
+
+    n
+
 /// The escape counts of a picture added up, in software, as the cores
 /// work them out; the low 32 bits.
 let pictureModel (picture: Picture) : uint64 =
-    let four = uint32 (4L <<< boardFractionBits)
-
-    let escape (cx: int32) (cy: int32) =
-        let mutable n = 0
-        let mutable x = 0
-        let mutable y = 0
-        let mutable going = true
-
-        while going do
-            let nextY = 2 * boardMultiply x y + cy
-            let y2 = boardMultiply y y
-            let x2 = boardMultiply x x
-
-            if uint32 (x2 + y2) >= four then
-                going <- false
-            else
-                n <- n + 1
-
-                if n = picture.limit then
-                    going <- false
-                else
-                    x <- x2 - y2 + cx
-                    y <- nextY
-
-        n
+    let escape = escapeCount picture.limit
 
     let rowSums =
         Array.Parallel.init picture.rows (fun row ->
@@ -596,283 +599,6 @@ let pictureModel (picture: Picture) : uint64 =
 
     Array.sum rowSums &&& 0xFFFFFFFFUL
 
-// ---- the arithmetic in hardware ----------------------------------------------
-
-/// The product of two fixed-point cells as the cores' multiply makes it,
-/// held at the largest or smallest number when it does not fit.
-let private saturatedProduct (name: string) (a: Expr) (b: Expr) : Expr =
-    let top = 2 * boardCellWidth - 1
-    let kept = boardFractionBits + boardCellWidth - 1
-    let whole = wire $"{name}_whole" (2 * boardCellWidth)
-    asUInt (mul (asSInt a) (asSInt b)) ==> whole
-    let above = slice top kept whole
-    let spare = top - kept + 1
-    let fits = eq above (lit 0UL spare) ||| eq above (lit ((1UL <<< spare) - 1UL) spare)
-    let negative = slice top top whole
-    let held = mux negative (lit (1UL <<< (boardCellWidth - 1)) boardCellWidth) (lit ((1UL <<< (boardCellWidth - 1)) - 1UL) boardCellWidth)
-    mux fits (slice kept boardFractionBits whole) held
-
-let private cellOf (value: int32) = lit (uint64 (uint32 value)) boardCellWidth
-let private fourCell = lit (4UL <<< boardFractionBits) boardCellWidth
-
-/// One point's iteration, two cycles a turn of it: the three products
-/// into registers, then the test and the next point. `starts` loads a
-/// point; `count` is good the cycle `finished` is up, and the registers
-/// hold until `starts` again.
-type private Iterating =
-    { finished: Expr
-      count: Expr }
-
-let private iterating (name: string) (limit: int) (running: Expr) (starts: Expr) (cx: Expr) (cy: Expr) : Iterating =
-    let countBits = bitsToHold limit
-    let x = reg $"{name}_x" boardCellWidth
-    let y = reg $"{name}_y" boardCellWidth
-    let n = reg $"{name}_n" countBits
-    let products = regBit $"{name}_products"
-    let xx = reg $"{name}_xx" boardCellWidth
-    let yy = reg $"{name}_yy" boardCellWidth
-    let xy = reg $"{name}_xy" boardCellWidth
-    let escaped = wireBit $"{name}_escaped"
-    bnot (lt (xx + yy) fourCell) ==> escaped
-    let more = wire $"{name}_more" countBits
-    (n + 1UL) ==> more
-    let last = wireBit $"{name}_last"
-    eq more (uint64 limit) ==> last
-    let finished = wireBit $"{name}_finished"
-    (running &&& products &&& (escaped ||| last)) ==> finished
-    let count = wire $"{name}_count" boardCellWidth
-    pad boardCellWidth (mux escaped n more) ==> count
-    let squareX = saturatedProduct $"{name}_xx" x x
-    let squareY = saturatedProduct $"{name}_yy" y y
-    let cross = saturatedProduct $"{name}_xy" x y
-
-    ifElse
-        [ starts,
-          (fun () ->
-              0UL ==> x
-              0UL ==> y
-              0UL ==> n
-              0UL ==> products)
-          running &&& bnot products,
-          (fun () ->
-              squareX ==> xx
-              squareY ==> yy
-              cross ==> xy
-              1UL ==> products)
-          running &&& bnot finished,
-          (fun () ->
-              (xx - yy + cx) ==> x
-              (cat (slice (boardCellWidth - 2) 0 xy) (lit 0UL 1) + cy) ==> y
-              more ==> n
-              0UL ==> products) ]
-
-    { finished = finished; count = count }
-
-/// A point's escape count as a unit a core reaches through a socket: the
-/// point in, the count out, the iterations in hardware.
-let escapeUnit (limit: int) : Fu.Fu<Expr * Expr, Expr> =
-    let cell = signedInt boardCellWidth
-
-    { name = $"escape_%d{limit}"
-      operands = pins2 ("cx", cell) ("cy", cell)
-      results = pins1 ("count", unsignedInt boardCellWidth)
-      controls = []
-      copies = 1
-      answers = 1
-      law =
-        Fu.Sequential(fun name _ points ->
-            let busy = regBit $"{name}_busy"
-            let done' = regBit $"{name}_done"
-            let cx = reg $"{name}_cx" boardCellWidth
-            let cy = reg $"{name}_cy" boardCellWidth
-            let result = reg $"{name}_result" boardCellWidth
-            let takes = wireBit $"{name}_takes"
-            bnot busy ==> points.ready
-            (points.valid &&& bnot busy) ==> takes
-            let running = wireBit $"{name}_running"
-            (busy &&& bnot done') ==> running
-            let point = iterating name limit running takes cx cy
-            let outReady = wireBit $"{name}_out_ready"
-            registerStreamReady outReady
-
-            ifElse
-                [ takes,
-                  (fun () ->
-                      1UL ==> busy
-                      asUInt (fst points.payload) ==> cx
-                      asUInt (snd points.payload) ==> cy)
-                  point.finished,
-                  (fun () ->
-                      1UL ==> done'
-                      point.count ==> result)
-                  done' &&& outReady,
-                  (fun () ->
-                      0UL ==> done'
-                      0UL ==> busy) ]
-
-            { payload = result :> Expr
-              valid = done'
-              ready = outReady
-              layout = pins1 ("count", unsignedInt boardCellWidth) }) }
-
-/// A farm of lanes that work whole rows out, as a node among the messages:
-/// `[its address; who to answer; the row's cy]` in, `[who to answer; the
-/// row's escape counts added up]` back. A row is `picture.columns` points
-/// from `picture.left`.
-type RowFarmPorts =
-    { messages: MessagePorts
-      /// Where a row is sent.
-      address: Expr }
-
-let rowFarm (nodeBits: int) (picture: Picture) (lanes: int) : TypedModule<RowFarmPorts> =
-    let laneBits = bitsToHold lanes
-    let columnBits = bitsToHold picture.columns
-
-    /// The first of `items` that is up, by halves: whether any is, and its
-    /// cells.
-    let rec first (items: (Expr * Expr list) list) : Expr * Expr list =
-        match items with
-        | [ only ] -> only
-        | _ ->
-            let lowUp, low = first (List.take (items.Length / 2) items)
-            let highUp, high = first (List.skip (items.Length / 2) items)
-            lowUp ||| highUp, List.map2 (fun l h -> mux lowUp l h) low high
-
-    defModule
-        $"ForthMandelRows%d{lanes}"
-        (fun p ->
-            { messages = messagePorts p "messages" boardCellWidth nodeBits
-              address = p.outPort "address" boardCellWidth })
-        (fun io ->
-            messageAddress boardCellWidth io.messages.node (lit 0UL (boardCellWidth - nodeBits)) ==> io.address
-            let arriving = streamSource io.messages.arriving
-            let at = reg "arriving_at" 2
-            let answerTo = reg "arriving_reply" boardCellWidth
-            let jobReady = wireBit "job_ready"
-            registerStreamReady jobReady
-            let isRow = wireBit "arriving_row"
-            eq at 2UL ==> isRow
-            let takesBeat = wireBit "arriving_takes"
-            mux isRow jobReady (lit 1UL 1) ==> arriving.ready
-            (arriving.valid &&& mux isRow jobReady (lit 1UL 1)) ==> takesBeat
-
-            If takesBeat (fun () ->
-                ifElse
-                    [ arriving.payload[1], (fun () -> 0UL ==> at)
-                      bnot isRow, (fun () -> (at + 1UL) ==> at) ]
-
-                If (eq at 1UL) (fun () -> arriving.payload[0] ==> answerTo))
-
-            let cell = unsignedInt boardCellWidth
-
-            let jobs: Stream<Expr list> =
-                { payload = [ answerTo; arriving.payload[0] ]
-                  valid = arriving.valid &&& isRow
-                  ready = jobReady
-                  layout = layoutOfList [ "reply", cell; "cy", cell ] }
-                |> streamFifo "jobs" 16
-
-            let busy = [ for lane in 0 .. lanes - 1 -> regBit $"lane_%d{lane}_busy" ]
-            let finished = [ for lane in 0 .. lanes - 1 -> regBit $"lane_%d{lane}_done" ]
-            let replies = [ for lane in 0 .. lanes - 1 -> reg $"lane_%d{lane}_reply" boardCellWidth ]
-            let sums = [ for lane in 0 .. lanes - 1 -> reg $"lane_%d{lane}_sum" boardCellWidth ]
-            let index (lane: int) = lit (uint64 lane) laneBits
-            let anyFree, free = first [ for lane in 0 .. lanes - 1 -> bnot busy[lane], [ index lane ] ]
-            let freeLane = wire "free_lane" laneBits
-            free[0] ==> freeLane
-            let gives = wireBit "job_gives"
-            (jobs.valid &&& anyFree) ==> gives
-            gives ==> jobs.ready
-
-            let sending = regBit "send_busy"
-            let sendLast = regBit "send_last"
-            let sendLane = reg "send_lane" laneBits
-            let sendReply = reg "send_reply" boardCellWidth
-            let sendSum = reg "send_sum" boardCellWidth
-            let outReady = wireBit "leaving_ready"
-            registerStreamReady outReady
-            let anyDone, chosen = first [ for lane in 0 .. lanes - 1 -> finished[lane], [ index lane; replies[lane]; sums[lane] ] ]
-            let picks = wireBit "send_picks"
-            (anyDone &&& bnot sending) ==> picks
-            let clears = wireBit "send_clears"
-            (sending &&& sendLast &&& outReady) ==> clears
-
-            ifElse
-                [ picks,
-                  (fun () ->
-                      1UL ==> sending
-                      0UL ==> sendLast
-                      chosen[0] ==> sendLane
-                      chosen[1] ==> sendReply
-                      chosen[2] ==> sendSum)
-                  sending &&& outReady &&& bnot sendLast, (fun () -> 1UL ==> sendLast)
-                  clears, (fun () -> 0UL ==> sending) ]
-
-            let leaving: Stream<Expr list> =
-                { payload = [ mux sendLast sendSum sendReply; sendLast :> Expr ]
-                  valid = sending
-                  ready = outReady
-                  layout = messageLayout boardCellWidth }
-
-            leaving |> streamSink io.messages.leaving
-
-            for lane in 0 .. lanes - 1 do
-                let name = $"lane_%d{lane}"
-                let cy = reg $"{name}_cy" boardCellWidth
-                let cx = reg $"{name}_cx" boardCellWidth
-                let column = reg $"{name}_column" columnBits
-                let takes = wireBit $"{name}_takes"
-                (gives &&& eq freeLane (uint64 lane)) ==> takes
-                let running = wireBit $"{name}_running"
-                (busy[lane] &&& bnot finished[lane]) ==> running
-                let nextPoint = regBit $"{name}_next_point"
-                let point = iterating name picture.limit (running &&& bnot nextPoint) (takes ||| nextPoint) cx cy
-                let lastColumn = wireBit $"{name}_last_column"
-                eq column (uint64 (picture.columns - 1)) ==> lastColumn
-
-                ifElse
-                    [ takes,
-                      (fun () ->
-                          1UL ==> busy[lane]
-                          jobs.payload[0] ==> replies[lane]
-                          jobs.payload[1] ==> cy
-                          cellOf picture.left ==> cx
-                          0UL ==> column
-                          0UL ==> sums[lane]
-                          0UL ==> nextPoint)
-                      clears &&& eq sendLane (uint64 lane),
-                      (fun () ->
-                          0UL ==> busy[lane]
-                          0UL ==> finished[lane])
-                      nextPoint, (fun () -> 0UL ==> nextPoint)
-                      point.finished,
-                      (fun () ->
-                          (sums[lane] + point.count) ==> sums[lane]
-                          (cx + cellOf picture.step) ==> cx
-                          (column + 1UL) ==> column
-
-                          ifElse
-                              [ lastColumn, (fun () -> 1UL ==> finished[lane])
-                                otherwise, (fun () -> 1UL ==> nextPoint) ]) ])
-
-/// The most iterations the hardware units give a point: the Benchmarks
-/// Game's fifty.
-let hardwareLimit = 50
-
-/// What the hardware is built for on a design: the picture its row farm
-/// works out, how many lanes the farm has, and how many rows a thread
-/// keeps with it at once.
-type Hardware =
-    { picture: Picture
-      lanes: int
-      window: int }
-
-/// On the board: the Benchmarks Game's picture.
-let boardHardware = { picture = gamePicture; lanes = 64; window = 76 }
-
-/// In the simulator: the small picture at the hardware's limit, a few lanes.
-let smallHardware = { picture = { smallPicture with limit = hardwareLimit }; lanes = 4; window = 6 }
-
 type BoardPorts =
     { answer: StreamOutputPorts<Expr list>
       multiply: SocketPorts<Expr * Expr, Expr>
@@ -880,11 +606,7 @@ type BoardPorts =
       /// least busy.
       workers: Input
       /// The sieve's flags.
-      flags: ForthWindow
-      /// A point's escape count, worked out in hardware.
-      escape: SocketPorts<Expr * Expr, Expr>
-      /// The farm that works whole rows out in hardware.
-      rows: Input }
+      flags: ForthWindow }
 
 let private boardAnswer = [ "value", unsignedInt boardCellWidth ]
 
@@ -893,9 +615,7 @@ let private boardKind =
         { answer = k.streamOut "answer" boardAnswer
           multiply = k.socketFor "multiply" (boardMultiplierAs "multiply_fixed")
           workers = k.destination "workers"
-          flags = k.window "flags" (sieveSize + 1) (unsignedInt 1) ReadWrite
-          escape = k.socketFor "escape" (escapeUnit hardwareLimit)
-          rows = k.destination "rows" })
+          flags = k.window "flags" (sieveSize + 1) (unsignedInt 1) ReadWrite })
 
 /// The words that work a picture out, each named with `prefix`.
 let private pictureWords (prefix: string) (picture: Picture) =
@@ -982,14 +702,8 @@ let private gameBatch = 320
 /// Every benchmark in one program, each a word the host starts a thread
 /// at. Every thread ends when its work is done, so one run leaves the
 /// cores as it found them for the next.
-let boardEntriesOf (hardware: Hardware) : BoardEntry list =
-    [ { word = "hw-pixel"
-        what = $"mandelbrot %d{hardware.picture.columns}x%d{hardware.picture.rows}, %d{hardware.picture.limit} iterations, each point by a hardware unit, a thread a row placed"
-        expected = fun () -> pictureModel hardware.picture }
-      { word = "hw-rows"
-        what = $"mandelbrot %d{hardware.picture.columns}x%d{hardware.picture.rows}, %d{hardware.picture.limit} iterations, each row by the hardware farm of %d{hardware.lanes} lanes"
-        expected = fun () -> pictureModel hardware.picture }
-      { word = "fib-24"; what = "recursive fib 24, one thread"; expected = fun () -> fibOf 24 }
+let boardEntries: BoardEntry list =
+    [ { word = "fib-24"; what = "recursive fib 24, one thread"; expected = fun () -> fibOf 24 }
       { word = "fib-34"; what = "recursive fib 34, one thread"; expected = fun () -> fibOf 34 }
       { word = "fib-four"; what = "fib 21 on each of four threads, one core"; expected = fun () -> 4UL * fibOf 21 }
       { word = "fib-cores"
@@ -1048,10 +762,7 @@ let private ringsWords (name: string) (rings: int) (threads: int) (hops: int) =
   0 %d{rings} begin swap receive + swap 1 - dup 0= until drop answer out ;
 """
 
-let private boardSource (hardware: Hardware) =
-    let picture = hardware.picture
-    let pixelBatch = min 320 picture.rows
-
+let private boardSource =
     let collect (count: int) = $"0 %d{count} begin swap receive + swap 1 - dup 0= until drop answer out ;"
 
     String.concat
@@ -1120,44 +831,10 @@ let private boardSource (hardware: Hardware) =
           $"  %d{gameBatch} begin >r with self over workers spawn game-worker game-step + r> 1 - dup 0= until drop"
           $"  swap %d{gameBatch} begin >r receive + r> 1 - dup 0= until drop swap ;"
           $": mandel-game 0 game-top %d{gamePicture.rows / gameBatch} begin >r game-batch r> 1 - dup 0= until drop drop answer out ;"
-          // The hardware's picture, a point at a time through the socket: a
-          // row is a thread, as before, and its arithmetic is one word.
-          $"%d{picture.step} constant hw-step"
-          $"%d{picture.left} constant hw-left"
-          $"%d{picture.top} constant hw-top"
-          $"%d{picture.columns} constant hw-columns"
-          ": hw-row ( cy -- sum )"
-          "  0 hw-left hw-columns"
-          "  begin >r dup >r rot dup >r escape + r> swap r> hw-step + r> 1 - dup 0= until drop drop nip ;"
-          ": hw-worker ( parent cy -- ) hw-row swap with over over send 2drop ;"
-          ": hw-batch ( sum cy -- sum cy )"
-          $"  %d{pixelBatch} begin >r with self over workers spawn hw-worker hw-step + r> 1 - dup 0= until drop"
-          $"  swap %d{pixelBatch} begin >r receive + r> 1 - dup 0= until drop swap ;"
-          $": hw-pixel 0 hw-top %d{picture.rows / pixelBatch} begin >r hw-batch r> 1 - dup 0= until drop drop answer out ;"
-          // The same picture a row at a time by the farm: a row is asked
-          // for by message, and a new one each time a sum comes back.
-          ": ask ( sum cy -- sum cy ) with self over rows send hw-step + ;"
-          ": take ( sum cy -- sum cy ) swap receive + swap ;"
-          ": hw-rows"
-          "  0 hw-top"
-          $"  %d{hardware.window} begin >r ask r> 1 - dup 0= until drop"
-          $"  %d{picture.rows - hardware.window} begin >r take ask r> 1 - dup 0= until drop"
-          $"  %d{hardware.window} begin >r take r> 1 - dup 0= until drop"
-          "  drop answer out ;"
           ": main ;" ]
 
-let private boardProgram (hardware: Hardware) =
-    compileWith boardKind.kind (boardSource hardware) (boardEntriesOf hardware |> List.map (fun entry -> entry.word))
-
-/// A node for whoever starts the benchmarks: messages in from the parent,
-/// none taken.
-let private starterNode (nodeBits: int) =
-    defModule
-        "ForthBenchStarter"
-        (fun p -> (messagePorts p "network" boardCellWidth nodeBits, streamInputPortsAs p "send" (messageLayout boardCellWidth)))
-        (fun (network, send) ->
-            streamSource send |> streamSink network.leaving
-            lit 1UL 1 ==> (streamSource network.arriving).ready)
+let private boardProgram =
+    lazy (compileWith boardKind.kind boardSource (boardEntries |> List.map (fun entry -> entry.word)))
 
 /// What the host sets and reads.
 type BoardIo =
@@ -1175,9 +852,9 @@ type BoardIo =
 /// host: `start` starts a thread at `entry` on the first core, and the
 /// count runs from then until any core answers. One core is the same
 /// design small enough to simulate the long runs on.
-let boardDesignOf (cores: int) (hardware: Hardware) : BoardTop.Design =
+let boardDesignOf (cores: int) : BoardTop.Design =
     let build = boardBuild
-    let program = boardProgram hardware
+    let program = boardProgram.Value
 
     BoardTop.design
         (if cores = boardCores then "ForthBench" else $"ForthBench%d{cores}")
@@ -1191,44 +868,17 @@ let boardDesignOf (cores: int) (hardware: Hardware) : BoardTop.Design =
               fault = n.valueOut ("fault", unsignedInt 1)
               undelivered = n.valueOut ("undelivered", unsignedInt 1) })
         (fun io ->
-            let all = [ for at in 0 .. cores - 1 -> forthCore build boardKind program |> instanceNamed $"core_%d{at}" ]
-            let placing = Placer.placer boardCellWidth build.nodeBits cores build.slots |> instanceNamed "placing"
-            let starter, send = starterNode build.nodeBits |> instanceNamed "starter"
-            let farm = rowFarm build.nodeBits hardware.picture hardware.lanes |> instanceNamed "farm"
-            for at, (core, wired) in List.indexed (List.zip all placing.cores) do
-                core.address ==> wired
-                placing.address ==> core.ports.workers
-                core.reports |> Option.iter (fun reports -> placing.reports ==> reports)
-                serveSocket core.ports.multiply (Fu.inPlace (boardMultiplierAs $"multiply_fixed_%d{at}") >> connectAs Connection.Forward)
-                farm.address ==> core.ports.rows
+            let cluster =
+                Cluster.cluster build boardKind program cores (fun ports -> ports.answer) [] io.start (pad boardCellWidth io.entry)
 
-                match (escapeUnit hardwareLimit).law with
-                | Fu.Sequential law -> serveSocket core.ports.escape (law $"escape_%d{at}" [])
-                | Fu.Combinational _ -> failwith "the escape unit takes cycles"
+            for at, core in List.indexed cluster.cores do
+                cluster.workers ==> core.ports.workers
+                serveSocket core.ports.multiply (Fu.inPlace (boardMultiplierAs $"multiply_fixed_%d{at}") >> connectAs Connection.Forward)
 
                 // A set of flags a core, in a block of its own.
                 let flags = blockMem $"sieve_flags_%d{at}" (bitsToHold sieveSize) 1
                 serveWindow core.ports.flags (blockReadWindow $"sieve_flags_read_%d{at}" flags) (memWriteWindow flags)
 
-            let grid = messageGrid "grid" 4 1 (starter :: placing.messages :: farm.messages :: [ for core in all -> core.messages ])
-
-            // The start: two beats to the first core's thread creator.
-            let sending = reg "start_sending" 2
-            let beats = wireBit "start_beats"
-            bnot (eq sending 0UL) ==> beats
-            let packed = send.layout.pack send.payload
-            beats ==> send.valid
-            mux (eq sending 1UL) all[0].address (pad boardCellWidth io.entry) ==> packed[0]
-            eq sending 2UL ==> packed[1]
-
-            ifElse
-                [ io.start, (fun () -> 1UL ==> sending)
-                  beats &&& send.ready, (fun () -> mux (eq sending 2UL) (lit 0UL 2) (lit 2UL 2) ==> sending) ]
-
-            let answers = [ for core in all -> streamOfOutputPorts core.ports.answer ]
-            for answer in answers do lit 1UL 1 ==> answer.ready
-            let answered = wireBit "bench_answered"
-            (answers |> List.map (fun answer -> answer.valid) |> List.reduce (|||)) ==> answered
             let answering = wire "bench_answering" boardCellWidth
 
             let chosen =
@@ -1236,7 +886,7 @@ let boardDesignOf (cores: int) (hardware: Hardware) : BoardTop.Design =
                     (fun (answer: Stream<Expr list>) (otherwise: Expr) ->
                         let cell = (answer.layout.pack answer.payload)[0]
                         mux answer.valid cell otherwise)
-                    answers
+                    cluster.answers
                     (lit 0UL boardCellWidth)
 
             chosen ==> answering
@@ -1252,7 +902,7 @@ let boardDesignOf (cores: int) (hardware: Hardware) : BoardTop.Design =
                       1UL ==> running
                       0UL ==> finished
                       0UL ==> cycles)
-                  running &&& answered,
+                  running &&& cluster.answering,
                   (fun () ->
                       0UL ==> running
                       1UL ==> finished
@@ -1263,16 +913,16 @@ let boardDesignOf (cores: int) (hardware: Hardware) : BoardTop.Design =
             io.cyclesHigh (slice 63 32 cycles)
             io.answer answer
             io.finished finished
-            io.fault (all |> List.map (fun core -> core.fault) |> List.reduce (|||))
-            io.undelivered (all |> List.fold (fun any core -> any ||| core.undelivered) grid.undelivered))
+            io.fault cluster.fault
+            io.undelivered cluster.undelivered)
 
 /// The board the benchmarks are built for. Moving them is this line.
 let board = kv260
 
-let boardTop () : BoardTop.BoardTop = BoardTop.boardTop board viaRegisters (boardDesignOf boardCores boardHardware)
+let boardTop () : BoardTop.BoardTop = BoardTop.boardTop board viaRegisters (boardDesignOf boardCores)
 
 /// The same design with one core, for the simulator.
-let boardTopOfOne () : BoardTop.BoardTop = BoardTop.boardTop board viaRegisters (boardDesignOf 1 smallHardware)
+let boardTopOfOne () : BoardTop.BoardTop = BoardTop.boardTop board viaRegisters (boardDesignOf 1)
 
 /// What one benchmark measured where it ran.
 type BoardRun =
@@ -1285,8 +935,8 @@ type BoardRun =
 /// Run every benchmark whose word is in `only` (all of them when it is
 /// empty) through `client`: set where it starts, start it, wait until it
 /// has answered, read the count.
-let runThrough (client: AxiLiteClient) (top: BoardTop.BoardTop) (hardware: Hardware) (only: string list) (tries: int) (each: BoardRun -> unit) =
-    let program = boardProgram hardware
+let runThrough (client: AxiLiteClient) (top: BoardTop.BoardTop) (only: string list) (tries: int) (each: BoardRun -> unit) =
+    let program = boardProgram.Value
 
     let entry (name: string) =
         match top.registers |> List.tryFind (fst >> (=) name) with
@@ -1295,7 +945,7 @@ let runThrough (client: AxiLiteClient) (top: BoardTop.BoardTop) (hardware: Hardw
 
     let read (name: string) = client.read32 (entry name).offset
 
-    for benchmark in boardEntriesOf hardware do
+    for benchmark in boardEntries do
         if only.IsEmpty || List.contains benchmark.word only then
             let address = program.words |> List.find (fst >> (=) benchmark.word) |> snd
             client.write32 (entry "entry").offset (uint64 address)

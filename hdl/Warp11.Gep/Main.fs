@@ -1757,32 +1757,12 @@ let private clusterOpListVsMirror () : bool =
 /// The map is read here, never re-typed: offsets come from the same
 /// `gepClusterMap` value the slave is elaborated from, so a moved register
 /// moves the check with it.
-/// The seam's constants, as a host reads them: `NAME` to its number.
-let private seamConstants (t: BoardTop.BoardTop) =
-    BoardTop.seamLines t
-    |> List.choose (fun line ->
-        let line = line.Trim()
-
-        if line.StartsWith "pub const " then
-            match line.Substring(10).Split(':') with
-            | [| name; rest |] when rest.Contains "=" ->
-                let value = rest.Split('=').[1].Trim().TrimEnd(';').Trim()
-
-                match System.Int64.TryParse value with
-                | true, v -> Some(name.Trim(), v)
-                | _ when value.StartsWith "0x" -> Some(name.Trim(), System.Convert.ToInt64(value.Substring 2, 16))
-                | _ -> None
-            | _ -> None
-        else
-            None)
-    |> Map.ofList
-
 let private clusterAxiSeamParts (jitter: int option) : bool * bool =
     let config = Cluster.clusterConfig
     let shape = Cluster.clusterShape 1 false
     let t = ClusterAxi.clusterAxiWalk.Value
     let entry (name: string) = t.map.entries |> List.find (fun e -> e.name = name)
-    let seam = seamConstants t
+    let seam = BoardTop.seamConstants t
     let recordWords = Cluster.gepRecordWords
     let recordBytes = recordWords * 4
     let nCases = 16

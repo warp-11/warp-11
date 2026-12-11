@@ -19,6 +19,7 @@ let private check (name: string) (run: unit -> string option) : bool =
         with
         | ForthError message -> Some $"refused: {message}"
         | StackFault message -> Some $"stack fault: {message}"
+        | Kernels.KernelError(line, message) -> Some $"refused: line %d{line}: {message}"
         | Failure message -> Some $"failed: {message}"
 
     match outcome with
@@ -153,6 +154,12 @@ let private checks () =
           yield check label run
 
       for label, run in Benchmarks.recursionChecks do
+          yield check label run
+
+      for label, run in Mandelbrot.checks do
+          yield check label run
+
+      for label, run in KernelChecks.checks do
           yield check label run ]
 
 let private report () =
@@ -286,18 +293,84 @@ let main argv =
         0
     | "bench-sim" :: cores :: only ->
         let top = if cores = "1" then Benchmarks.boardTopOfOne () else Benchmarks.boardTop ()
-        let hardware = if cores = "1" then Benchmarks.smallHardware else Benchmarks.boardHardware
         let sim = Sim(top.top, checkAsserts = true)
         sim.Reset()
         printfn $"Warp 11 Forth: the board's benchmark design in the simulator, {cores} of its cores"
-        Benchmarks.runThrough (Warp11.SimAxi.client sim) top hardware only 100_000_000 (Benchmarks.printRun (float top.board.fabricHz))
+        Benchmarks.runThrough (Warp11.SimAxi.client sim) top only 100_000_000 (Benchmarks.printRun (float top.board.fabricHz))
         if sim.ViolationCount > 0 then printfn "the design's own claims failed"
         0
+    | "mandel-board" :: directory :: how when how.IsEmpty || how = [ "measured" ] ->
+        let out = Warp11.Build.write directory (Mandelbrot.topOf { Mandelbrot.boardShape with measured = not how.IsEmpty })
+
+        for file in out.files do
+            printfn $"wrote {file}"
+
+        printfn $"build with: {out.run}"
+        0
+    | [ "mandel-predict" ] ->
+        let shape = Mandelbrot.boardShape
+        let atBest = Mandelbrot.lapsOf shape.picture / int64 shape.lanes
+        printfn $"Warp 11 Forth: the Mandelbrot example, %d{shape.picture.columns}x%d{shape.picture.rows}: %d{atBest} cycles with %d{shape.lanes} lanes never idle, %.3f{float atBest / float Mandelbrot.board.fabricHz} s"
+        0
+    | [ "mandel-check"; file ] ->
+        let shape = Mandelbrot.boardShape
+        let bytes = System.IO.File.ReadAllBytes file
+        let expected = Mandelbrot.pictureCells shape.picture
+
+        if bytes.Length <> 4 * expected.Length then
+            printfn $"{file} holds %d{bytes.Length / 4} cells and the picture is %d{expected.Length}"
+            1
+        else
+            let cellAt (at: int) = System.BitConverter.ToUInt32(bytes, 4 * at)
+            let wrong = Seq.sum (seq { for at in 0 .. expected.Length - 1 -> if cellAt at = expected[at] then 0 else 1 })
+            let unstored = Seq.sum (seq { for at in 0 .. expected.Length - 1 -> if cellAt at = 0x5AA55AA5u then 1 else 0 })
+            let inside = expected |> Array.sumBy (fun bits -> int64 (System.Numerics.BitOperations.PopCount bits))
+            let atBest = Mandelbrot.lapsOf shape.picture / int64 shape.lanes
+            printfn $"Warp 11 Forth: the Mandelbrot picture a board stored, %d{shape.picture.columns}x%d{shape.picture.rows}"
+            printfn $"%d{expected.Length - wrong} of %d{expected.Length} cells as software has them; %d{unstored} never stored; %d{inside} points inside; %d{atBest} cycles with %d{shape.lanes} lanes never idle"
+            if wrong = 0 then 0 else 1
+    | [ "kernels" ] ->
+        KernelChecks.report KernelChecks.escapeSource |> List.iter (printfn "%s")
+        0
+    | [ "kernels"; file ] ->
+        try
+            KernelChecks.report (System.IO.File.ReadAllText file) |> List.iter (printfn "%s")
+            0
+        with Kernels.KernelError(line, message) ->
+            printfn $"line %d{line}: {message}"
+            1
+    | "mandel-sim" :: sizes ->
+        let measured = List.contains "measured" sizes
+        let sizes = sizes |> List.filter ((<>) "measured")
+        let small = { Mandelbrot.smallShape with measured = measured }
+
+        let shape =
+            match sizes |> List.map int with
+            | [ columns; rows; lanes; cores ] ->
+                { small with
+                    picture = { small.picture with columns = columns; rows = rows; step = int32 (3L * (1L <<< Benchmarks.boardFractionBits) / int64 columns) }
+                    lanes = lanes
+                    cores = cores }
+            | _ -> small
+
+        let limit = match System.Environment.GetEnvironmentVariable "MANDEL_LIMIT" with | null -> 50_000_000 | text -> int text
+        let run = Mandelbrot.runInSimulator shape limit
+        printfn $"Warp 11 Forth: the Mandelbrot example in the simulator, %d{shape.picture.columns}x%d{shape.picture.rows}, %d{shape.lanes} lanes, %d{shape.cores} cores"
+        printfn $"%d{run.cycles} cycles, %d{run.atBest} with the lanes never idle; %d{run.cells - run.wrong} of %d{run.cells} cells of the picture as software has them, %d{run.inside} points inside; fault %b{run.fault}; undelivered %b{run.undelivered}"
+
+        if measured then
+            let lanes = uint64 shape.lanes * run.cycles
+            let share (count: uint64) (among: uint64) = 100.0 * float count / float among
+            let shown = run.watch |> List.filter (fst >> (<>) "held") |> List.map (fun (what, count) -> $"{what} %.1f{share count lanes}%%") |> String.concat ", "
+            let held = run.watch |> List.find (fst >> (=) "held") |> snd
+            printfn $"of %d{lanes} lane-cycles: {shown}; a message leaving the farm was held for %.1f{share held run.cycles}%% of the cycles"
+
+        if run.wrong = 0 && not run.fault && not run.undelivered then 0 else 1
     | "bench-run" :: address :: only ->
         let top = Benchmarks.boardTop ()
         use link = Warp11.Host.Network.openForMap address Warp11.Host.Network.defaultPort top.map
         printfn $"Warp 11 Forth: the benchmarks on the {top.board.name} at {address}"
-        Benchmarks.runThrough link.Client top Benchmarks.boardHardware only 1_000_000 (Benchmarks.printRun (float top.board.fabricHz))
+        Benchmarks.runThrough link.Client top only 1_000_000 (Benchmarks.printRun (float top.board.fabricHz))
         0
     | [ "bench-mix" ] ->
         printfn "Warp 11 Forth: what the benchmarks' instructions are"

@@ -3891,3 +3891,80 @@ let regionServe (t: BoardTop) =
     match t.board.hostMemory with
     | Some m -> ddrServe t.top t.registers (seamLines t) m.arenaBytes (m.width / 8) "REGIONSERVE"
     | None -> failwith $"{t.name}: the region bridge serves a top with regions in the host's memory"
+
+/// The seam's numbers, as a host reads them: `NAME` to its number. What
+/// the seam states as text is not one, and is left out.
+let seamConstants (t: BoardTop) : Map<string, int64> =
+    seamLines t
+    |> List.choose (fun line ->
+        let line = line.Trim()
+
+        if line.StartsWith "pub const " then
+            match line.Substring(10).Split(':') with
+            | [| name; rest |] when rest.Contains "=" ->
+                let value = rest.Split('=').[1].Trim().TrimEnd(';').Trim()
+
+                match System.Int64.TryParse value with
+                | true, number -> Some(name.Trim(), number)
+                | _ when value.StartsWith "0x" -> Some(name.Trim(), System.Convert.ToInt64(value.Substring 2, 16))
+                | _ -> None
+            | _ -> None
+        else
+            None)
+    |> Map.ofList
+
+/// A top with regions in the host's memory, in the simulator, reached the
+/// way a host reaches it on a board: registers by name, and regions at the
+/// seam's offsets in a memory behind the top's AXI masters.
+type SimHost =
+    { sim: Sim
+      /// One cycle, the memory answering.
+      cycle: unit -> unit
+      memory: byte[]
+      /// A number of the seam, by its name there.
+      constant: string -> int
+      read: string -> uint64
+      write: string -> uint64 -> unit
+      /// Where record `at` of the region the seam calls `NAME` starts in
+      /// `memory`.
+      recordAt: string -> int -> int }
+
+/// `t` in the simulator with as much of the host's memory behind it as
+/// its regions reach, reset, and told where its regions are.
+let simHost (t: BoardTop) : SimHost =
+    let constants = seamConstants t
+
+    let constant (name: string) =
+        match constants.TryFind name with
+        | Some number -> int number
+        | None -> failwith $"'{t.name}': the seam has no {name}"
+
+    let offsetOf (name: string) =
+        match t.registers |> List.tryFind (fst >> (=) name) with
+        | Some(_, entry) -> entry.offset
+        | None -> failwith $"'{t.name}' has no register called '{name}'"
+
+    let suffix = "_REGION_OFFSET"
+
+    let reach =
+        [ for name, offset in Map.toList constants do
+              if name.EndsWith suffix then
+                  let region = name.Substring(0, name.Length - suffix.Length)
+                  int offset + constant $"{region}_RECORDS" * constant $"{region}_STRIDE_BYTES" ]
+        |> List.fold max 0
+
+    // The arena a page in: a zero base is a disarmed one.
+    let arena = 0x1000
+    let sim = Sim(t.top, checkAsserts = true)
+    let memory = SimAxiMemory(sim, arena + reach + 4096, axiMasterPrefixesOf t.top)
+    let client = Warp11.SimAxi.clientWith sim memory.Cycle
+    sim.Reset()
+    client.write32 (uint64 (constant "REGIONS_BASE_OFFSET")) (uint64 arena)
+
+    { sim = sim
+      cycle = memory.Cycle
+      memory = memory.Memory
+      constant = constant
+      read = fun name -> client.read32 (offsetOf name)
+      write = fun name value -> client.write32 (offsetOf name) value
+      recordAt = fun region at -> arena + constant $"{region}_REGION_OFFSET" + at * constant $"{region}_STRIDE_BYTES" }

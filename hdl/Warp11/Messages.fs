@@ -118,6 +118,110 @@ let messageMerge (name: string) (inputs: Stream<Expr list> list) : Stream<Expr l
           ready = outReady
           layout = first.layout }
 
+/// Messages of `fields` cells after their address, as a stream: a beat a
+/// message, its cells the beat's fields. A message that ends early is
+/// dropped.
+let messageCells (name: string) (cellWidth: int) (fields: string list) (arriving: Stream<Expr list>) : Stream<Expr list> =
+    let count = fields.Length
+    let at = reg $"{name}_at" (bitsToHold (count + 1))
+    let held = [ for field in List.take (count - 1) fields -> reg $"{name}_{field}" cellWidth ]
+    let ready = wireBit $"{name}_ready"
+    registerStreamReady ready
+    let whole = wireBit $"{name}_whole"
+    eq at (uint64 count) ==> whole
+    let takes = wireBit $"{name}_takes"
+    mux whole ready (lit 1UL 1) ==> arriving.ready
+    (arriving.valid &&& mux whole ready (lit 1UL 1)) ==> takes
+
+    If takes (fun () ->
+        ifElse
+            [ arriving.payload[1], (fun () -> 0UL ==> at)
+              bnot whole, (fun () -> (at + 1UL) ==> at) ]
+
+        for k, cell in List.indexed held do
+            If (eq at (uint64 (k + 1))) (fun () -> arriving.payload[0] ==> cell))
+
+    { payload = [ for cell in held -> cell :> Expr ] @ [ arriving.payload[0] ]
+      valid = arriving.valid &&& whole
+      ready = ready
+      layout = layoutOfList [ for field in fields -> field, unsignedInt cellWidth ] }
+
+/// A stream's beats as messages: a beat's first field is where it goes
+/// and the rest are its cells. A beat is taken whole and then sent, so
+/// what offers it is free to offer another the next cycle.
+let cellsMessage (name: string) (cellWidth: int) (beats: Stream<Expr list>) : Stream<Expr list> =
+    let last = beats.payload.Length - 1
+    let held = [ for at in 0..last -> reg $"{name}_cell_%d{at}" cellWidth ]
+    let holding = regBit $"{name}_holding"
+    let at = reg $"{name}_at" (bitsToHold (last + 1))
+    let ready = wireBit $"{name}_ready"
+    registerStreamReady ready
+    let ends = wireBit $"{name}_ends"
+    eq at (uint64 last) ==> ends
+    bnot holding ==> beats.ready
+
+    ifElse
+        [ beats.valid &&& bnot holding,
+          (fun () ->
+              1UL ==> holding
+              0UL ==> at
+
+              for cell, value in List.zip held beats.payload do
+                  value ==> cell)
+          holding &&& ready &&& ends, (fun () -> 0UL ==> holding)
+          holding &&& ready, (fun () -> (at + 1UL) ==> at) ]
+
+    { payload = [ selectIndexed at [ for cell in held -> cell :> Expr ]; ends :> Expr ]
+      valid = holding
+      ready = ready
+      layout = messageLayout cellWidth }
+
+/// A unit among the messages: the node's message ports, and its address as
+/// a destination, for whoever sends to it.
+type MessageNodePorts =
+    { messages: MessagePorts
+      address: Output }
+
+/// Declare a node's ports: `messages_*` and `address`.
+let messageNodePorts (p: Ports) (cellWidth: int) (nodeBits: int) : MessageNodePorts =
+    { messages = messagePorts p "messages" cellWidth nodeBits
+      address = p.outPort "address" cellWidth }
+
+/// Work serving a node's ports. A message's cells after its address are
+/// the `operands` in order, and a beat of `results` is a message: the
+/// first is where it goes and the rest are its cells. `work` is a unit as
+/// it is placed, one copy or a farm of them, with whatever puts its
+/// results in that order. Every operand and result is a cell wide. What
+/// it hands back is the messages leaving, for whoever wants to watch them.
+let messageServe (io: MessageNodePorts) (operands: Layout<'a>) (results: Layout<'r>) (work: Stream<'a> -> Stream<'r>) : Stream<Expr list> =
+    let cellWidth = io.messages.cellWidth
+
+    for what, fields in [ "operand", operands.fields; "result", results.fields ] do
+        if fields.IsEmpty then
+            failwith $"messageServe: a node with no {what}"
+
+        for field, format in fields do
+            if format.totalWidth <> cellWidth then
+                failwith $"messageServe: {what} '{field}' is %d{format.totalWidth} bits, and a cell is %d{cellWidth}"
+
+    messageAddress cellWidth io.messages.node (lit 0UL (cellWidth - io.messages.nodeBits)) ==> io.address
+
+    let leaving =
+        streamSource io.messages.arriving
+        |> messageCells "arriving" cellWidth (List.map fst operands.fields)
+        |> streamMapTo operands operands.unpack
+        |> work
+        |> streamMapTo (layoutOfList results.fields) results.pack
+        |> cellsMessage "leaving" cellWidth
+
+    leaving |> streamSink io.messages.leaving
+    leaving
+
+/// A unit as a node: `messageServe` over the unit's own operands and
+/// results, in a module of its own.
+let messageNode (name: string) (cellWidth: int) (nodeBits: int) (unit: Fu.Fu<'a, 'r>) (work: Stream<'a> -> Stream<'r>) : TypedModule<MessageNodePorts> =
+    defModule name (fun p -> messageNodePorts p cellWidth nodeBits) (fun io -> messageServe io unit.operands unit.results work |> ignore)
+
 /// What a way of connecting nodes hands back.
 type MessageNetwork =
     { /// A message was for a node that is not there, and was dropped. Stays

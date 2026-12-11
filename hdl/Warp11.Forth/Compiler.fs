@@ -337,8 +337,20 @@ let entryWord = "main"
 let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthProgram =
     let operations = externalOperations kind |> List.indexed
     let cellWidth = kind.cellWidth
+
+    let source, kernels =
+        try
+            Kernels.kernelsIn source
+        with Kernels.KernelError(line, message) ->
+            refuse line message
+
     let user = parse source
     let shipped = parse library
+
+    for kernel in kernels do
+        match (shipped.definitions @ user.definitions) |> List.tryFind (fun definition -> definition.name = Kernels.nameOf kernel) with
+        | Some definition -> refuse definition.line $"'{definition.name}' is a kernel and a word; one of them needs another name"
+        | None -> ()
 
     let definitions =
         (shipped.definitions @ user.definitions) |> List.fold (fun known definition -> Map.add definition.name definition known) Map.empty
@@ -792,7 +804,8 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
       returnDepth = spawnedDepths |> Seq.map snd |> Seq.fold max (max 1 entry.effect.returnPeak)
       words = [ for name in order -> name, starts[name] ]
       messageCells = longestMessage.Value
-      recursive = recursive.Value }
+      recursive = recursive.Value
+      kernels = kernels }
 
 /// Compile `source` for `kind`.
 let compile (kind: ForthKind) (source: string) : ForthProgram = compileWith kind source []

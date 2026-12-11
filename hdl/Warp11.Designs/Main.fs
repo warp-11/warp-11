@@ -22,6 +22,7 @@ let private diffDesignsAtDefault () =
       deepBufferedStream.def
       taggedDivide.def
       farmedDivide.def
+      ringCountdown.def
       pooledDivide.def
       add3
       dot2
@@ -119,6 +120,7 @@ let private diffDesignsAtDefault () =
       audioGainChannelInPlace.def
       multiplyWrapping.def
       messageGridToy.def
+      messageSumNode.def
       eachChannelUneven.def
       connectionWire.def
       connectionForward.def
@@ -1651,6 +1653,67 @@ let private boundaryDelivers () =
     List.length run > 60
     && run = [ for i in 1 .. List.length run -> uint64 i ]
 
+/// A ring lane's claim: a job's results leave in the order of its elements,
+/// whatever order the elements finish in, with and without stalls.
+let private ringGathersInOrder () =
+    let jobs = [ for reply, seed in [ 7UL, 0UL; 200UL, 9UL; 31UL, 15UL; 64UL, 4UL ] -> [ reply; seed ] ]
+
+    let expected =
+        [ for job in jobs do
+              for cell in 0..3 ->
+                  [ job[0]
+                    job[1]
+                    uint64 cell
+                    [ 0..3 ] |> List.sumBy (fun at -> (((job[1] + 5UL * uint64 (4 * cell + at)) &&& 15UL) &&& 3UL) <<< (2 * at)) ] ]
+
+    let unit = Ring.lane "ring_countdown" 8 ringCountdownLane
+
+    [ 0; 3; 7 ]
+    |> List.forall (fun stallEvery ->
+        let sim = Sim ringCountdown.def
+        sim.Reset()
+
+        let cells =
+            jobs
+            |> SimStream.streamThroughWith sim (SimStream.streamPins "in" unit.operands) (SimStream.streamPins "out" unit.results) stallEvery 2000
+            |> Seq.truncate expected.Length
+            |> List.ofSeq
+
+        cells = expected)
+
+/// A message node's claim: a message's cells after its address are the
+/// unit's operands in order, the answer goes where the first result says,
+/// and a message that ends early is dropped without disturbing the next,
+/// with and without stalls.
+let private nodeAnswersMessages () =
+    let address = 5UL <<< (messageCellWidth - messageNodeBits)
+    let asks = [ [ 9UL; 3UL; 4UL ]; [ 0x7001UL; 100UL; 250UL ]; [ 2UL ]; [ 0x1234UL; 0xFFFFUL; 2UL ]; [ 6UL; 1UL ]; [ 8UL; 20UL; 22UL ] ]
+
+    let beats (cells: uint64 list) =
+        [ for at, cell in List.indexed cells -> [ cell; (if at = cells.Length - 1 then 1UL else 0UL) ] ]
+
+    let expected =
+        [ for ask in asks do
+              if ask.Length = 3 then
+                  yield! beats [ ask[0]; (ask[1] + ask[2]) &&& 0xFFFFUL ] ]
+
+    let beat = messageLayout messageCellWidth
+
+    [ 0; 3; 7 ]
+    |> List.forall (fun stallEvery ->
+        let sim = Sim messageSumNode.def
+        sim.Reset()
+        sim.Poke("messages_node", 5UL)
+
+        let left =
+            asks
+            |> List.collect (fun ask -> beats (address :: ask))
+            |> SimStream.streamThroughWith sim (SimStream.streamPins "messages_arriving" beat) (SimStream.streamPins "messages_leaving" beat) stallEvery 2000
+            |> Seq.truncate expected.Length
+            |> List.ofSeq
+
+        left = expected && sim.Peek "address" = address)
+
 /// Both storages, one model. The LUTRAM form and the block form are different
 /// circuits, and this is the assertion that a caller cannot tell.
 let private fifoBuffers () =
@@ -2245,30 +2308,6 @@ let private burstsLandWhole () =
 
     landed = bursts.Length && not early && List.forall inMemory [ 0 .. bursts.Length - 1 ] && touched && sim.Peek "idle" = 1UL
 
-/// The seam's constants, as a host reads them: `NAME` to its number.
-let private seamConstants (t: BoardTop.BoardTop) =
-    BoardTop.seamLines t
-    |> List.choose (fun line ->
-        let line = line.Trim()
-
-        if line.StartsWith "pub const " then
-            match line.Substring(10).Split(':') with
-            | [| name; rest |] ->
-                let value = rest.Split('=').[1].Trim().TrimEnd(';').Trim()
-
-                // The seam's numbers: what it states as text — the app a
-                // host reaches it by — is not one.
-                if value.StartsWith "\"" then
-                    None
-                elif value.StartsWith "0x" then
-                    Some(name.Trim(), System.Convert.ToInt64(value.Substring 2, 16))
-                else
-                    Some(name.Trim(), int64 value)
-            | _ -> None
-        else
-            None)
-    |> Map.ofList
-
 /// What `RecordCopy`'s defining properties are checked against: a top, run
 /// against a memory whose channels stall at random, filled and read back
 /// through nothing but the seam's numbers.
@@ -2285,7 +2324,7 @@ type private CopyRun =
       copied: byte[] }
 
 let private runRecordCopy (t: BoardTop.BoardTop) (seed: int) : CopyRun =
-    let k = seamConstants t
+    let k = BoardTop.seamConstants t
     let sim = Sim(t.top)
     let arena = 0x1000
     let memory = SimAxiMemory(sim, (1 <<< 20) + arena, axiMasterPrefixesOf t.top, jitter = seed, bDelay = 6)
@@ -2416,7 +2455,7 @@ let private recordCopyRuns () =
 /// it — and the answers are played words. Every place and field from the
 /// seam; the regions are this host's own byte arrays.
 let private recordCopyOverLinkOf (t: BoardTop.BoardTop) : bool =
-    let k = seamConstants t
+    let k = BoardTop.seamConstants t
     let sim = Sim(t.top)
 
     // A chip behind the SDRAM's pins, where the top drives one.
@@ -3054,6 +3093,8 @@ let private mainDemo () =
     printfn $"constant division divides:    %b{divisionDivides ()}"
     printfn $"dividers ignore stalls:       %b{dividersAreStallIndependent ()}"
     printfn $"fifo buffers in order:        %b{fifoBuffers ()}"
+    printfn $"ring lane gathers in order:   %b{ringGathersInOrder ()}"
+    printfn $"node answers messages:        %b{nodeAnswersMessages ()}"
     printfn $"boundary delivers in order:   %b{boundaryDelivers ()}"
     printfn $"fifo storage is invisible:    %b{fifoStorageIsInvisible ()}"
     printfn $"carried read pairs up:        %b{carriedReadPairsUp ()}"

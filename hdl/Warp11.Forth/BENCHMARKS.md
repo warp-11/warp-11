@@ -426,10 +426,11 @@ cells are times and can be set side by side; less is better. "For 16
 runs" is that many copies of the workload at once, one a thread. An empty
 cell is a figure nobody published or that was not found.
 
-| system | language | hardware | date | `fib 34`, recursive | BYTE sieve, 10 passes | thread ring, 503 threads, 50 million hops | 16 rings of 16 threads, 3 million hops each | Mandelbrot, 16,000 square, 50 iterations |
+| system | language | hardware | date | `fib 34`, recursive | BYTE sieve, 10 passes | thread ring, 503 threads, 50 million hops | 16 rings of 16 threads, 3 million hops each | Mandelbrot, 16,000 square, 50 iterations (ours: counts summed, no picture stored) (ours: counts summed, no picture stored) |
 |---|---|---|---|---|---|---|---|---|
 | **Warp 11 Forth, one thread** | Forth | one soft core on the KV260, 100 MHz | 2026-12-09 | **1.66 s** | **0.049 s** |  |  |  |
 | **Warp 11 Forth, 16 threads, one a core** | Forth | 16 soft cores on the KV260, 100 MHz | 2026-12-09 | **1.66 s for 16 runs** | **0.049 s for 16 runs** | **13.5 s** | **0.69 s** | **234.2 s** |
+| **Warp 11 Forth with 104 ring lanes, the picture stored** | Forth and hardware | 16 soft cores and the lanes on the KV260, 100 MHz | 2026-12-10 |  |  |  |  | **1.11 s, the picture in the host's memory** |
 | **Warp 11 Forth, rows by a hardware farm of 64 lanes** | Forth and hardware | 16 soft cores and the farm on the KV260, 100 MHz | 2026-12-10 |  |  |  |  | **2.04 s** |
 | **Warp 11 Forth, points by a hardware unit a core** | Forth and hardware | 16 soft cores, a unit each, on the KV260, 100 MHz | 2026-12-10 |  |  |  |  | **9.46 s** |
 | **Warp 11 Forth, 64 threads, four a core** | Forth | 16 soft cores on the KV260, 100 MHz | 2026-12-09 | **6.64 s for 64 runs** |  |  |  |  |
@@ -475,6 +476,16 @@ time column has no unit and seconds is assumed.
   answer is the same 256 million points to the bit each way. The picture here is worked out in
   32-bit fixed point and the Benchmarks Game's in floating point, so a few
   points may differ; the comparison is of time.
+- **Mandelbrot with its picture stored: 1.11 s**, against 0.89 s for four
+  desktop cores. This is the first row of ours that does the published
+  work: every one of the 256 million points is a bit in the host's memory,
+  and the stored picture is software's, cell for cell. The lanes alone
+  would take 0.62 s; the rest is the messages and the stores.
+- **The Mandelbrot column is not yet the published benchmark.** Every Warp
+  11 row there adds the escape counts up and reports one number; no
+  picture is stored. The Benchmarks Game's program writes the picture, a
+  bit a point. The desktop rows do that work and ours do not, so the
+  column flatters ours until a run stores its picture.
 - The Erlang program is `reference/threadring.erl`, written here to be
   the same problem: a count passed round and made one lower each hop, the
   holder saying so when it runs out.
@@ -484,3 +495,40 @@ time column has no unit and seconds is assumed.
 - The board ran at 100 MHz. The build reached 127 MHz, which was not run.
 - The "before" row is the same benchmarks on the build of earlier the same
   day, a thread giving up the core after every instruction.
+
+## 2026-12-10: Mandelbrot as its own example, the picture stored
+
+The farm and the per-point units are out of the benchmark build. The
+Mandelbrot with hardware is an example of its own (`Mandelbrot.fs`), and it
+stores its picture.
+
+- **A lane is a ring**: the arithmetic cut by three registers and joined
+  end to start, three points of a row going round, an iteration a lap, the
+  multipliers at work every cycle. A finished point sets its bit and the
+  next column takes its place.
+- **Forth stores the picture.** A lane sends each cell of 32 points back as
+  a message, `[who; which cell; bits]`; a thread a row stores it with
+  `picture!`, a window onto a region in the host's memory.
+- 104 lanes, 16 cores of 32 threads, 128 rows at work at once.
+
+Placed and routed at 100 MHz asked: **123.7 MHz reached** (WNS +1.914 ns),
+87,055 LUTs (74%), 104 block RAM tiles, **1,248 of 1,248 DSPs**.
+
+| Mandelbrot 16,000 square, 50 iterations, the picture stored | cycles | time at 100 MHz |
+|---|---|---|
+| run 1 | 110,922,256 | 1.109 s |
+| run 2 | 111,053,653 | 1.111 s |
+| run 3 | 110,977,503 | 1.110 s |
+| the lanes never idle (worked out) | 61,562,696 | 0.616 s |
+
+All 8,000,000 cells of the picture read back from the board's memory are
+software's; the cells were marked beforehand and none was left unstored;
+two runs' pictures are the same file. No fault, nothing undelivered.
+
+- **The lanes work a little over half the time.** In the simulator, at
+  1,024 columns on 8 lanes, the same design ran at 96% of the lanes' best.
+  The board's picture has 8 million messages leaving the farm through one
+  port and 8 million stores through one writer, and those are where the
+  other half goes. Not measured apart yet.
+- Not done: four cells a message and a store (a quarter of both), the
+  lanes on a faster clock of their own, the run at the clock reached.

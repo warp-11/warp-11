@@ -68,6 +68,7 @@
         <Compile Include="Diff.fs"/>
         <Compile Include="Stdlib.fs"/>
         <Compile Include="Fu.fs"/>
+        <Compile Include="Ring.fs"/>
         <Compile Include="Uart.fs"/>
         <Compile Include="SerialRegMap.fs"/>
         <Compile Include="SimUart.fs"/>

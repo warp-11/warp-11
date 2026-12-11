@@ -255,4 +255,6 @@ type ForthProgram =
       /// program really goes is the program's own affair, and a thread that
       /// outgrows the stacks its core was built with is stopped by the
       /// core's fault.
-      recursive: bool }
+      recursive: bool
+      /// The kernels written in the program, for the arrays that run them.
+      kernels: Kernels.Kernel list }

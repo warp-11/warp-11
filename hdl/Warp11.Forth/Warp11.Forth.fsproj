@@ -8,12 +8,14 @@
 
     <ItemGroup>
         <Compile Include="Instructions.fs"/>
+        <Compile Include="Kernels.fs"/>
         <Compile Include="Ports.fs"/>
         <Compile Include="Twin.fs"/>
         <Compile Include="Compiler.fs"/>
         <Compile Include="Bench.fs"/>
         <Compile Include="Layer.fs"/>
         <Compile Include="Placer.fs"/>
+        <Compile Include="Cluster.fs"/>
         <Compile Include="Repl.fs"/>
         <Compile Include="OnBoard.fs"/>
         <Compile Include="LayerBench.fs"/>
@@ -22,6 +24,8 @@
         <Compile Include="LayerChecks.fs"/>
         <Compile Include="Load.fs"/>
         <Compile Include="Benchmarks.fs"/>
+        <Compile Include="Mandelbrot.fs"/>
+        <Compile Include="KernelChecks.fs"/>
         <Compile Include="Main.fs"/>
     </ItemGroup>
 
