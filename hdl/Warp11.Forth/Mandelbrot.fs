@@ -222,7 +222,7 @@ let private kindOf (shape: Shape) =
     forthKind
         "ForthMandelbrot"
         cellWidth
-        { data = 63; returns = 63; mailbox = 7; message = 4; outgoing = 128; incoming = 256 }
+        { data = 63; returns = 63; mailbox = 7; message = 4; outgoing = 128; incoming = 2 }
         (fun k ->
             { answer = k.streamOut "answer" [ "value", cell ]
               workers = k.destination "workers"

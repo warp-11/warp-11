@@ -25,6 +25,7 @@
         <Compile Include="Load.fs"/>
         <Compile Include="Benchmarks.fs"/>
         <Compile Include="Mandelbrot.fs"/>
+        <Compile Include="Traffic.fs"/>
         <Compile Include="KernelChecks.fs"/>
         <Compile Include="Main.fs"/>
     </ItemGroup>

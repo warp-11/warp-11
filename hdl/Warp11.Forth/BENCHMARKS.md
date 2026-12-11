@@ -19,6 +19,108 @@ Synthesis shares logic between parts, so the split is a guide; the totals
 are the measurement. LUTs in the split are counted before two small ones
 are packed into one, which is why they add up to more than the total.
 
+## Cells land in the pool, messages are filed after (2026-12-11)
+
+An arriving cell is written to a free cell of the pool at once and linked
+after the one before; a whole message waits as a record and is joined to
+its thread's mailbox with one link (`Layer.fs`, *Receiving*). Before is
+the pool as first built, the tables of the next section.
+
+| | before | after |
+|---|---|---|
+| Flood, 16 threads, cycles a message | 14.3 | 13.4 |
+| Flood, 1 thread | 19.9 | 19.8 |
+| Bursts, limit 7, cycles the source waited | 15,680 | 12,120 |
+| Bursts, limit 30 or 62, records 2 | 4,160 | 0 |
+| Neighbour, the fourth slow, limit 7 / 62 / 126 | 75.9 / 75.7 / 74.9 | 75.3 / 74.7 / 59.3 |
+| Crossing, the first slow, limit 7 / 126 | 101.9 / 75.0 | 101.1 / 73.9 |
+| Thread ring, 16 threads, 1,000 hops, one core, cycles | 23,736 | 22,721 |
+| Mandelbrot 1024×96, 32 lanes on 2 cores, 8 storers a core | 30,678 | 25,373 |
+| Mandelbrot 1024×96, 8 lanes on 4 cores | 60,998 | 60,446 |
+| The fixed-point benchmark core, LUTs / flip-flops / block RAMs | 910 / 472 / 12 | 1,074 / 583 / 13 |
+
+The 416 checks hold and print the same figures. A burst no longer makes
+its sender wait once a thread may hold it. A flood is hardly faster: a
+`receive` is still an event of the one mailbox machine for each cell,
+and that is now what a core's rate is. The core is 164 LUTs larger than
+the pool as first built, 262 larger than the fixed queues.
+
+## Messages under load, in the simulator (2026-12-11)
+
+`-- bench-messages [name]`, 43 seconds for all four (`Traffic.fs`). A
+source is a hardware node that sends three-beat messages to the threads
+that tell it their names, faster than a thread could. 32 slots a core,
+pool 256, mailbox limit 7 and incoming queue 2 unless a column says.
+
+**Flood**: one source to the threads of one core.
+
+| threads | cycles a message | intake at work | intake stopped | source waiting |
+|---|---|---|---|---|
+| 1 | 19.9 | 60% | 25% | 85% |
+| 2 | 17.4 | 74% | 8% | 83% |
+| 4 | 14.4 | 79% | 0% | 79% |
+| 8 | 14.3 | 79% | 0% | 79% |
+| 16 | 14.3 | 79% | 0% | 79% |
+
+**Neighbour**: three quick threads, and a fourth on the same core with a
+source of its own.
+
+| the fourth | a thread's limit | cycles a message, the three | intake stopped | most cells held |
+|---|---|---|---|---|
+| quick too | 7 | 19.4 | 5% | 11 |
+| spins 50 | 7 | 75.9 | 75% | 25 |
+| spins 50 | 62 | 75.7 | 74% | 204 |
+| spins 50 | 126 | 74.9 | 73% | 256 |
+
+**Bursts**: sixteen messages at a time to one thread, with half as long
+again to take them as it needs.
+
+| a thread's limit | incoming | cycles the source waited | over the time unheld | most cells held |
+|---|---|---|---|---|
+| 7 | 2 | 15,680 | 38.4% | 7 |
+| 7 | 64 | 0 | 0.0% | 7 |
+| 30 | 2 | 4,160 | 10.4% | 24 |
+| 30 | 64 | 0 | 0.0% | 24 |
+| 62 | 2 | 4,160 | 10.6% | 24 |
+| 62 | 64 | 0 | 0.0% | 24 |
+
+**Crossing**: a source to a quick thread on the last of five cores,
+sharing three links of the grid with a source to a thread on the first.
+
+| the thread on the first | a thread's limit | cycles a message, to the last | its source waiting | first core's intake stopped |
+|---|---|---|---|---|
+| quick too | 7 | 20.1 | 84% | 8% |
+| spins 50 | 7 | 101.9 | 97% | 82% |
+| spins 50 | 126 | 75.0 | 93% | 63% |
+
+What to read from it:
+
+- **A core takes a message every 14.3 cycles at best**, however many
+  threads share the work; its intake is at work 79% of the time and is
+  never stopped. One thread alone takes one every 19.9.
+- **A thread that stays slow costs its neighbours four times over, at any
+  limit.** The pool lets it fall further behind before the intake stops;
+  it does not stop it falling.
+- **The arriving queue is what takes a burst.** With 64 cells the source
+  never waits; a larger limit alone leaves it waiting.
+- **A slow thread on one core slows messages to another core five times**
+  where they share links: a message holds its way from first beat to last.
+
+## Area: the mailboxes as a shared pool (2026-12-11)
+
+The fixed queue a thread became chains through one pool (`mailPool`, eight
+cells a slot unless stated). The fixed-point benchmark core, 32 slots,
+pool 256, synthesised out of context before and after:
+
+| | LUTs | flip-flops | block RAMs | slack at 3 ns |
+|---|---|---|---|---|
+| A fixed queue a thread | 812 | 427 | 11 | -2.160 |
+| A shared pool | 910 | 472 | 12 | -1.876 |
+
+98 LUTs, 45 flip-flops and one block more: the links, the chain of cells
+given back, and wider pointers. Every check and the Mandelbrot simulator
+runs take the same cycles as before. The table below predates it.
+
 ## Area: one core, by part (2026-12-09)
 
 64 threads, 16-bit cells, every memory in block RAM, stacks 15 deep,

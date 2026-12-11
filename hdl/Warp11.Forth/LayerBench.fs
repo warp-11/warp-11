@@ -91,6 +91,8 @@ type LayerRun =
       ended: int
       /// Threads alive at the end.
       alive: int
+      /// Cells of the mailboxes' pool in use at the end.
+      mailCellsHeld: int
       divergence: string option }
 
 type private Held = { result: uint64; wait: int }
@@ -297,6 +299,10 @@ let runLayer
               undelivered = up "undelivered"
               ended = endedCount
               alive = threads.Count
+              mailCellsHeld =
+                match sim.TryWidth "mail_pool_fresh" with
+                | Some _ -> int (sim.Peek "mail_pool_fresh") - int (sim.Peek "mail_pool_free_count")
+                | None -> 0
               divergence =
                 divergence
                 |> Option.orElse violation

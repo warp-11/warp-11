@@ -22,9 +22,8 @@ type StackDepths =
       message: int
       /// The most beats of finished messages that wait to leave the core.
       outgoing: int
-      /// The most beats of arriving messages the core holds ahead of its
-      /// mailboxes, so a message leaves the network as fast as it arrives
-      /// and does not hold its way while a thread is slow to receive.
+      /// The most messages that have arrived whole, their cells already in
+      /// the mailboxes' pool, and wait to be joined to a thread's mailbox.
       incoming: int }
 
 /// A port as the layer sees it, whatever its pins are typed as.
@@ -191,6 +190,10 @@ type ForthBuild =
       ring: MemoryStorage
       /// The mailboxes, their pointers and the slots' generation counts.
       mailboxes: MemoryStorage
+      /// Cells of messages that wait on the whole core, for all its
+      /// threads together: the pool every mailbox is drawn from. A kind's
+      /// `mailbox` depth is the most of it one thread may hold.
+      mailPool: int
       /// Bits of a name that say the node.
       nodeBits: int
       /// Bits of a name that count how often its slot has been reused.
@@ -224,6 +227,7 @@ type ForthBuild =
           code = InBlock
           ring = InBlock
           mailboxes = InBlock
+          mailPool = 8 * slots
           nodeBits = 4
           generationBits = 4
           reports = 0
@@ -292,10 +296,12 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
     let dataBits = bitsToHold (kind.depths.data + 1)
     let returnBits = bitsToHold (kind.depths.returns + 1)
     let generationBits = build.generationBits
-    let mailBits = bitsToHold (kind.depths.mailbox + 1)
     let recordWidth = addressWidth + cellWidth + dataBits + returnBits + 1 + generationBits
     let operations = externalOperations kind.kind
     let names = build.names cellWidth
+
+    if build.mailPool < kind.depths.mailbox then
+        failwith $"core kind '{name}': a thread may hold %d{kind.depths.mailbox} cells of messages and the core's pool is %d{build.mailPool}"
 
     if generationBits < 1 || build.nodeBits < 1 then
         failwith $"core kind '{name}': a name has one bit of generation count and one of node at least"
@@ -366,8 +372,12 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let answers = memoryOf build.answers "answers" slotBits answerWidth
             let ring = memoryOf build.ring "ring" slotBits slotBits
             let freeRing = memoryOf build.ring "free_ring" slotBits slotBits
-            let mailbox = memoryOf build.mailboxes "mailbox" (slotBits + mailBits) (cellWidth + 1)
-            let pointersWidth = 2 * mailBits + 1
+            let poolBits = bitsToHold build.mailPool
+            let poolCountBits = bitsToHold (build.mailPool + 1)
+            let mailbox = memoryOf build.mailboxes "mailbox" poolBits (cellWidth + 1)
+            let mailLinks = memoryOf build.mailboxes "mail_links" poolBits poolBits
+            let mailFree = memoryOf build.mailboxes "mail_free" poolBits poolBits
+            let pointersWidth = 2 * poolBits + poolCountBits + 1
             let mailPointers = memoryOf build.mailboxes "mail_pointers" slotBits pointersWidth
             let generations = memoryOf build.mailboxes "generations" slotBits (generationBits + 1)
 
@@ -438,7 +448,9 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   ready = localReady
                   layout = messageLayout cellWidth }
 
-            let arriving = streamSource io.messages.arriving |> streamFifo "arrive_queue" kind.depths.incoming
+            // Two beats between the network and the core: what keeps the
+            // network's wires from running on into the pool's.
+            let arriving = streamSource io.messages.arriving |> streamFifo "arrive_queue" 2
             let debugStart: Stream<Expr list> option =
                 if build.debug then
                     let ready = wireBit "debug_start_ready"
@@ -454,7 +466,6 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let accepted = messageMerge "inbox" ([ arriving; localMessages ] @ Option.toList debugStart)
             let acceptInside = regBit "accept_inside"
-            let acceptState = reg "accept_state" 2
             let beatValid = wireBit "accept_valid"
             (accepted.valid &&& acceptInside) ==> beatValid
             let beatDestination = reg "accept_destination" cellWidth
@@ -491,7 +502,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let mailSlot = reg "mail_slot" slotBits
             let mailCell = reg "mail_cell" (cellWidth + 1)
             let mailIdle = wireBit "mail_idle"
-            eq mailState 0UL ==> mailIdle
+            let mailReclaiming = wireBit "mail_reclaiming"
+            (eq mailState 0UL &&& bnot mailReclaiming) ==> mailIdle
             let mailLooks = wireBit "mail_looks"
             eq mailState 1UL ==> mailLooks
             let mailStalled = regBit "mail_stalled"
@@ -503,7 +515,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let buildSlot = reg "build_slot" slotBits
             let buildWait = reg "build_wait" 2
             let buildWanted = wireBit "build_wanted"
-            (beatValid &&& eq acceptState 0UL &&& bnot elsewhere &&& toCreator) ==> buildWanted
+            (beatValid &&& bnot elsewhere &&& toCreator) ==> buildWanted
             let buildTake = wireBit "build_take"
 
             let reportsRoomy = wireBit "reports_roomy"
@@ -955,6 +967,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             (would &&& leavesThread &&& reportsFull) ==> endWaits
             (would &&& bnot endWaits) ==> runs
             let acceptDrops = wireBit "accept_dropped"
+            let droppedFor = wire "accept_dropped_for" cellWidth
             let reportStarted = wireBit "report_started"
             let reportFaulted = wireBit "report_faulted"
             let reportName = wire "report_name" cellWidth
@@ -981,7 +994,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                     ==> code
 
                     let about = wire "report_about" cellWidth
-                    mux event reportName beatDestination ==> about
+                    mux event reportName droppedFor ==> about
                     let detail = wire "report_detail" cellWidth
                     mux reportFaulted (pad cellWidth pc) (lit 0UL cellWidth) ==> detail
                     let pushing = wireBit "report_pushing"
@@ -1284,57 +1297,233 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let landed = wireBit "send_landed"
                   yield lit 0UL 1, lit 0UL 1, landed, claimant, noAnswer, Some((named (indexOf SendTo) &&& bnot claimed) ||| (isCell &&& mine))
 
-                  // Receiving: the mailboxes hand the cell over as an
-                  // answer, its last mark above it.
+                  // Receiving. A core's mailboxes are chains of cells in one
+                  // pool. A cell that arrives for a thread is written to a
+                  // free cell of the pool at once and linked after the one
+                  // before it, so a message leaves the network a beat a
+                  // cycle; whole, it waits as a record to be filed, and
+                  // filing joins it to its thread's chain with one link. A
+                  // `receive` hands a cell over as an answer, its last mark
+                  // above it, and gives the cell back.
                   let parks = wireBit "receive_parks"
                   let resetting = wireBit "mail_resetting"
                   buildFirst ==> resetting
-                  (receiveAsks &&& mailIdle &&& bnot resetting) ==> parks
                   let landed = wireBit "receive_landed"
-                  let delivering = wireBit "mail_delivering"
-                  (eq acceptState 2UL &&& bnot mailStalled &&& mailIdle &&& bnot resetting &&& bnot receiveAsks) ==> delivering
+                  let one = lit 1UL 1
+                  let none = lit 0UL 1
+
+                  // Free cells: those never used, counted out, and those
+                  // given back, in a ring read one ahead.
+                  let poolFresh = reg "mail_pool_fresh" poolCountBits
+                  let ringHead = reg "mail_free_head" poolBits
+                  let ringTail = reg "mail_free_tail" poolBits
+                  let ringCount = reg "mail_pool_free_count" poolCountBits
+                  let fetched = regBit "mail_free_fetched"
+                  let freshLeft = wireBit "mail_pool_fresh_left"
+                  bnot (eq poolFresh (uint64 build.mailPool)) ==> freshLeft
+                  let pops = wireBit "mail_free_pops"
+                  let pushes = wireBit "mail_free_pushes"
+                  let pushed = wire "mail_free_pushed" poolBits
+                  let ringAt = wire "mail_free_at" poolBits
+                  mux pops (ringHead + 1UL) ringHead ==> ringAt
+                  let ringRead = readOf build.mailboxes mailFree "mail_free_read" poolBits ringAt
+                  memWrite mailFree ringTail pushed pushes
+                  If pushes (fun () -> (ringTail + 1UL) ==> ringTail)
+                  If pops (fun () -> (ringHead + 1UL) ==> ringHead)
+
+                  ifElse
+                      [ pushes &&& bnot pops, (fun () -> (ringCount + 1UL) ==> ringCount)
+                        pops &&& bnot pushes, (fun () -> (ringCount - 1UL) ==> ringCount) ]
+
+                  ifElse
+                      [ pops, (fun () -> bnot (lt ringCount (lit 2UL poolCountBits)) ==> fetched)
+                        bnot fetched, (fun () -> bnot (eq ringCount 0UL) ==> fetched) ]
+
+                  let cellReady = wireBit "mail_cell_ready"
+                  (freshLeft ||| fetched) ==> cellReady
+                  let taken = wire "mail_pool_taken" poolBits
+                  mux freshLeft (slice (poolBits - 1) 0 poolFresh) ringRead ==> taken
+
+                  // Landing: a cell a cycle into the pool, and a record of
+                  // the message when its last cell is in.
+                  let landHead = reg "land_head" poolBits
+                  let landTail = reg "land_tail" poolBits
+                  let landCount = reg "land_count" poolCountBits
+                  let landsFirst = wireBit "land_first"
+                  eq landCount 0UL ==> landsFirst
+                  let recordReady = wireBit "land_record_ready"
+                  registerStreamReady recordReady
+                  let landTakes = wireBit "land_takes"
+
+                  (beatValid &&& bnot elsewhere &&& bnot toCreator &&& cellReady &&& (bnot beatLast ||| recordReady))
+                  ==> landTakes
+
+                  let landLinks = wireBit "land_links"
+                  (landTakes &&& bnot landsFirst) ==> landLinks
+                  (landTakes &&& bnot freshLeft) ==> pops
+                  If (landTakes &&& freshLeft) (fun () -> (poolFresh + 1UL) ==> poolFresh)
+                  memWrite mailbox taken (cat beatLast beatCell) landTakes
+
+                  If landTakes (fun () ->
+                      taken ==> landTail
+                      If landsFirst (fun () -> taken ==> landHead)
+                      mux beatLast (lit 0UL poolCountBits) (landCount + 1UL) ==> landCount)
+
+                  let landing: Stream<Expr list> =
+                      { payload = [ beatDestination :> Expr; mux landsFirst taken landHead; taken :> Expr; landCount + 1UL ]
+                        valid = landTakes &&& beatLast
+                        ready = recordReady
+                        layout =
+                          layoutOfList
+                              [ "destination", unsignedInt cellWidth
+                                "head", unsignedInt poolBits
+                                "tail", unsignedInt poolBits
+                                "count", unsignedInt poolCountBits ] }
+
+                  let unfiled = landing |> streamFifo "unfiled" kind.depths.incoming
+                  let recordFor = wire "file_for" cellWidth
+                  unfiled.payload[0] ==> recordFor
+                  let recordHead = wire "file_head" poolBits
+                  unfiled.payload[1] ==> recordHead
+                  let recordTail = wire "file_tail" poolBits
+                  unfiled.payload[2] ==> recordTail
+                  let recordCount = wire "file_count" poolCountBits
+                  unfiled.payload[3] ==> recordCount
+                  let recordSlot = wire "file_slot" slotBits
+                  slice (generationBits + slotBits - 1) generationBits recordFor ==> recordSlot
+                  let recordGeneration = wire "file_generation" generationBits
+                  slice (generationBits - 1) 0 recordFor ==> recordGeneration
+
+                  // A message waiting to be filed: its thread's generation
+                  // count is read and compared.
+                  let alive = readOf build.mailboxes generations "generation_read" (generationBits + 1) recordSlot
+                  let aliveGeneration = wire "accept_alive_generation" generationBits
+                  slice (generationBits - 1) 0 alive ==> aliveGeneration
+                  let aliveBit = wireBit "accept_alive"
+                  slice generationBits generationBits alive ==> aliveBit
+                  let known = wireBit "accept_known"
+                  (aliveBit &&& eq aliveGeneration recordGeneration) ==> known
+
+                  // The mailbox machine's events: a slot made new, a thread
+                  // asking, a message to file.
+                  (receiveAsks &&& mailIdle &&& bnot resetting) ==> parks
+                  let filing = wireBit "mail_files"
+                  (unfiled.valid &&& mailIdle &&& bnot resetting &&& bnot receiveAsks &&& bnot mailStalled) ==> filing
                   let pointersAt = wire "mail_pointers_at" slotBits
-                  mux resetting buildInto (mux parks slot3 toSlot) ==> pointersAt
+                  mux mailLooks mailSlot (mux resetting buildInto (mux parks slot3 recordSlot)) ==> pointersAt
                   let pointers = readOf build.mailboxes mailPointers "mail_pointers_read" pointersWidth pointersAt
-                  let mailHead = wire "mail_head" mailBits
-                  slice (mailBits - 1) 0 pointers ==> mailHead
-                  let mailTail = wire "mail_tail" mailBits
-                  slice (2 * mailBits - 1) mailBits pointers ==> mailTail
+                  let mailHead = wire "mail_head" poolBits
+                  slice (poolBits - 1) 0 pointers ==> mailHead
+                  let mailTail = wire "mail_tail" poolBits
+                  slice (2 * poolBits - 1) poolBits pointers ==> mailTail
+                  let mailCount = wire "mail_count" poolCountBits
+                  slice (2 * poolBits + poolCountBits - 1) (2 * poolBits) pointers ==> mailCount
                   let mailWaiting = wireBit "mail_waiting"
-                  slice (2 * mailBits) (2 * mailBits) pointers ==> mailWaiting
+                  slice (2 * poolBits + poolCountBits) (2 * poolBits + poolCountBits) pointers ==> mailWaiting
                   let holds = wireBit "mail_holds"
-                  bnot (eq mailHead mailTail) ==> holds
-                  let full = wireBit "mail_full"
-                  eq (mailTail + 1UL) mailHead ==> full
-                  let stored = readOf build.mailboxes mailbox "mail_stored" (cellWidth + 1) (cat mailSlot mailHead)
+                  bnot (eq mailCount 0UL) ==> holds
+                  let after = wire "mail_count_after" (poolCountBits + 1)
+                  (pad (poolCountBits + 1) mailCount + pad (poolCountBits + 1) recordCount) ==> after
+                  let fits = wireBit "mail_fits"
+                  (bnot holds ||| bnot (lt (lit (uint64 kind.depths.mailbox) (poolCountBits + 1)) after)) ==> fits
+
                   let isReceiveKind = eq mailKind 0UL
-                  let isDeliverKind = eq mailKind 1UL
+                  let isFileKind = eq mailKind 1UL
                   let isResetKind = eq mailKind 2UL
-                  let hands = wireBit "mail_hands"
-                  (mailLooks &&& isDeliverKind &&& mailWaiting) ==> hands
-                  let stores = wireBit "mail_stores"
-                  (mailLooks &&& isDeliverKind &&& bnot mailWaiting &&& bnot full) ==> stores
-                  let refuses = wireBit "mail_refuses"
-                  (mailLooks &&& isDeliverKind &&& bnot mailWaiting &&& full) ==> refuses
                   let gives = wireBit "mail_gives"
                   (mailLooks &&& isReceiveKind &&& holds) ==> gives
                   let waits = wireBit "mail_waits"
                   (mailLooks &&& isReceiveKind &&& bnot holds) ==> waits
-                  memWrite mailbox (cat mailSlot mailTail) mailCell stores
-                  let one = lit 1UL 1
-                  let none = lit 0UL 1
+                  let resets = wireBit "mail_resets"
+                  (mailLooks &&& isResetKind) ==> resets
+                  let dropsDead = wireBit "mail_drops"
+                  (mailLooks &&& isFileKind &&& bnot known) ==> dropsDead
+                  let refuses = wireBit "mail_refuses"
+                  (mailLooks &&& isFileKind &&& known &&& bnot fits) ==> refuses
+                  // A message for a thread that is waiting: its first cell
+                  // is handed straight over and given back, and the rest
+                  // are the thread's mailbox.
+                  let hands = wireBit "mail_hands"
+                  (mailLooks &&& isFileKind &&& known &&& mailWaiting) ==> hands
+                  // A link is written a cycle: a cell landing goes first,
+                  // and a message joining a chain waits its turn.
+                  let joinWaits = wireBit "mail_join_waits"
+                  (mailLooks &&& isFileKind &&& known &&& bnot mailWaiting &&& fits &&& holds &&& landLinks) ==> joinWaits
+                  let joins = wireBit "mail_joins"
+                  (mailLooks &&& isFileKind &&& known &&& bnot mailWaiting &&& fits &&& bnot joinWaits) ==> joins
+                  let frees = wireBit "mail_frees"
+                  eq mailState 2UL ==> frees
+                  (joins ||| dropsDead ||| hands) ==> unfiled.ready
+                  let mailFiling = wireBit "mail_filing"
+                  (bnot (eq mailState 0UL) &&& isFileKind) ==> mailFiling
+
+                  let heldHead = reg "mail_held_head" poolBits
+                  let heldTail = reg "mail_held_tail" poolBits
+                  let heldCount = reg "mail_held_count" poolCountBits
+
+                  // Cells given back, one a cycle: the cell a thread has
+                  // just taken, or the next of a chain nobody will take,
+                  // which is walked a link at a time.
+                  let reclaimLeft = reg "mail_reclaim_left" poolCountBits
+                  let reclaimAt = reg "mail_reclaim_at" poolBits
+                  let reclaimStep = regBit "mail_reclaim_step"
+                  bnot (eq reclaimLeft 0UL) ==> mailReclaiming
+                  let reclaims = wireBit "mail_reclaims"
+                  (mailReclaiming &&& bnot reclaimStep) ==> reclaims
+                  (frees ||| reclaims ||| hands) ==> pushes
+                  mux frees heldHead (mux hands recordHead reclaimAt) ==> pushed
+                  // A thread's first cell and its link are read as it is
+                  // looked at; a message's are read as it comes to be
+                  // filed, for the hand-over.
+                  let firstAt = wire "mail_first_at" poolBits
+                  mux mailLooks mailHead recordHead ==> firstAt
+                  let linkAt = wire "mail_link_at" poolBits
+                  mux mailReclaiming reclaimAt firstAt ==> linkAt
+                  let link = readOf build.mailboxes mailLinks "mail_link_read" poolBits linkAt
+                  let stored = readOf build.mailboxes mailbox "mail_stored" (cellWidth + 1) firstAt
+
+                  ifElse
+                      [ dropsDead,
+                        (fun () ->
+                            recordHead ==> reclaimAt
+                            recordCount ==> reclaimLeft
+                            0UL ==> reclaimStep)
+                        resets &&& holds,
+                        (fun () ->
+                            mailHead ==> reclaimAt
+                            mailCount ==> reclaimLeft
+                            0UL ==> reclaimStep)
+                        reclaims, (fun () -> 1UL ==> reclaimStep)
+                        mailReclaiming,
+                        (fun () ->
+                            link ==> reclaimAt
+                            (reclaimLeft - 1UL) ==> reclaimLeft
+                            0UL ==> reclaimStep) ]
+
+                  memWrite mailLinks (mux landLinks landTail mailTail) (mux landLinks taken recordHead) (landLinks ||| (joins &&& holds))
 
                   memWrite
                       mailPointers
                       mailSlot
                       (mux
-                          (mailLooks &&& isResetKind)
-                          (lit 0UL pointersWidth)
+                          frees
+                          (cat none (cat (heldCount - 1UL) (cat heldTail link)))
                           (mux
-                              stores
-                              (cat none (cat (mailTail + 1UL) mailHead))
-                              (mux gives (cat none (cat mailTail (mailHead + 1UL))) (cat (mux waits one none) (cat mailTail mailHead)))))
-                      mailLooks
+                              resets
+                              (lit 0UL pointersWidth)
+                              (mux
+                                  hands
+                                  (cat none (cat (recordCount - 1UL) (cat recordTail link)))
+                                  (mux
+                                      joins
+                                      (cat none (cat (slice (poolCountBits - 1) 0 after) (cat recordTail (mux holds mailHead recordHead))))
+                                      (cat (mux waits one mailWaiting) (cat mailCount (cat mailTail mailHead)))))))
+                      (frees ||| (mailLooks &&& bnot gives))
+
+                  If mailLooks (fun () ->
+                      mailHead ==> heldHead
+                      mailTail ==> heldTail
+                      mailCount ==> heldCount)
 
                   ifElse
                       [ resetting,
@@ -1348,17 +1537,20 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                             0UL ==> mailKind
                             slot3 ==> mailSlot
                             0UL ==> mailStalled)
-                        delivering,
+                        filing,
                         (fun () ->
                             1UL ==> mailState
                             1UL ==> mailKind
-                            toSlot ==> mailSlot
-                            cat beatLast beatCell ==> mailCell)
+                            recordSlot ==> mailSlot)
+                        mailStalled &&& mailIdle &&& unfiled.valid &&& bnot known, (fun () -> 0UL ==> mailStalled)
                         gives, (fun () -> 2UL ==> mailState)
-                        hands, (fun () -> 3UL ==> mailState)
+                        hands,
+                        (fun () ->
+                            stored ==> mailCell
+                            3UL ==> mailState)
                         mailLooks,
                         (fun () ->
-                            0UL ==> mailState
+                            If (bnot joinWaits) (fun () -> 0UL ==> mailState)
                             If refuses (fun () -> 1UL ==> mailStalled))
                         eq mailState 2UL,
                         (fun () ->
@@ -1366,37 +1558,15 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                             3UL ==> mailState)
                         landed, (fun () -> 0UL ==> mailState) ]
 
-                  // A beat for a thread: its slot's generation count is
-                  // read and compared, then the mailboxes are asked.
-                  let alive = readOf build.mailboxes generations "generation_read" (generationBits + 1) toSlot
-                  let aliveGeneration = wire "accept_alive_generation" generationBits
-                  slice (generationBits - 1) 0 alive ==> aliveGeneration
-                  let aliveBit = wireBit "accept_alive"
-                  slice generationBits generationBits alive ==> aliveBit
-                  let known = wireBit "accept_known"
-                  (aliveBit &&& eq aliveGeneration toGeneration) ==> known
+                  // A beat is dropped when it is for another node, and a
+                  // message when the thread it is for is not there.
+                  let dropsElsewhere = wireBit "accept_drops_elsewhere"
+                  (beatValid &&& elsewhere) ==> dropsElsewhere
                   let drops = wireBit "accept_drops"
-
-                  // A beat is dropped when it is for another node, when its
-                  // thread is not there, and when it waits on a full
-                  // mailbox whose thread has since been stopped by a fault:
-                  // that thread will take nothing more, and a beat left
-                  // waiting for it would hold up every message behind.
-                  ((beatValid &&& eq acceptState 0UL &&& elsewhere)
-                   ||| (eq acceptState 1UL &&& bnot known)
-                   ||| (eq acceptState 2UL &&& mailStalled &&& bnot known))
-                  ==> drops
-
+                  (dropsElsewhere ||| dropsDead) ==> drops
                   drops ==> acceptDrops
-
-                  (drops ||| buildTake ||| (eq acceptState 3UL &&& (hands ||| stores))) ==> acceptTake
-
-                  ifElse
-                      [ beatValid &&& eq acceptState 0UL &&& bnot elsewhere &&& bnot toCreator, (fun () -> 1UL ==> acceptState)
-                        eq acceptState 1UL, (fun () -> mux known (lit 2UL 2) (lit 0UL 2) ==> acceptState)
-                        eq acceptState 2UL &&& mailStalled &&& bnot known, (fun () -> 0UL ==> acceptState)
-                        delivering, (fun () -> 3UL ==> acceptState)
-                        eq acceptState 3UL, (fun () -> mux refuses (lit 2UL 2) (lit 0UL 2) ==> acceptState) ]
+                  mux dropsDead recordFor beatDestination ==> droppedFor
+                  (dropsElsewhere ||| buildTake ||| landTakes) ==> acceptTake
 
                   let undelivered = regBit "undelivered_held"
                   If drops (fun () -> 1UL ==> undelivered)

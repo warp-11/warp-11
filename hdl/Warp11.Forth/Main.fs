@@ -370,6 +370,10 @@ let main argv =
                     printfn $"{what}: %d{count}, %.3f{float count / float run.cycles} a cycle"
 
         if run.wrong = 0 && not run.fault && not run.undelivered then 0 else 1
+    | "bench-messages" :: only when only.Length <= 1 ->
+        printfn "Warp 11 Forth: messages under load, in the simulator"
+        Traffic.report (match only with | [ name ] -> name | _ -> "")
+        0
     | "bench-run" :: address :: only ->
         let top = Benchmarks.boardTop ()
         use link = Warp11.Host.Network.openForMap address Warp11.Host.Network.defaultPort top.map

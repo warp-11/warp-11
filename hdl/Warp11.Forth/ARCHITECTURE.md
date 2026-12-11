@@ -70,7 +70,7 @@ synthesis shares logic between parts, so read it as a guide.
 | The turn | one instruction of one thread: its record read, the instruction fetched and both stacks read, then decoded, computed and written back | 418 | 57 | 5 |
 | Sending | the message a thread is making, and the queue it leaves through | 126 | 152 | 1 |
 | Thread creator | turns a spawn message into a thread: a free slot, its first stack cells | 72 | 75 | 1 |
-| Mailboxes | a queue of cells a thread, and the count that tells an old name from a new thread in the same slot | 67 | 35 | 3 |
+| Mailboxes | a queue of cells a thread, each a chain through one pool the core's threads share, and the count that tells an old name from a new thread in the same slot | 67 | 35 | 3 |
 | Run queue | the threads ready for a turn | 38 | 26 | 1 |
 | Arriving | a small queue off the network, then which thread or the creator a message is for | 35 | 53 | 0 |
 | The kind's ports | the sockets, streams and windows this kind of core has, served by its parent | 17 | 104 | 0 |
@@ -101,8 +101,10 @@ What to read from it:
   thread (`with 1 2 dest spawn walker`), from a placing unit, or from the
   parent. A core's first thread is started that way too.
 - **Sending** is `with 10 20 friend send`; **receiving** takes one whole
-  message. A full mailbox holds the message where it is, back through the
-  network.
+  message. A core's mailboxes are chains of cells in one pool, so a
+  thread that is behind takes what the others are not using, up to its
+  kind's `mailbox` depth. A thread at that depth, or a pool with nothing
+  left, holds the message where it is, back through the network.
 
 ## Where the numbers came from
 

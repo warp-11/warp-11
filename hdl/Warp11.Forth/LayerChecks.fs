@@ -347,7 +347,8 @@ let private stale (build: ForthBuild) (manner: Manner) () : string option =
     verdict
         run
         [ if not run.undelivered then Some "undelivered is not up" else None
-          if run.alive <> 1 then Some $"%d{run.alive} threads are left; the one waiting for a message should be" else None ]
+          if run.alive <> 1 then Some $"%d{run.alive} threads are left; the one waiting for a message should be" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the dropped message were not given back" else None ]
 
 /// A message to another node leaves through the port, cells in the order
 /// written, the last marked.
@@ -395,6 +396,120 @@ let private fills (build: ForthBuild) (manner: Manner) () : string option =
         [ if got <> [ 0UL .. 19UL ] then Some $"the answers are %A{got}" else None
           if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
           if run.undelivered then Some "undelivered is up" else None ]
+
+/// A core whose threads share a pool of sixteen cells of messages, any
+/// one thread holding up to twelve of them.
+let private pooled (build: ForthBuild) (source: string) (manner: Manner) (outside: Outside) (reached: unit -> bool) =
+    let kind = forthKindOf messageKind { depths with mailbox = 12 }
+    runLayer { build with mailPool = 16 } kind (compile messageKind source) [ 0 ] outside manner 400000 (settled reached)
+
+let private sharesSource =
+    """
+: slow ( parent -- )
+  >r with self r> send
+  8000 begin 1- dup 0= until drop
+  12 begin dup while receive answer out 1- repeat drop ;
+
+: quick ( parent -- )
+  >r with self r> send
+  40 begin dup while receive answer out 20 begin 1- dup 0= until drop 1- repeat drop ;
+
+: main
+  with self this-core spawn slow
+  receive
+  0 begin dup 12 < while with 2dup swap send 1+ repeat 2drop
+  with self this-core spawn quick
+  receive
+  100 begin dup 140 < while with 2dup swap send 1+ repeat 2drop ;
+"""
+
+/// One thread holds twelve cells of the pool's sixteen and does not
+/// receive; forty messages for another thread, itself not quick enough to
+/// be waiting for each, pass it through the four cells left, taken and
+/// given back; then the twelve arrive in order.
+let private shares (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let run = pooled build sharesSource manner outside (fun () -> (outside.Delivered "answer").Length >= 52)
+    let got = outside.Delivered "answer" |> List.map List.head
+
+    verdict
+        run
+        [ if List.truncate 40 got <> [ 100UL .. 139UL ] then Some $"the first forty answers are %A{List.truncate 40 got}" else None
+          if List.skip (min 40 got.Length) got <> [ 0UL .. 11UL ] then Some $"the answers after them are %A{List.skip (min 40 got.Length) got}" else None
+          if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private emptiesSource =
+    """
+: slow ( parent wait -- )
+  >r >r with self r> send
+  r> begin 1- dup 0= until drop
+  12 begin dup while receive answer out 1- repeat drop ;
+
+: main
+  with self 2000 this-core spawn slow
+  receive
+  with self 3000 this-core spawn slow
+  receive
+  0 begin dup 12 < while >r
+    with over r@ 100 + swap send
+    with dup r@ swap send
+  r> 1+ repeat drop 2drop ;
+"""
+
+/// Twenty-four cells for two threads that are slow to receive, through a
+/// pool of sixteen: the sender waits when the pool is empty, nothing is
+/// lost, and each thread has its own in the order sent.
+let private empties (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let run = pooled build emptiesSource manner outside (fun () -> (outside.Delivered "answer").Length >= 24)
+    let got = outside.Delivered "answer" |> List.map List.head
+
+    verdict
+        run
+        [ if List.filter (fun cell -> cell >= 100UL) got <> [ 100UL .. 111UL ] then Some $"the first thread's answers are %A{got}" else None
+          if List.filter (fun cell -> cell < 100UL) got <> [ 0UL .. 11UL ] then Some $"the second thread's answers are %A{got}" else None
+          if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private returnsSource =
+    """
+: deaf ( parent -- )
+  >r with self r> send
+  300 begin 1- dup 0= until drop ;
+
+: hearing ( parent -- )
+  >r with self r> send
+  receive answer out ;
+
+: round ( -- )
+  with self this-core spawn deaf
+  receive
+  6 begin dup while with over over swap send 1- repeat 2drop
+  600 begin 1- dup 0= until drop ;
+
+: main
+  10 begin dup while round 1- repeat drop
+  with self this-core spawn hearing
+  receive
+  with 77 over send drop ;
+"""
+
+/// Ten threads in turn are sent six cells each and end without receiving
+/// them: sixty cells through a pool of sixteen. A slot made new gives the
+/// cells left in its mailbox back, so a message still gets through after.
+let private returns (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let run = pooled build returnsSource manner outside (fun () -> (outside.Delivered "answer").Length >= 1)
+    let answered = outside.Delivered "answer"
+
+    verdict
+        run
+        [ if answered <> [ [ 77UL ] ] then Some $"the answer is %A{answered}" else None
+          if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
+          if run.undelivered then Some "a message found no room and was dropped when its thread ended" else None ]
 
 let private arrivesSource =
     """
@@ -1379,6 +1494,9 @@ let checks: (string * (unit -> string option)) list =
               yield $"layer: a message to another node leaves by the port ({label}, {describe manner})", leaves build manner
               yield $"layer: messages from outside reach a mailbox ({label}, {describe manner})", arrives build manner
               yield $"layer: a full mailbox makes its sender wait and loses nothing ({label}, {describe manner})", fills build manner
+              yield $"layer: a thread holding most of the pool does not stop another's messages ({label}, {describe manner})", shares build manner
+              yield $"layer: an empty pool makes its sender wait and loses nothing ({label}, {describe manner})", empties build manner
+              yield $"layer: a thread that ends with messages waiting gives their cells back ({label}, {describe manner})", returns build manner
 
           for manner in manners do
               for threads in [ 1; 2; build.slots ] do
