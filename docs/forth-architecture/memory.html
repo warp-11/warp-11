@@ -103,8 +103,9 @@
 <tr><th>Part</th><th>State</th><th>Made of</th></tr>
 <tr><td>A lane</td><td>The row (<code>cy</code>, <code>first</code>, <code>storer</code>: 96 bits), the walk, the point at the head and the cut registers, two gathering cells with their counts. 553 flip-flops and 12 multiplier blocks in the routed build of 2026-12-11. No memory.</td><td><span class="k regs">Registers</span></td></tr>
 <tr><td>A lane's message ends</td><td><code>arriving_*</code>: two held cells and a counter. <code>leaving_*</code>: three held cells and a counter.</td><td><span class="k regs">Registers</span></td></tr>
-<tr><td>A leaf group</td><td>One beat going down, one beat for each lane going up, <code>leaves_g_inside</code>, <code>leaves_g_held</code>, the merge's owner and turn.</td><td><span class="k regs">Registers</span></td></tr>
+<tr><td>A leaf group</td><td>One beat going down, one beat for each lane going up, <code>leaves_g_inside</code>, <code>leaves_g_held</code>, <code>leaves_g_free</code> (the free leaf, found a cycle ahead), and for a group of more than eight leaves a beat and a merge's owner and turn for each eight, then the group's merge. The last two were added on 2026-12-13 and are not in the routed build the figures here come from.</td><td><span class="k regs">Registers</span></td></tr>
 <tr><td>A group's queue of rows that wait</td><td><code>waiting_g</code>: eight beats on the board, each a cell and its last mark. Added on 2026-12-12; not in the routed build the figures here come from.</td><td><span class="k lut">LUT memory</span></td></tr>
+<tr><td>The queues between two clocks</td><td>Only when the lanes have a clock of their own: for each group <code>asked_g</code> and <code>answered_g</code>, each an <code>asyncFifo</code> of 16 beats, a beat a cell and its last mark (33 bits), with its pointers and their synchronisers in registers. Eight queues for four groups. The farm then also has two registered stages where results leave each group.</td><td><span class="k lut">LUT memory</span></td></tr>
 <tr><td>A grid router</td><td>On every input a skid and a stage (66 flip-flops), a route held for the message; on every output a merge's owner and turn. No queue.</td><td><span class="k regs">Registers</span></td></tr>
 <tr><td>Placing unit</td><td><code>alive_count_k</code> and <code>pending_k</code> for each core (7 bits each), <code>choice</code>.</td><td><span class="k regs">Registers</span></td></tr>
 <tr><td>The design's counts</td><td><code>picture_cycles</code> (64), <code>picture_stored</code> (32), and in a measured build eleven totals of 64 bits.</td><td><span class="k regs">Registers</span></td></tr>
@@ -125,7 +126,7 @@
 </div>
 <p>These are the routed build of 2026-12-11, in which the farm was still one node. The design with lanes as nodes has not been built for the board; synthesis of thirteen lanes alone put a lane at 632 LUTs all in against 726 before.</p>
 
-<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-13. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

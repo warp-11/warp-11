@@ -52,6 +52,7 @@
 <pre class="flow">
 Stage :: from the head: the whole 64-bit products x·x, y·y and x·y, signed -> Cut :: two registers on the three products, on cx and on n -> Finish :: each product cut to 32 bits and held at the largest or smallest number when it does not fit -> Escape test :: escaped when xx + yy is not less than 4 -> Next :: x = xx − yy + cx, y = 2·xy + cy, n = n + 1
 </pre>
+<p><b>Where the lap is cut.</b> The registers in a lap are stated by <code>LaneDepth</code>: <code>products</code>, how many registers a product passes before it is used, and <code>kept</code>, whether the three products, once held to the numbers that fit, are registered again before they are summed. The board's lane (<code>boardDepth</code>) has two product registers and no register on the kept products, which is the flow above: three points at work in a lane at once. A deeper lap keeps a faster clock and has a point at work for each register and one more; the deepest built, six product registers and the kept products registered, has eight. A lane does one lap of one point each cycle at any depth, so depth does not change how long a row takes in cycles. <code>Shape.depth</code> states it for a design; <code>MANDEL_DEPTH=products,kept</code> sets it on <code>mandel-sim</code> and <code>mandel-board</code>.</p>
 <p>The point is finished when it has escaped or when <code>n + 1</code> equals the limit. Its result is one bit: up when it did not escape. An iteration is a lap, and a point that leaves takes one lap more to find that it has, which is what <code>lapsOf</code> counts.</p>
 
 <h2 id="registers">A lane's registers</h2>
@@ -128,7 +129,7 @@ note n : busy drops. The lane is ready, and the group gives it the next row.
 <p>A request's first beat is taken only while the lane is not busy (the begin rule of <code>messageCells</code>), so a lane at work does not look ready to the group's pick.</p>
 
 <h2 id="farm">The farm</h2>
-<p><code>ringFarm nodeBits picture lanes groups waiting measured</code> is the module <code>MandelbrotRingFarm{lanes}In{groups}Waiting{waiting}</code>. It splits the lanes into equal groups. Each group is a <code>messageLeaves</code> called <code>leaves_{group}</code> over lane instances <code>lane_{group}_{at}</code>, and is one node on the grid, with ports <code>group_{group}</code> and its address on <code>address_{group}</code>: the group's number with zero beneath, which means any free lane.</p>
+<p><code>ringFarm nodeBits depth picture lanes groups waiting measured</code> is the module <code>MandelbrotRingFarm{lanes}In{groups}Waiting{waiting}</code>. It splits the lanes into equal groups. Each group is a <code>messageLeaves</code> called <code>leaves_{group}</code> over lane instances <code>lane_{group}_{at}</code>, and is one node on the grid, with ports <code>group_{group}</code> and its address on <code>address_{group}</code>: the group's number with zero beneath, which means any free lane.</p>
 <p><b>Rows that wait.</b> <code>waiting</code> is the most rows that can be asked of one group while every lane of it has a row. When it is not zero, a queue called <code>waiting_{group}</code> (a <code>streamFifo</code>, four beats for each such row, rounded up to a power of two) stands between the group's port on the grid and its leaves, so a row that has no lane yet waits there and not in the network, where it would hold up whatever came behind it. <code>designOf</code> works the number out: a core sends to one group, so a group is asked for as many rows at once as there are storers on its cores, and <code>waiting</code> is that less the group's lanes. On the board 28 storers ask each group of 26 lanes, so two rows can wait and the queue is eight beats.</p>
 <div class="scroll"><table>
 <tr><th>On the board (<code>boardShape</code>)</th><th class="n">Value</th></tr>
@@ -140,6 +141,56 @@ note n : busy drops. The lane is ready, and the group gives it the next row.
 <tr><td>Multiplier blocks in all</td><td class="n">1,248, every one on the KV260</td></tr>
 </table></div>
 <p>The design wires <code>farm.addresses[k % groups]</code> to core <em>k</em>'s destination <code>lanes</code>, so core <em>k</em> sends its rows to group <em>k</em> mod 4. A design with more groups than cores is refused. The farm raises <code>undelivered</code> when a message names a lane that is not there.</p>
+
+<h2 id="own-clock">The farm on a clock of its own</h2>
+<p>The lanes can run on a faster clock than the cores. <code>boardShape</code> does not ask for it: its <code>lanesClock</code> is <code>None</code> and every register is on the one clock. A shape with <code>lanesClock = Some hertz</code> is the same design with the farm in the clock domain <code>lanes</code> (<code>lanesDomain</code>). <code>MANDEL_LANES_HZ</code> sets it on <code>mandel-sim</code> and <code>mandel-board</code>.</p>
+<p><code>ringFarmAcross</code> is a module with the same ports as <code>ringFarm</code>, so the grid and the cores cannot tell. Inside it the farm itself (<code>ringFarmOwn</code>: the lanes, each group's leaves and its queue of rows that wait) is pinned in the <code>lanes</code> domain, and everything that passes between the two clocks is crossed by name:</p>
+<div class="scroll"><table>
+<tr><th>What crosses</th><th>How</th></tr>
+<tr><td>A group's messages, each way</td><td><code>asyncFifo</code>, 16 beats (<code>crossingBeats</code>): <code>asked_{group}</code> towards the lanes, <code>answered_{group}</code> back. Eight queues for four groups.</td></tr>
+<tr><td>A group's node number</td><td><code>synchronizeGray</code>, as a value that does not change once the design is running.</td></tr>
+<tr><td><code>undelivered</code></td><td><code>synchronize</code>, one bit.</td></tr>
+<tr><td>A measured farm's six totals</td><td>Kept on the lanes' clock, in lane cycles, counting while the design's <code>running</code> is up; read across through <code>synchronizeGray</code> once they have stopped changing. They are not safe to read while a run is going.</td></tr>
+</table></div>
+<pre class="flow">
+Grid :: a row for group g, cores' clock -> asked_g :: queue between the clocks, 16 beats -> waiting_g :: rows with no lane yet, lanes' clock -> leaves_g :: the lane that was free -> Lane :: the row's points, a lap a lane cycle
+Lane :: a cell of 32 results, lanes' clock -> leaves_g :: 26 lanes' cells taken in turn, in two steps -> Registered stages :: both ways, before the queue -> answered_g :: queue between the clocks, 16 beats -> Grid :: to the storer's core, cores' clock
+</pre>
+<p>On its own clock the farm also registers what leaves each group, both ways, before the queue to the other clock; on one clock it does not. The board's second clock is a second fabric clock from the processor (<code>withDomainClock "lanes" hertz</code> on the board, in <code>topOf</code>), with its own reset, and the two clocks are declared asynchronous to each other so that timing is not analysed between them. The processor's clock source divides to about 166.66, 200, 250 or 333 MHz; 300 MHz is not available. In the simulator <code>BoardTop.simHostClocked</code> steps each clock at its own period.</p>
+
+<h3 id="own-timing">What clock the lanes keep</h3>
+<p>One lane synthesised, placed and routed alone meets 3.333 ns at every depth tried:</p>
+<div class="scroll"><table>
+<tr><th>Product registers</th><th>Kept products registered</th><th class="n">Slack at 3.333 ns</th></tr>
+<tr><td>2 (the board's lane)</td><td>no</td><td class="n">+0.246 ns</td></tr>
+<tr><td>2</td><td>yes</td><td class="n">+0.418 ns</td></tr>
+<tr><td>4</td><td>no</td><td class="n">+0.397 ns</td></tr>
+<tr><td>4</td><td>yes</td><td class="n">+0.467 ns</td></tr>
+<tr><td>6</td><td>yes</td><td class="n">+0.528 ns</td></tr>
+</table></div>
+<p>A lane alone in an empty chip says little about 104 of them with their groups. Full builds for the KV260 with the cores at 100 MHz, the lanes' clock asked as shown:</p>
+<div class="scroll"><table>
+<tr><th>Lanes' clock</th><th>Lane and library</th><th class="n">Lanes' clock slack</th><th>Where the worst paths were</th></tr>
+<tr><td>166.66 MHz</td><td>the board's lane, the message library as it was</td><td class="n">+0.157 ns, met</td><td>(cores' clock +1.050 ns)</td></tr>
+<tr><td>250 MHz</td><td>the board's lane, the message library as it was</td><td class="n">−1.415 ns, 97,808 endpoints</td><td>one lane's readiness, through the group's search for a free lane, to another lane's first beat</td></tr>
+<tr><td>250 MHz</td><td>6 product registers and the kept products registered; the group's free lane found a cycle ahead</td><td class="n">−0.302 ns, 23 endpoints</td><td>results leaving a group, into the queue between the clocks</td></tr>
+<tr><td>250 MHz</td><td>the same, with what leaves a group registered</td><td class="n">−0.198 ns, 14 endpoints</td><td>inside the group's merge of 26 lanes' results</td></tr>
+<tr><td>250 MHz</td><td>the same, with the merge in two steps</td><td class="n">+0.045 ns, met</td><td>(cores' clock +0.935 ns; 88,477 LUTs, 120 block RAM tiles, 1,248 multiplier blocks)</td></tr>
+</table></div>
+<p>The search and the merge are in <code>messageLeaves</code> and are described on <a href="network.html#leaves">the network page</a>.</p>
+
+<h3 id="own-board">On the KV260</h3>
+<p>2026-12-13, the 16,000 by 16,000 picture, the program with one asker, three runs of each build. Every picture checked was bit-exact and nothing was undelivered. Cycles are the cores', at 100 MHz.</p>
+<div class="scroll"><table>
+<tr><th>Lanes' clock</th><th class="n">Core cycles</th><th class="n">Time</th><th class="n">Lanes working</th><th class="n">Lanes blocked</th><th class="n">The lanes never idle would take</th></tr>
+<tr><td>100 MHz, one clock</td><td class="n">61,621,908 to 61,690,259</td><td class="n">0.617 s</td><td class="n">99.8 to 99.9%</td><td class="n">under 0.01%</td><td class="n">61.56 million</td></tr>
+<tr><td>166.66 MHz</td><td class="n">37,065,596 to 37,080,975</td><td class="n">0.371 s</td><td class="n">99.6 to 99.7%</td><td class="n">0.2 to 0.3%</td><td class="n">36.94 million</td></tr>
+<tr><td>249.997 MHz, the deepest lane</td><td class="n">25,022,538 to 25,038,854</td><td class="n">0.250 s</td><td class="n">98.3 to 98.4%</td><td class="n">1.5%</td><td class="n">24.63 million</td></tr>
+</table></div>
+<p>From one clock to the lanes at 250 MHz is 2.47 times. At 250 MHz the cores take 0.96 beats a cycle on average and refuse 0.07.</p>
+
+<h3 id="own-limit">What falls behind when the lanes are faster</h3>
+<p>In the simulator with the lanes at 250 MHz, the 1,024 by 1,600 picture takes 99,642 core cycles against 170,552 on one clock, with the lanes working 57.6% of their own cycles. A picture of nothing but fast rows with long rows (8,192 by 448) takes 97,705 against 178,223: in the steady part the lanes always have rows, are blocked a third of the time, and the cores take 3.8 to 3.95 beats a cycle. Eight lane groups change nothing (97,985). With eight grid columns and eight groups it takes 97,122 and the cores then refuse 3.6 beats a cycle. So sixteen cores take about 1.2 results a cycle between them, about one result in 13 cycles of a core, and the four-column grid carries about the same. The board's picture has enough slow rows that this costs only the 1.5% above.</p>
 
 <h2 id="measured">Measured</h2>
 <h3>Area</h3>
@@ -171,7 +222,9 @@ note n : busy drops. The lane is ready, and the group gives it the next row.
 <div class="note"><p>The first four rows of the table were measured on 2026-12-11 with an asking and a storing thread on each core and a write to memory for every cell. At four groups the lanes were then blocked about a fifth of the time. The cause, found on 2026-12-12, was neither the lanes nor the grid: the picture's one writer moved a cell in three cycles, and everything behind it backed up. With the writer taking a record a cycle, a row a thread and four cells a write, the lanes were blocked 0.7% of the time. The program as it stands, with one asker, is slower in this picture because its rows are short; with rows of 256 cells the two programs are within 0.5%. See <a href="program.html#measured">a run, end to end</a>.</p></div>
 <div class="note open"><p>At eight groups, measured on 2026-12-11 with the earlier program, the lanes stand with no row a quarter of the time, because requests for a full group park in the grid. It has not been measured with the program as it stands, in which a row that waits does so in the group's queue. See <a href="network.html#consequences">the message network</a>.</p></div>
 
-<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+<div class="note open"><p><b>Not known about the two-clock builds.</b> The 250 MHz build met its clock with 0.045 ns to spare, so its margin is small. The queues between the clocks have no maximum-delay constraint on their pointers. The middle depth and a lanes' clock of 333 MHz were never built for the board.</p></div>
+
+<p class="stamp">Describes the source as of 2026-12-13. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

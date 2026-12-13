@@ -202,11 +202,11 @@ b -> d : the second message's first beat
 <svg class="diagram" viewBox="0 0 700 250" width="700" role="img" aria-label="A leaf group: one registered stage and a pick going down, a stage a leaf and one merge going up">
 <rect class="box" x="20" y="95" width="110" height="50" rx="6"/><text class="title" x="75" y="117" text-anchor="middle">Router</text><text class="small" x="75" y="133" text-anchor="middle">one node's ports</text>
 <rect class="box" x="180" y="40" width="110" height="44" rx="6"/><text class="title" x="235" y="59" text-anchor="middle">Forward stage</text><text class="small" x="235" y="74" text-anchor="middle">going down</text>
-<rect class="box accent" x="330" y="40" width="120" height="44" rx="6"/><text class="title" x="390" y="59" text-anchor="middle">Pick the leaf</text><text class="small" x="390" y="74" text-anchor="middle">named, or first ready</text>
+<rect class="box accent" x="330" y="40" width="120" height="44" rx="6"/><text class="title" x="390" y="59" text-anchor="middle">Pick the leaf</text><text class="small" x="390" y="74" text-anchor="middle">named, or one free</text>
 <rect class="box" x="560" y="20" width="110" height="34" rx="6"/><text class="title" x="615" y="42" text-anchor="middle">Leaf 1</text>
 <rect class="box" x="560" y="68" width="110" height="34" rx="6"/><text class="title" x="615" y="90" text-anchor="middle">Leaf 2</text>
 <rect class="box soft" x="560" y="116" width="110" height="34" rx="6"/><text class="small" x="615" y="138" text-anchor="middle">… leaf n</text>
-<rect class="box accent" x="180" y="170" width="110" height="44" rx="6"/><text class="title" x="235" y="189" text-anchor="middle">messageMerge</text><text class="small" x="235" y="204" text-anchor="middle">going up</text>
+<rect class="box accent" x="180" y="170" width="110" height="44" rx="6"/><text class="title" x="235" y="189" text-anchor="middle">messageMerge</text><text class="small" x="235" y="204" text-anchor="middle">going up, in turns</text>
 <rect class="box" x="330" y="170" width="120" height="44" rx="6"/><text class="title" x="390" y="189" text-anchor="middle">Forward stage</text><text class="small" x="390" y="204" text-anchor="middle">one for each leaf</text>
 <path class="wire" d="M130 108 H155 V62 H174"/><polygon class="head" points="180,62 172,58 172,66"/>
 <line class="wire" x1="290" y1="62" x2="324" y2="62"/><polygon class="head" points="330,62 322,58 322,66"/>
@@ -226,13 +226,24 @@ b -> d : the second message's first beat
 <div class="scroll"><table>
 <tr><th>Leaf bits of the first cell</th><th>Where the message goes</th></tr>
 <tr><td>A leaf's number, 1 to the count</td><td>That leaf. The message waits at the stage until the leaf is ready.</td></tr>
-<tr><td>Zero</td><td>The lowest numbered leaf whose <code>arriving.ready</code> is up at that moment (<code>priorityPick</code>). When none is ready the message waits at the stage, and so does everything behind it.</td></tr>
+<tr><td>Zero</td><td>The leaf in the register <code>{name}_free</code>: the lowest numbered leaf that was ready the cycle before (<code>priorityPick</code>), leaving out the leaf a message is going to. When none was ready the message waits at the stage, and so does everything behind it.</td></tr>
 <tr><td>A number above the count</td><td>Dropped, a beat a cycle, and <code>{name}_undelivered</code> is set and stays up.</td></tr>
 </table></div>
+<p><b>The free leaf is found a cycle ahead.</b> The search over every leaf's <code>ready</code> ends in a register, so one leaf's readiness does not reach another leaf's beat in the same cycle. That chain was the slowest path of a 104-lane farm (see <a href="lanes.html#own-timing">what clock the lanes keep</a>). The leaf a message is going to (<code>{name}_taken_{index}</code>: the route points at it while a message is inside or a beat is offered) is left out of the search. It is still ready, for the rest of its own message, and without this the next message would be sent to the lane just given a row and wait behind the whole row. A leaf that becomes ready is seen one cycle later.</p>
 <p>The pick for zero is by priority, lowest first, and not in turn. It reads only <code>ready</code>. For that to mean "free", a leaf must not look ready when it is busy: <code>messageCells</code> begins a message only while what takes its beats is ready for one. Before that rule a busy lane accepted every beat of a request but the last, the pick chose it, and a row sat behind a lane that was at work (45,469 cycles against 13,737 on the small picture).</p>
 
 <h3>Going up</h3>
-<p>Each leaf's <code>leaving</code> stream passes a registered stage of its own, and the stages meet in one <code>messageMerge</code>, <code>{name}_up</code>, which gives the way up to one leaf's message at a time, the leaves taking turns.</p>
+<p>Each leaf's <code>leaving</code> stream passes a registered stage of its own. With eight leaves or fewer the stages meet in one <code>messageMerge</code>, <code>{name}_up</code>, which gives the way up to one leaf's message at a time, the leaves taking turns. With more, the turns are taken in two steps: the leaves in eights (<code>apiece</code>), each eight onto one stream through a merge <code>{name}_up_{part}</code> and a registered stage, and those streams onto the group's through <code>{name}_up</code>. A group of 26 lanes is four such parts. Choosing among 26 in one cycle was the last path to miss a 4 ns clock.</p>
+
+<h3>What the two cost</h3>
+<p>Synthesis of the 104-lane farm alone, the board's lane, four groups of 26:</p>
+<div class="scroll"><table>
+<tr><th>Farm</th><th class="n">LUTs</th><th class="n">Registers</th></tr>
+<tr><td>Before: the free leaf searched for in the cycle it is used, one merge of 26</td><td class="n">59,417</td><td class="n">78,448</td></tr>
+<tr><td>The free leaf found a cycle ahead</td><td class="n">59,935</td><td class="n">78,468</td></tr>
+<tr><td>And the merge in two steps, with the stage the farm adds where results leave a group on a clock of its own</td><td class="n">60,846</td><td class="n">79,356</td></tr>
+</table></div>
+<p>That is 1,429 LUTs and 908 registers more in all, about 360 LUTs for a group of 26. Both changes are in every design that uses <code>messageLeaves</code>, on one clock or two.</p>
 
 <h3>What sharing costs</h3>
 <ul>
@@ -298,7 +309,7 @@ b -> d : the second message's first beat
 <h2 id="open">Open</h2>
 <div class="note"><p>Senders choose destinations with no knowledge of who is busy, and the network does not steer. That is decided (2026-12-12): choosing among actors by load is not done on a message's path. A program that has a great deal of work shares it out itself, as the Mandelbrot program does by having each thread ask for one row at a time. A monitor that is told how the cores are doing and repoints destinations may come later; nothing of it is designed.</p></div>
 
-<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-13. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

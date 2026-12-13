@@ -34,6 +34,7 @@
 
   <rect class="box accent" x="440" y="52" width="530" height="112" rx="8"/>
   <text class="title" x="454" y="74">Farm: 104 ring lanes in 4 groups, every lane a node</text>
+  <text class="small" x="956" y="74" text-anchor="end">may have a clock of its own</text>
   <rect class="box" x="454" y="86" width="118" height="64" rx="5"/>
   <text class="title" x="466" y="108">group 0</text>
   <text class="small" x="466" y="126">26 lanes, node 2</text>
@@ -150,6 +151,8 @@
 <tr><td>Picture</td><td class="n">16,000 × 16,000, 50 iterations</td><td><code>gamePicture</code></td></tr>
 <tr><td>Fixed point: bits after the point</td><td class="n">28</td><td><code>boardFractionBits</code></td></tr>
 <tr><td>Clock asked of the board</td><td class="n">100 MHz</td><td>the KV260 board value</td></tr>
+<tr><td>Registers in a lane's lap</td><td class="n">2 on the products, none on the kept products</td><td><code>boardDepth</code></td></tr>
+<tr><td>The lanes' own clock</td><td class="n">none: one clock</td><td><code>boardShape.lanesClock</code>; a shape that states one puts the farm in the <code>lanes</code> domain</td></tr>
 </table>
 </div>
 
@@ -162,6 +165,8 @@
 <tr><td>Lanes as nodes on leaf groups</td><td>Built and checked in the simulator on 2026-12-11. No board build yet.</td></tr>
 <tr><td>Four cells a write (<code>store</code>), the region writer taking a record a cycle</td><td>Built and checked in the simulator on 2026-12-12 (476 checks), and on the KV260 the same day with the fixed-rows program: lanes working 99.8% of the time, picture bit-exact.</td></tr>
 <tr><td>One asker, storers that say ready, a queue at each lane group for rows that wait</td><td>Built and checked in the simulator on 2026-12-12. The storer count no longer matters. The measurement picture, whose rows are short, takes 170,552 cycles where fixed rows took 150,434; with rows of 256 cells the two are within 0.5%. On the KV260 the same day: 61,621,908 to 61,690,259 cycles in three runs, 0.616 to 0.617 s, lanes working 99.8 to 99.9%, the picture bit-exact.</td></tr>
+<tr><td>The lanes on a clock of their own, the cores at 100 MHz</td><td>On silicon on 2026-12-13, as a setting of the shape; the board's shape stays on one clock. Lanes at 166.66 MHz: 0.371 s. Lanes at 249.997 MHz with the deepest lane: 25,022,538 to 25,038,854 core cycles, 0.250 s against 0.617 s on one clock, lanes working 98.3 to 98.4%, picture bit-exact. The 250 MHz build met its clock with 0.045 ns to spare. See <a href="lanes.html#own-clock">the lanes page</a>.</td></tr>
+<tr><td>A leaf group's free leaf found a cycle ahead, and its merge in two steps</td><td>In the message library since 2026-12-13, for one clock and two. 476 checks hold; the simulator's pictures are bit-exact. See <a href="network.html#leaves">the network page</a>.</td></tr>
 <tr><td>Choosing among actors by how busy they are</td><td>Decided 2026-12-12: not on a message's path. Sharing work out is the application's. A monitor that is told how the cores are doing and repoints destinations may come later; nothing of it is designed.</td></tr>
 <tr><td>Possible later</td><td>Records smaller than a beat packed with byte strobes; arrays in Forth and a store from one; several memory ports, each for a part of the picture. None is built.</td></tr>
 <tr><td>Debug port and REPL</td><td>On silicon on the iCEBreaker and the KV260 in their own builds. The Mandelbrot build has no debug port.</td></tr>
@@ -170,5 +175,5 @@
 
 <h2 id="keeping">Keeping these pages true</h2>
 <p>The pages live in <code>docs/forth-architecture/</code>. A change to the source that alters what a page says changes that page in the same piece of work. Sequence diagrams, bit layouts and flows are written as a few lines of text inside the page and drawn by <code>docs.js</code>, so changing one is an edit to text. Measured numbers carry the date and the build they came from; a number that has not been measured again since the design changed says so.</p>
-<p class="stamp">Describes the source as of 2026-12-12.</p>
+<p class="stamp">Describes the source as of 2026-12-13.</p>
 </main>
