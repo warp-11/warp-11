@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forth Message Network</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<main data-page="network">
+<h1>The message network</h1>
+<p class="lead">Everything that talks in a Forth design talks by messages: cores, the placing unit, the lanes, the host. This page says what a message is on the wires, how the grid of routers carries it, how a group of leaves shares one place on the grid, and what all of that costs.</p>
+<p class="source">Source: <code>hdl/Warp11/Messages.fs</code> (the library), <code>hdl/Warp11.Forth/Cluster.fs</code> (which nodes are on the grid), <code>hdl/Warp11.Forth/Mandelbrot.fs</code> (the lane groups). Toys and checks: <code>hdl/Warp11.Designs</code>, "node answers messages" and "leaves share one node".</p>
+
+<h2 id="message">A message on the wires</h2>
+<p>A message is a run of beats on a ready/valid stream. A beat is one cell and one mark, <code>messageLayout</code>: the field <code>cell</code>, which is 32 bits in the board build, and the field <code>last</code>, which is 1 bit and is up on the message's final beat. The first cell of a message is its destination. The cells after it are the message's content. A message has no length field and no sender field: its end is the <code>last</code> mark, and a sender that wants an answer puts its own name among the cells.</p>
+<p>The top <code>nodeBits</code> bits of a destination are the number of the node the message is for. The network reads only those bits. What the bits beneath them mean is the business of the node that takes the message.</p>
+
+<pre class="bits" data-title="A destination that names a thread on a core (32-bit cell, board build)">
+31:27 | node | The core's number among the nodes. The only field the grid reads.
+26:10 | - |
+9 | creator | Up when the message is for the core's thread creator and no thread: the message starts a thread.
+8:4 | slot | Which of the core's 32 thread slots.
+3:0 | generation | How often that slot has been reused. A message for an earlier thread of the slot does not match and is dropped.
+</pre>
+
+<pre class="bits" data-title="A destination that names a lane or a group of lanes (board build: 26 lanes a group)">
+31:27 | node | The group's number among the nodes. The only field the grid reads.
+26:22 | leaf | Zero: whichever lane of the group is ready for a row. 1 to 26: that lane. Lanes count from one.
+21:0 | - |
+</pre>
+<p>The leaf field is <code>bitsToHold (26 + 1)</code> = 5 bits wide, because it holds zero and the numbers 1 to 26. A lane's own node number is therefore 10 bits: the group's 5 and its own 5 beneath.</p>
+
+<h2 id="ports">A node's side: <code>MessagePorts</code></h2>
+<p>A node is anything that declares <code>messagePorts p name cellWidth nodeBits</code>. It gets three things.</p>
+<div class="scroll"><table>
+<tr><th>Port</th><th>Direction</th><th>What it is</th></tr>
+<tr><td><code>{name}_arriving</code></td><td>stream in</td><td>Beats of the messages that are for this node, each message whole and back to back.</td></tr>
+<tr><td><code>{name}_leaving</code></td><td>stream out</td><td>Beats of the messages this node sends. The node offers each message whole, first cell to last.</td></tr>
+<tr><td><code>{name}_node</code></td><td>input, <code>nodeBits</code> wide</td><td>The node's own number. Whatever connects the nodes drives it, so a node never states its own number.</td></tr>
+</table></div>
+<p>A node cannot tell what connects it to the others. The parent chooses: <code>messageGrid</code>, <code>messageLeaves</code> under a grid, or <code>messagePair</code> for two nodes.</p>
+
+<h2 id="numbering">The nodes of the Mandelbrot board design</h2>
+<p><code>Cluster.cluster</code> builds the list <code>starter :: placing.messages :: others @ cores</code> and hands it to <code>messageGrid "grid" 4 1</code>. A node's number is its place in that list. In <code>Mandelbrot.designOf</code> the <code>others</code> are the farm's groups, four of them in <code>boardShape</code>.</p>
+<div class="scroll"><table>
+<tr><th class="n">Number</th><th>Node</th><th>What it does with messages</th></tr>
+<tr><td class="n">0</td><td>The starter (<code>ForthStarter</code>)</td><td>Sends the two beats that start the program's first thread. Takes and discards anything sent to it.</td></tr>
+<tr><td class="n">1</td><td>The placing unit (<code>ForthPlacer16</code>)</td><td>Takes a message that starts a thread and passes it to the least loaded core. Takes the cores' reports.</td></tr>
+<tr><td class="n">2 to 5</td><td>Lane groups 0 to 3 (<code>messageLeaves</code>, 26 lanes each)</td><td>Take rows to work out. Send a result message for every cell of a row.</td></tr>
+<tr><td class="n">6 to 21</td><td>Cores 0 to 15</td><td>Take messages for their threads and their thread creators. Send whatever their threads send.</td></tr>
+</table></div>
+<p>That is 22 nodes. The grid is four columns wide with one node to a router, so node <em>n</em> sits at column <em>n</em> mod 4 and row <em>n</em> div 4, and there are six rows. <code>messageGrid</code> builds a router at every position of every row, so the last row has two routers with no node of their own, at columns 2 and 3. They still carry messages that pass through. Node numbers of 5 bits divide as 2 bits of column (low) and 3 bits of row (high); the place-at-the-router part is 0 bits wide with one node to a router.</p>
+
+<figure>
+<div class="frame">
+<svg class="diagram" viewBox="0 0 660 470" width="660" role="img" aria-label="The grid of the Mandelbrot board design: six rows of four routers, with the node at each">
+<g>
+<line class="wire" x1="140" y1="42" x2="170" y2="42"/><line class="wire" x1="290" y1="42" x2="320" y2="42"/><line class="wire" x1="440" y1="42" x2="470" y2="42"/>
+<line class="wire" x1="140" y1="112" x2="170" y2="112"/><line class="wire" x1="290" y1="112" x2="320" y2="112"/><line class="wire" x1="440" y1="112" x2="470" y2="112"/>
+<line class="wire" x1="140" y1="182" x2="170" y2="182"/><line class="wire" x1="290" y1="182" x2="320" y2="182"/><line class="wire" x1="440" y1="182" x2="470" y2="182"/>
+<line class="wire" x1="140" y1="252" x2="170" y2="252"/><line class="wire" x1="290" y1="252" x2="320" y2="252"/><line class="wire" x1="440" y1="252" x2="470" y2="252"/>
+<line class="wire" x1="140" y1="322" x2="170" y2="322"/><line class="wire" x1="290" y1="322" x2="320" y2="322"/><line class="wire" x1="440" y1="322" x2="470" y2="322"/>
+<line class="wire" x1="140" y1="392" x2="170" y2="392"/><line class="wire" x1="290" y1="392" x2="320" y2="392"/><line class="wire" x1="440" y1="392" x2="470" y2="392"/>
+<line class="wire" x1="80" y1="64" x2="80" y2="90"/><line class="wire" x1="230" y1="64" x2="230" y2="90"/><line class="wire" x1="380" y1="64" x2="380" y2="90"/><line class="wire" x1="530" y1="64" x2="530" y2="90"/>
+<line class="wire" x1="80" y1="134" x2="80" y2="160"/><line class="wire" x1="230" y1="134" x2="230" y2="160"/><line class="wire" x1="380" y1="134" x2="380" y2="160"/><line class="wire" x1="530" y1="134" x2="530" y2="160"/>
+<line class="wire" x1="80" y1="204" x2="80" y2="230"/><line class="wire" x1="230" y1="204" x2="230" y2="230"/><line class="wire" x1="380" y1="204" x2="380" y2="230"/><line class="wire" x1="530" y1="204" x2="530" y2="230"/>
+<line class="wire" x1="80" y1="274" x2="80" y2="300"/><line class="wire" x1="230" y1="274" x2="230" y2="300"/><line class="wire" x1="380" y1="274" x2="380" y2="300"/><line class="wire" x1="530" y1="274" x2="530" y2="300"/>
+<line class="wire" x1="80" y1="344" x2="80" y2="370"/><line class="wire" x1="230" y1="344" x2="230" y2="370"/><line class="wire" x1="380" y1="344" x2="380" y2="370"/><line class="wire" x1="530" y1="344" x2="530" y2="370"/>
+</g>
+<g>
+<rect class="box" x="20" y="20" width="120" height="44" rx="6"/><text class="title" x="80" y="39" text-anchor="middle">0 starter</text><text class="small" x="80" y="55" text-anchor="middle">grid_0_0</text>
+<rect class="box" x="170" y="20" width="120" height="44" rx="6"/><text class="title" x="230" y="39" text-anchor="middle">1 placing unit</text><text class="small" x="230" y="55" text-anchor="middle">grid_0_1</text>
+<rect class="box accent" x="320" y="20" width="120" height="44" rx="6"/><text class="title" x="380" y="39" text-anchor="middle">2 lane group 0</text><text class="small" x="380" y="55" text-anchor="middle">26 lanes</text>
+<rect class="box accent" x="470" y="20" width="120" height="44" rx="6"/><text class="title" x="530" y="39" text-anchor="middle">3 lane group 1</text><text class="small" x="530" y="55" text-anchor="middle">26 lanes</text>
+
+<rect class="box accent" x="20" y="90" width="120" height="44" rx="6"/><text class="title" x="80" y="109" text-anchor="middle">4 lane group 2</text><text class="small" x="80" y="125" text-anchor="middle">26 lanes</text>
+<rect class="box accent" x="170" y="90" width="120" height="44" rx="6"/><text class="title" x="230" y="109" text-anchor="middle">5 lane group 3</text><text class="small" x="230" y="125" text-anchor="middle">26 lanes</text>
+<rect class="box" x="320" y="90" width="120" height="44" rx="6"/><text class="title" x="380" y="109" text-anchor="middle">6 core 0</text><text class="small" x="380" y="125" text-anchor="middle">readys name group 0</text>
+<rect class="box" x="470" y="90" width="120" height="44" rx="6"/><text class="title" x="530" y="109" text-anchor="middle">7 core 1</text><text class="small" x="530" y="125" text-anchor="middle">readys name group 1</text>
+
+<rect class="box" x="20" y="160" width="120" height="44" rx="6"/><text class="title" x="80" y="179" text-anchor="middle">8 core 2</text><text class="small" x="80" y="195" text-anchor="middle">readys name group 2</text>
+<rect class="box" x="170" y="160" width="120" height="44" rx="6"/><text class="title" x="230" y="179" text-anchor="middle">9 core 3</text><text class="small" x="230" y="195" text-anchor="middle">readys name group 3</text>
+<rect class="box" x="320" y="160" width="120" height="44" rx="6"/><text class="title" x="380" y="179" text-anchor="middle">10 core 4</text><text class="small" x="380" y="195" text-anchor="middle">readys name group 0</text>
+<rect class="box" x="470" y="160" width="120" height="44" rx="6"/><text class="title" x="530" y="179" text-anchor="middle">11 core 5</text><text class="small" x="530" y="195" text-anchor="middle">readys name group 1</text>
+
+<rect class="box" x="20" y="230" width="120" height="44" rx="6"/><text class="title" x="80" y="249" text-anchor="middle">12 core 6</text><text class="small" x="80" y="265" text-anchor="middle">readys name group 2</text>
+<rect class="box" x="170" y="230" width="120" height="44" rx="6"/><text class="title" x="230" y="249" text-anchor="middle">13 core 7</text><text class="small" x="230" y="265" text-anchor="middle">readys name group 3</text>
+<rect class="box" x="320" y="230" width="120" height="44" rx="6"/><text class="title" x="380" y="249" text-anchor="middle">14 core 8</text><text class="small" x="380" y="265" text-anchor="middle">readys name group 0</text>
+<rect class="box" x="470" y="230" width="120" height="44" rx="6"/><text class="title" x="530" y="249" text-anchor="middle">15 core 9</text><text class="small" x="530" y="265" text-anchor="middle">readys name group 1</text>
+
+<rect class="box" x="20" y="300" width="120" height="44" rx="6"/><text class="title" x="80" y="319" text-anchor="middle">16 core 10</text><text class="small" x="80" y="335" text-anchor="middle">readys name group 2</text>
+<rect class="box" x="170" y="300" width="120" height="44" rx="6"/><text class="title" x="230" y="319" text-anchor="middle">17 core 11</text><text class="small" x="230" y="335" text-anchor="middle">readys name group 3</text>
+<rect class="box" x="320" y="300" width="120" height="44" rx="6"/><text class="title" x="380" y="319" text-anchor="middle">18 core 12</text><text class="small" x="380" y="335" text-anchor="middle">readys name group 0</text>
+<rect class="box" x="470" y="300" width="120" height="44" rx="6"/><text class="title" x="530" y="319" text-anchor="middle">19 core 13</text><text class="small" x="530" y="335" text-anchor="middle">readys name group 1</text>
+
+<rect class="box" x="20" y="370" width="120" height="44" rx="6"/><text class="title" x="80" y="389" text-anchor="middle">20 core 14</text><text class="small" x="80" y="405" text-anchor="middle">readys name group 2</text>
+<rect class="box" x="170" y="370" width="120" height="44" rx="6"/><text class="title" x="230" y="389" text-anchor="middle">21 core 15</text><text class="small" x="230" y="405" text-anchor="middle">readys name group 3</text>
+<rect class="box soft" x="320" y="370" width="120" height="44" rx="6"/><text class="small" x="380" y="389" text-anchor="middle">router, no node</text><text class="small" x="380" y="405" text-anchor="middle">grid_5_2</text>
+<rect class="box soft" x="470" y="370" width="120" height="44" rx="6"/><text class="small" x="530" y="389" text-anchor="middle">router, no node</text><text class="small" x="530" y="405" text-anchor="middle">grid_5_3</text>
+</g>
+<text class="small" x="20" y="445">Columns 0 to 3 left to right, rows 0 to 5 top to bottom. Every line is two streams, one each way.</text>
+<text class="small" x="20" y="461">A router is named grid_{row}_{column}.</text>
+</svg>
+</div>
+<figcaption>The grid as <code>Cluster.cluster</code> and <code>Mandelbrot.designOf</code> build it for <code>boardShape</code>: 22 nodes, one to a router, four columns. Core <em>k</em> is wired to lane group <em>k</em> mod 4: a storer on it names that group when it says it is ready, and the asker on core 0 sends the row there. With the lanes as nodes the design has run on the KV260 (2026-12-12, with the fixed-rows program, in which each core sent its own rows).</figcaption>
+</figure>
+
+<h2 id="routing">How a router decides</h2>
+<p>A router's <code>choose</code> reads the node number at the top of a message's first cell and splits it into its row, its column and its place at the router. It decides in this order.</p>
+<ol>
+<li>If the number is not below the count of nodes, the message goes to the output called <code>nowhere</code>.</li>
+<li>If the column part is not this router's column, the message goes <code>west</code> when the column is less and <code>east</code> when it is more.</li>
+<li>Otherwise, if the row part is not this router's row, the message goes <code>north</code> when the row is less and <code>south</code> when it is more.</li>
+<li>Otherwise the message is for a node at this router, and goes to <code>node_{place}</code>.</li>
+</ol>
+<p>So a message first travels east or west along the row it started in until it is in its destination's column, and then north or south along that column. It turns once at most. Two messages for the same node always share the last part of their way, down that node's column. A side that does not exist at the edge of the grid is replaced by <code>nowhere</code>.</p>
+
+<h2 id="router">Inside one router</h2>
+<p>A router has an input for each of its own nodes and for each neighbour, and an output for each of its own nodes, for each neighbour, and <code>nowhere</code>. A router in the middle of the board grid has five inputs and six outputs.</p>
+
+<figure>
+<div class="frame">
+<svg class="diagram" viewBox="0 0 700 300" width="700" role="img" aria-label="Inside a router: each input is buffered and routed, each output merges whole messages">
+<text class="title" x="20" y="20">Inputs</text><text class="title" x="560" y="20">Outputs</text>
+<rect class="box" x="130" y="36" width="130" height="40" rx="6"/><text class="title" x="195" y="54" text-anchor="middle">Both stage</text><text class="small" x="195" y="69" text-anchor="middle">66 flip-flops</text>
+<rect class="box" x="130" y="116" width="130" height="40" rx="6"/><text class="title" x="195" y="134" text-anchor="middle">Both stage</text><text class="small" x="195" y="149" text-anchor="middle">66 flip-flops</text>
+<rect class="box" x="130" y="196" width="130" height="40" rx="6"/><text class="title" x="195" y="214" text-anchor="middle">Both stage</text><text class="small" x="195" y="229" text-anchor="middle">66 flip-flops</text>
+<rect class="box accent" x="290" y="36" width="110" height="40" rx="6"/><text class="title" x="345" y="54" text-anchor="middle">messageRoute</text><text class="small" x="345" y="69" text-anchor="middle">way held to last</text>
+<rect class="box accent" x="290" y="116" width="110" height="40" rx="6"/><text class="title" x="345" y="134" text-anchor="middle">messageRoute</text><text class="small" x="345" y="149" text-anchor="middle">way held to last</text>
+<rect class="box accent" x="290" y="196" width="110" height="40" rx="6"/><text class="title" x="345" y="214" text-anchor="middle">messageRoute</text><text class="small" x="345" y="229" text-anchor="middle">way held to last</text>
+<rect class="box accent" x="500" y="36" width="120" height="40" rx="6"/><text class="title" x="560" y="54" text-anchor="middle">messageMerge</text><text class="small" x="560" y="69" text-anchor="middle">a message at a time</text>
+<rect class="box accent" x="500" y="116" width="120" height="40" rx="6"/><text class="title" x="560" y="134" text-anchor="middle">messageMerge</text><text class="small" x="560" y="149" text-anchor="middle">a message at a time</text>
+<rect class="box soft" x="500" y="196" width="120" height="40" rx="6"/><text class="title" x="560" y="214" text-anchor="middle">nowhere</text><text class="small" x="560" y="229" text-anchor="middle">dropped, undelivered</text>
+<text class="small" x="20" y="60">from node_0</text><text class="small" x="20" y="140">from west</text><text class="small" x="20" y="220">from north …</text>
+<line class="wire" x1="90" y1="56" x2="124" y2="56"/><polygon class="head" points="130,56 122,52 122,60"/>
+<line class="wire" x1="90" y1="136" x2="124" y2="136"/><polygon class="head" points="130,136 122,132 122,140"/>
+<line class="wire" x1="96" y1="216" x2="124" y2="216"/><polygon class="head" points="130,216 122,212 122,220"/>
+<line class="wire" x1="260" y1="56" x2="290" y2="56"/><line class="wire" x1="260" y1="136" x2="290" y2="136"/><line class="wire" x1="260" y1="216" x2="290" y2="216"/>
+<line class="wire" x1="400" y1="50" x2="500" y2="50"/><line class="wire" x1="400" y1="58" x2="500" y2="130"/><line class="wire soft" x1="400" y1="66" x2="500" y2="210"/>
+<line class="wire" x1="400" y1="130" x2="500" y2="58"/><line class="wire" x1="400" y1="138" x2="500" y2="138"/><line class="wire soft" x1="400" y1="146" x2="500" y2="218"/>
+<line class="wire" x1="400" y1="210" x2="500" y2="66"/><line class="wire" x1="400" y1="218" x2="500" y2="146"/><line class="wire soft" x1="400" y1="226" x2="500" y2="226"/>
+<line class="wire" x1="620" y1="56" x2="654" y2="56"/><polygon class="head" points="660,56 652,52 652,60"/>
+<line class="wire" x1="620" y1="136" x2="654" y2="136"/><polygon class="head" points="660,136 652,132 652,140"/>
+<text class="small" x="630" y="46">to node_0</text><text class="small" x="630" y="126">to east …</text>
+<text class="small" x="20" y="270">Every input reaches every output. Three inputs and three outputs are drawn; a router in the middle of the grid has five and six.</text>
+</svg>
+</div>
+<figcaption>One router. Each input is registered and routed on its own; each output takes whole messages from whichever inputs want it, in turn.</figcaption>
+</figure>
+
+<div class="scroll"><table>
+<tr><th>Part</th><th>Where</th><th>What it does</th><th>What it holds</th></tr>
+<tr><td><code>connectAs Connection.Both</code></td><td>every input</td><td>Cuts both directions of the handshake with registers: the beat going forward and the ready going back. This is the registered stage a hop.</td><td><span class="k regs">Registers</span> Two beats of 33 bits: 66 flip-flops and about 33 LUTs.</td></tr>
+<tr><td><code>messageRoute</code></td><td>every input</td><td>Runs <code>choose</code> on a message's first cell and offers the message to that one output. Keeps the choice from the first beat to the last.</td><td><span class="k regs">Registers</span> <code>{input}_inside</code> (1 bit) and <code>{input}_held</code> (the output's index).</td></tr>
+<tr><td><code>messageMerge</code></td><td>every output to a node or a neighbour</td><td>Takes one input's message from its first beat to its last, then the next input's. The inputs take turns: <code>roundRobinPick</code> from <code>{output}_turn</code>, which moves past an input when its message ends.</td><td><span class="k regs">Registers</span> <code>{output}_busy</code>, <code>{output}_owner</code>, <code>{output}_turn</code>.</td></tr>
+<tr><td><code>nowhere</code></td><td>one a router</td><td>Always ready. A beat offered to it is dropped and sets <code>grid_undelivered</code>, which stays up.</td><td><span class="k regs">Registers</span> One bit for the whole grid.</td></tr>
+</table></div>
+<p>A router has no queue and no memory. Its only storage is the two beats of each input's stage.</p>
+
+<h2 id="hop">A message crossing two routers</h2>
+<figure>
+<pre class="seq" data-label="A three-beat message crosses two routers while a second message waits for the same output">
+actors: s=Sending node | a=Router A | b=Router B | d=Destination node | o=Another input of router B
+s -> a : beat 1: destination
+note a : input stage registers the beat. messageRoute reads the node number and picks the output towards B.
+a -> b : beat 1, a cycle later
+s -> a : beat 2
+note b : messageRoute at B picks the output node_0. Its messageMerge is free and gives the output to this input: busy, owner.
+b -> d : beat 1
+o -> b : first beat of a second message for the same node
+note b : the second message's input holds its beat. The output belongs to the first message until its last beat.
+a -> b : beat 2
+s -> a : beat 3, last
+b -> d : beat 2
+a -> b : beat 3, last
+note a : inside is cleared: the next message on this input is routed afresh.
+b -> d : beat 3, last
+note b : busy is cleared and the turn moves on.
+b -> d : the second message's first beat
+</pre>
+<figcaption>A message of three beats from a node at router A to a node at router B. Each router's input stage adds a registered step, so a beat moves one router a cycle while nothing holds it. A second message that wants the same output waits, whole, until the first message's last beat has gone.</figcaption>
+</figure>
+
+<h2 id="consequences">What follows from this design</h2>
+<ul>
+<li><strong>Nothing is lost and nothing is reordered within a message.</strong> A message's cells arrive together and in order, because an output belongs to one message from its first beat to its last.</li>
+<li><strong>There are no queues.</strong> A message that cannot move stays in the input stages of the routers along its way.</li>
+<li><strong>A message holds every output it has reached for its whole length.</strong> A long message, or one whose sender is slow to offer its later beats, keeps other messages off those outputs meanwhile.</li>
+<li><strong>A destination that is not ready holds the message in the routers behind it.</strong> Any other message whose way shares one of those outputs waits too, even when its own destination is free. This is head-of-line blocking.</li>
+<li><strong>A sender chooses its destination knowing nothing about who is busy.</strong> The network delivers to the node named and has no say.</li>
+</ul>
+<div class="note open"><p><strong>Measured, simulator, 2026-12-11.</strong> With the lanes in eight groups, a request for a group whose lanes were all busy parked in the grid and blocked requests for another group that shared its column. Lanes stood with no row 25.2% of the time. A queue of 1,024 beats in front of each group brought that to 1.9%, and so did giving each group a column of its own (1.7%); a queue of 16 beats did nothing. Wider grids on their own were slower, not faster.</p></div>
+
+<h2 id="leaves">Leaves: several units sharing one place</h2>
+<p><code>messageLeaves name leaves</code> makes a list of nodes look like one node to whatever connects the nodes. It hands back a <code>MessagePorts</code> for the group and a bit, <code>undelivered</code>. A leaf's number is the group's number with the leaf's own beneath it, counted from one, so each leaf is told <code>cat node (index + 1)</code> as its <code>node</code>.</p>
+
+<figure>
+<div class="frame">
+<svg class="diagram" viewBox="0 0 700 250" width="700" role="img" aria-label="A leaf group: one registered stage and a pick going down, a stage a leaf and one merge going up">
+<rect class="box" x="20" y="95" width="110" height="50" rx="6"/><text class="title" x="75" y="117" text-anchor="middle">Router</text><text class="small" x="75" y="133" text-anchor="middle">one node's ports</text>
+<rect class="box" x="180" y="40" width="110" height="44" rx="6"/><text class="title" x="235" y="59" text-anchor="middle">Forward stage</text><text class="small" x="235" y="74" text-anchor="middle">going down</text>
+<rect class="box accent" x="330" y="40" width="120" height="44" rx="6"/><text class="title" x="390" y="59" text-anchor="middle">Pick the leaf</text><text class="small" x="390" y="74" text-anchor="middle">named, or first ready</text>
+<rect class="box" x="560" y="20" width="110" height="34" rx="6"/><text class="title" x="615" y="42" text-anchor="middle">Leaf 1</text>
+<rect class="box" x="560" y="68" width="110" height="34" rx="6"/><text class="title" x="615" y="90" text-anchor="middle">Leaf 2</text>
+<rect class="box soft" x="560" y="116" width="110" height="34" rx="6"/><text class="small" x="615" y="138" text-anchor="middle">… leaf n</text>
+<rect class="box accent" x="180" y="170" width="110" height="44" rx="6"/><text class="title" x="235" y="189" text-anchor="middle">messageMerge</text><text class="small" x="235" y="204" text-anchor="middle">going up</text>
+<rect class="box" x="330" y="170" width="120" height="44" rx="6"/><text class="title" x="390" y="189" text-anchor="middle">Forward stage</text><text class="small" x="390" y="204" text-anchor="middle">one for each leaf</text>
+<path class="wire" d="M130 108 H155 V62 H174"/><polygon class="head" points="180,62 172,58 172,66"/>
+<line class="wire" x1="290" y1="62" x2="324" y2="62"/><polygon class="head" points="330,62 322,58 322,66"/>
+<path class="wire" d="M450 55 H500 V37 H554"/><polygon class="head" points="560,37 552,33 552,41"/>
+<path class="wire" d="M450 68 H500 V85 H554"/><polygon class="head" points="560,85 552,81 552,89"/>
+<path class="wire" d="M670 37 H690 V192 H456"/><polygon class="head" points="450,192 458,188 458,196"/>
+<path class="wire" d="M670 85 H690"/>
+<line class="wire" x1="330" y1="192" x2="296" y2="192"/><polygon class="head" points="290,192 298,188 298,196"/>
+<path class="wire" d="M180 192 H155 V132 H136"/><polygon class="head" points="130,132 138,128 138,136"/>
+</svg>
+</div>
+<figcaption>A leaf group. All its leaves share one way down and one way up.</figcaption>
+</figure>
+
+<h3>Going down</h3>
+<p>A beat from the router passes one registered stage (<code>connectAs Connection.Forward</code>). The field <code>{name}_named</code> is the leaf bits of the message's first cell. The way a message goes, <code>{name}_route</code>, is decided at its first beat and kept in <code>{name}_held</code> while <code>{name}_inside</code> is up.</p>
+<div class="scroll"><table>
+<tr><th>Leaf bits of the first cell</th><th>Where the message goes</th></tr>
+<tr><td>A leaf's number, 1 to the count</td><td>That leaf. The message waits at the stage until the leaf is ready.</td></tr>
+<tr><td>Zero</td><td>The lowest numbered leaf whose <code>arriving.ready</code> is up at that moment (<code>priorityPick</code>). When none is ready the message waits at the stage, and so does everything behind it.</td></tr>
+<tr><td>A number above the count</td><td>Dropped, a beat a cycle, and <code>{name}_undelivered</code> is set and stays up.</td></tr>
+</table></div>
+<p>The pick for zero is by priority, lowest first, and not in turn. It reads only <code>ready</code>. For that to mean "free", a leaf must not look ready when it is busy: <code>messageCells</code> begins a message only while what takes its beats is ready for one. Before that rule a busy lane accepted every beat of a request but the last, the pick chose it, and a row sat behind a lane that was at work (45,469 cycles against 13,737 on the small picture).</p>
+
+<h3>Going up</h3>
+<p>Each leaf's <code>leaving</code> stream passes a registered stage of its own, and the stages meet in one <code>messageMerge</code>, <code>{name}_up</code>, which gives the way up to one leaf's message at a time, the leaves taking turns.</p>
+
+<h3>What sharing costs</h3>
+<ul>
+<li>A message for one leaf waits behind a message for another, in both directions.</li>
+<li>A message from a leaf to its sibling goes up to the router and comes back down.</li>
+<li>"Whichever leaf is ready" does not keep one sender's messages in order across leaves.</li>
+</ul>
+
+<h2 id="adapters">A unit as a node</h2>
+<p>Three library functions put a stream unit among the messages.</p>
+<div class="scroll"><table>
+<tr><th>Function</th><th>What it does</th><th>What it holds</th></tr>
+<tr><td><code>messageCells name cellWidth fields arriving</code></td><td>Turns messages of a fixed number of cells into a stream with a beat a message. The address beat is taken and discarded, each cell but the last is kept in a register, and the stream is valid while the last cell is offered. A message that ends early is dropped. The first beat of a message is taken only while the stream's taker is ready.</td><td><span class="k regs">Registers</span> <code>{name}_at</code>, and a cell for every field but the last.</td></tr>
+<tr><td><code>cellsMessage name cellWidth beats</code></td><td>Turns a stream's beats into messages. A beat's first field is the destination and the rest are the cells. A beat is taken whole into registers and then sent a cell a cycle, so the unit that offered it is free the next cycle.</td><td><span class="k regs">Registers</span> <code>{name}_holding</code>, <code>{name}_at</code>, and a cell for every field.</td></tr>
+<tr><td><code>messageServe io operands results work</code></td><td><code>messageCells</code>, then <code>work</code>, then <code>cellsMessage</code>, on a node's ports. It also drives the node's <code>address</code>: its number with zero beneath. Every operand and result must be a cell wide.</td><td>The two above.</td></tr>
+<tr><td><code>messageNode name cellWidth nodeBits unit work</code></td><td><code>messageServe</code> over a unit's own operands and results, as a module.</td><td>The same.</td></tr>
+</table></div>
+<p>A lane is the worked example: see <a href="lanes.html#node">the lane as a node</a>.</p>
+
+<h2 id="pair">Two nodes with no router</h2>
+<p><code>messagePair first second</code> numbers two nodes zero and one and wires each one's <code>leaving</code> straight to the other's <code>arriving</code>. The REPL design uses it: the host's bridge is node zero among the debug ports and the core is node one.</p>
+
+<h2 id="bridge">The host's end</h2>
+<p><code>messageBridge</code> is a node a host program drives through registers, a cell a register access. <code>messageBridgeOver</code> is the same thing over a board's values and pulses.</p>
+<div class="scroll"><table>
+<tr><th>Register</th><th>Access</th><th>What it is</th></tr>
+<tr><td><code>send_cell</code></td><td>written</td><td>The cell to send next.</td></tr>
+<tr><td><code>send</code>, <code>send_last</code></td><td>pulses</td><td>Send <code>send_cell</code>, with more of the message to come, or as its last.</td></tr>
+<tr><td><code>send_ready</code></td><td>read</td><td>The last cell sent has gone and another may be sent.</td></tr>
+<tr><td><code>arrived</code>, <code>arrived_last</code>, <code>arrived_cell</code></td><td>read</td><td>A cell of an arriving message is waiting, whether it is the last, and the cell.</td></tr>
+<tr><td><code>take</code></td><td>pulse</td><td>The waiting cell has been read; let the next come.</td></tr>
+</table></div>
+<p>The Mandelbrot design has no bridge. Its host starts the program with a pulse and reads counters; see <a href="debug.html">host and debug port</a>.</p>
+
+<h2 id="cost">What routing costs</h2>
+<h3>The grid in a routed build</h3>
+<p>Build A of 2026-12-11, placed and routed, with LUTs counted by the name of the signal each drives. That build had 19 nodes (the farm was one node) and its grid took 10,000 LUTs.</p>
+<div class="scroll"><table>
+<tr><th>Part of the grid</th><th class="n">LUTs</th><th class="n">Share</th></tr>
+<tr><td>Output multiplexers: choosing which input's beat an output carries</td><td class="n">4,056</td><td class="n">41%</td></tr>
+<tr><td>Input buffers: the <code>Both</code> stage</td><td class="n">2,645</td><td class="n">26%</td></tr>
+<tr><td>Deciding: <code>choose</code> and the merges' turns</td><td class="n">2,255</td><td class="n">23%</td></tr>
+<tr><td>Handshake</td><td class="n">958</td><td class="n">10%</td></tr>
+<tr><td>The grid</td><td class="n">10,000</td><td class="n"></td></tr>
+</table></div>
+<p>That grid had 81 router inputs, 123 LUTs each. Only 19 of them belonged to a node: the rest were the links between routers. It came to about 526 LUTs a router and about 590 a node.</p>
+<div class="note"><p>These figures are from before the lanes became nodes. Today's design has 22 nodes on the grid and has not been built for the board, so its grid has not been measured.</p></div>
+
+<h3>Router shapes, synthesised alone</h3>
+<p>Routing alone, with stub nodes that are wires, synthesised out of context at a 6 ns clock and not placed.</p>
+<div class="scroll"><table>
+<tr><th>Shape</th><th class="n">LUTs a node</th><th class="n">Flip-flops a node</th></tr>
+<tr><td>Grid, 16 nodes, one to a router</td><td class="n">500</td><td class="n">310</td></tr>
+<tr><td>Grid, 64 nodes, one to a router</td><td class="n">655</td><td class="n">352</td></tr>
+<tr><td>Grid, 64 nodes, four to a router</td><td class="n">313</td><td class="n">139</td></tr>
+<tr><td>Grid, 64 nodes, eight to a router</td><td class="n">360</td><td class="n">108</td></tr>
+<tr><td>Grid, 64 nodes, sixteen to a router</td><td class="n">456</td><td class="n">96</td></tr>
+<tr><td>Leaf group, a <code>Forward</code> stage a leaf (what <code>messageLeaves</code> builds)</td><td class="n">15 to 16</td><td class="n">36 to 45</td></tr>
+<tr><td>Leaf group, a <code>Both</code> stage a leaf</td><td class="n">54 to 62</td><td class="n">71 to 87</td></tr>
+</table></div>
+<p>One node to a router is the dearest shape, because every node then pays for a whole router's links to its neighbours. A leaf costs about a thirtieth of a grid node and gives up its own path to every other node in return.</p>
+
+<h2 id="open">Open</h2>
+<div class="note"><p>Senders choose destinations with no knowledge of who is busy, and the network does not steer. That is decided (2026-12-12): choosing among actors by load is not done on a message's path. A program that has a great deal of work shares it out itself, as the Mandelbrot program does by having each thread ask for one row at a time. A monitor that is told how the cores are doing and repoints destinations may come later; nothing of it is designed.</p></div>
+
+<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+</main>
+</body>
+</html>

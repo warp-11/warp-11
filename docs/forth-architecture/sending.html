@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forth Sending</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<main data-page="sending">
+<h1>Sending</h1>
+<p class="lead">A thread sends a message by popping its destination and then its cells into a set of registers the core has one of. When the last cell is in, the message leaves those registers a beat a cycle into a queue, and from the queue it goes either to the grid or straight back into the same core.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code> (the block that begins "Sending: one thread holds the message being made"), <code>hdl/Warp11.Forth/Compiler.fs</code> (<code>send</code> and <code>spawn</code>), <code>hdl/Warp11.Forth/Ports.fs</code> (<code>SendTo</code>, <code>SendCell</code>), <code>hdl/Warp11/Messages.fs</code> (<code>messageMerge</code>, <code>messageRoute</code>). Numbers are for the board build: 32-bit cells, a message of at most 4 cells, a queue of 128 beats.</p>
+
+<h2 id="program">What the program writes</h2>
+<pre class="code">with 10 20 friend send</pre>
+<p><code>with</code> marks the depth of the data stack and compiles to nothing. The words after it push the message's cells and then its destination. <code>send</code> counts what was pushed since <code>with</code> and compiles to one instruction that takes the destination and one instruction a cell:</p>
+<div class="scroll"><table>
+<tr><th>Instruction</th><th>External operation</th><th>What it does</th></tr>
+<tr><td>1</td><td><code>SendTo</code></td><td>Pops the destination into <code>send_destination</code> and claims sending for this thread.</td></tr>
+<tr><td>2</td><td><code>SendCell false</code></td><td>Pops a cell into the next <code>send_made_n</code> register.</td></tr>
+<tr><td>3</td><td><code>SendCell true</code></td><td>Pops the message's last-popped cell, and lets the message go.</td></tr>
+</table></div>
+<p>A message of <em>n</em> cells is <em>n</em> + 1 instructions: <em>n</em> - 1 of <code>SendCell false</code> and one of <code>SendCell true</code> at the end. Each is an external instruction that moves the data stack down by one and takes no result. When sending is open to the thread each one completes in the cycle it runs, so a thread that keeps the turn sends a two-cell message in three cycles of instructions.</p>
+<p><code>spawn</code> compiles the same way, with the started word's address pushed as a literal just before the final <code>SendCell true</code>. See <a href="threads.html#creation">Making a thread</a>.</p>
+
+<h2 id="order">The order of a message's cells</h2>
+<p>The message is filled as a stack and emptied from the top, which puts its cells on the wire in the order they were written in the source. Working through <code>with 10 20 friend send</code>:</p>
+<div class="scroll"><table>
+<tr><th>Step</th><th>Data stack before, top at the right</th><th>Popped</th><th>Goes to</th><th><code>send_count</code> after</th></tr>
+<tr><td><code>SendTo</code></td><td class="mono">10 20 friend</td><td class="mono">friend</td><td><code>send_destination</code></td><td class="n">0</td></tr>
+<tr><td><code>SendCell false</code></td><td class="mono">10 20</td><td class="mono">20</td><td><code>send_made_0</code></td><td class="n">1</td></tr>
+<tr><td><code>SendCell true</code></td><td class="mono">10</td><td class="mono">10</td><td><code>send_made_1</code></td><td class="n">2</td></tr>
+</table></div>
+<p>The whole-marked cell also sets <code>send_leaving</code> and <code>send_heading</code>, and loads <code>send_at</code> with the index it has just written, 1. The beats then leave like this:</p>
+<div class="scroll"><table>
+<tr><th>Beat</th><th><code>send_heading</code></th><th><code>send_at</code></th><th>Cell on <code>send_out_cell</code></th><th><code>send_out_last</code></th></tr>
+<tr><td class="n">1</td><td class="n">1</td><td class="n">1</td><td><code>send_destination</code>: <span class="mono">friend</span></td><td class="n">0</td></tr>
+<tr><td class="n">2</td><td class="n">0</td><td class="n">1</td><td><code>send_made_1</code>: <span class="mono">10</span></td><td class="n">0</td></tr>
+<tr><td class="n">3</td><td class="n">0</td><td class="n">0</td><td><code>send_made_0</code>: <span class="mono">20</span></td><td class="n">1</td></tr>
+</table></div>
+<p>So the message on the wire is <span class="mono">[friend; 10; 20]</span>: the destination, then the cells in source order. The receiver's <code>receive ( a b )</code> gets 10 and then 20.</p>
+<p>The registers are <code>send_destination</code> (32 bits), <code>send_made_0</code> to <code>send_made_3</code> (32 bits each on the board, one a cell of <code>depths.message</code>), <code>send_count</code> and <code>send_at</code> (3 bits each, <code>bitsToHold (message + 1)</code>), and the bits <code>send_claimed</code>, <code>send_leaving</code> and <code>send_heading</code> with the 5-bit <code>send_claimant</code>.</p>
+
+<h2 id="claim">The claim: one message at a time a core</h2>
+<p>A core has one set of message registers, so one thread at a time makes a message. <code>SendTo</code> sets <code>send_claimed</code> and records the thread's slot in <code>send_claimant</code>. The claim is dropped in the cycle the message's last beat leaves the registers.</p>
+<p>The three send instructions are puts. A put runs only when it is open (<code>put_open</code>), and for sending that means:</p>
+<div class="scroll"><table>
+<tr><th>Instruction</th><th>Open when</th></tr>
+<tr><td><code>SendTo</code></td><td><code>send_claimed</code> is down: nobody is making a message and none is still leaving the registers.</td></tr>
+<tr><td><code>SendCell</code></td><td><code>send_mine</code>: sending is claimed, the claimant is this thread (<code>slot_3</code>), and the message is not already leaving.</td></tr>
+</table></div>
+<p>A put that is not open does not park the thread. It raises <code>retries</code>, which pushes the thread to the tail of the run queue with its program counter unchanged, and the thread tries the same instruction on its next turn. So a second thread that wants to send while the first holds the claim goes round the ring until the claim is free. A thread that sends two messages back to back waits the same way for its own first message to finish leaving the registers.</p>
+<p>A thread that is switched out between its <code>SendTo</code> and its last <code>SendCell</code> keeps the claim while it is away. No other thread of the core can begin a message until it comes back and finishes.</p>
+
+<h2 id="sequence">From the first instruction to the beats leaving</h2>
+<figure>
+<pre class="seq" data-label="A thread sending a message of two cells, cycle by cycle">
+actors: t=Thread in the third stage | s=Message registers (send_*) | m=send_merge | q=send_queue, 128 beats | r=send_route
+[cycle 0] t -> s : SendTo runs: send_claimed is down so the put is open. The top goes to send_destination, send_claimant is the slot, send_count is 0
+[cycle 1] t -> s : SendCell false: send_mine is up. The top goes to send_made_0; send_count is 1
+[cycle 2] t -> s : SendCell true: the top goes to send_made_1; send_count is 2; send_leaving and send_heading go up; send_at is 1
+note t : the thread is done with the message and runs its next instruction
+[cycle 3] s -> m : beat 1: send_destination, not last. send_heading goes down
+[cycle 4] s -> m : beat 2: send_made_1, not last. send_at is 0
+[cycle 5] s -> m : beat 3: send_made_0, last. send_leaving and send_claimed go down
+m -> q : whole messages, the threads' and the core's reports in turn
+q -> r : the queue's head beat
+r -> r : the first beat's node bits against the core's own number: here or away, held to the message's last beat
+</pre>
+<figcaption>Sending <code>with 10 20 friend send</code>. Cycles 0 to 2 assume the thread keeps the turn and sending is free. Cycles 3 to 5 assume <code>send_out_ready</code> is up each cycle: the merge is not in the middle of a report and the queue has room. The stage the queue itself adds between a beat going in and coming out was not measured for this page.</figcaption>
+</figure>
+
+<h2 id="path">The path out of the core</h2>
+<pre class="flow">
+Message registers :: send_destination, send_made_0..3; a beat a cycle while send_leaving -> send_merge :: whole messages, in turn with the core's reports -> send_queue :: 128 beats of a cell and a last mark -> send_route :: reads the node bits of each message's first cell
+send_route, here :: the destination's node is this core -> send_local_* :: one input of the core's own inbox merge -> The core's intake :: as if it had come from the grid
+send_route, away :: any other node -> messages_leaving :: the core's port to whatever connects the nodes
+</pre>
+<div class="scroll"><table>
+<tr><th>Stage</th><th>Kind</th><th>What it does</th></tr>
+<tr><td>Message registers</td><td><span class="k regs">Registers</span></td><td>Hold one message while a thread fills it and while it leaves.</td></tr>
+<tr><td><code>send_merge</code></td><td><span class="k regs">Registers</span></td><td><code>messageMerge</code> of the threads' messages and the reports. A stream owns the merge from its first beat to its last, and the two take turns (<code>send_merge_turn</code>). Present only when the build has reports.</td></tr>
+<tr><td><code>send_queue</code></td><td><span class="k fifo">Queue</span></td><td><code>streamFifo</code> of <code>depths.outgoing</code> beats, 128 on the board, each 33 bits. It is what lets a thread finish a send while the grid is slow.</td></tr>
+<tr><td><code>send_route</code></td><td><span class="k regs">Registers</span></td><td><code>messageRoute</code> to two streams. The choice is made from a message's first cell, bits 31:27 against the core's <code>messages_node</code>, and held in <code>send_route_held</code> until the last beat.</td></tr>
+</table></div>
+<p>The routed build of 2026-12-11 counts one block RAM a core under sending. By its size that is <code>send_queue</code> (128 words of 33 bits); the build report was not read to confirm which memory it is.</p>
+
+<h3 id="local">A message for a thread of the same core</h3>
+<p>A message whose destination names the sending core never touches the grid. <code>send_route</code> hands it to <code>send_local_cell</code>, <code>send_local_last</code> and <code>send_local_valid</code>, which are the second input of the core's <code>inbox</code> merge beside the beats arriving from the network. From there it is landed and filed like any other message, as <a href="mail.html">Receiving and mailboxes</a> describes. This is also the path of <code>this-core spawn</code>.</p>
+<p>The check is on the node bits alone, so a message to the core's own thread creator and a message to one of its threads both stay inside.</p>
+
+<h2 id="blocks">What holds a sender back</h2>
+<div class="scroll"><table>
+<tr><th>Cause</th><th>Signal to look at</th><th>Effect on the sending thread</th></tr>
+<tr><td>Another thread holds the claim, or this thread's last message is still leaving.</td><td><code>send_claimed</code> up, <code>send_mine</code> down for this thread</td><td><code>SendTo</code> retries: the thread goes to the tail of the run queue.</td></tr>
+<tr><td><code>send_queue</code> is full.</td><td><code>send_out_ready</code> down while <code>send_leaving</code> is up</td><td>The message stays in the registers and the claim stays held. The thread that sent it runs on, but its next <code>SendTo</code>, and every other thread's, retries.</td></tr>
+<tr><td>A report is passing through <code>send_merge</code>.</td><td><code>send_merge_busy</code> with the reports stream as owner</td><td>The same, for the four beats of the report.</td></tr>
+<tr><td>The grid does not take beats.</td><td><code>messages_leaving_ready</code> down</td><td>Nothing until the queue fills. Then as for a full queue.</td></tr>
+<tr><td>The core's own intake does not take local beats.</td><td><code>send_local_ready</code> down</td><td>The message at the queue's head waits, and every message behind it waits with it, whether for here or away.</td></tr>
+</table></div>
+<p>A send never parks a thread. A sender that cannot send spends its turns retrying, which costs the turn each time but keeps it in the ring.</p>
+<p>The queue has one head, so a message for a busy destination holds back messages behind it that are for other destinations.</p>
+
+<h2 id="spills">A message too long</h2>
+<p>A <code>SendCell</code> that runs when <code>send_count</code> already equals <code>depths.message</code> (4 on the board) raises <code>send_spills</code>. The cell is not stored and the core's <code>fault</code> goes up and stays up. The compiler refuses a program whose longest message is more than the kind states (<code>program.messageCells</code> against <code>depths.message</code>), so this can only happen to code that reaches the core after it is built.</p>
+<p>What becomes of the claim after a spill was not verified: the thread is not stopped by the spill itself, and whether its message still leaves depends on whether the spilled cell was the whole-marked one.</p>
+
+<h2 id="cost">Measured area, and an open cost</h2>
+<p>In the routed build of 2026-12-11 sending is 171 LUTs, 266 flip-flops and 1 block RAM a core.</p>
+<div class="note open"><p>Most of the flip-flops are the message itself. A message is built in registers: the destination and <code>depths.message</code> cells of 32 bits each, which is 5 times 32, or 160 flip-flops on the board, and the cells are read out through a multiplexer on <code>send_at</code>. Both grow with the longest message a kind allows, for every core, whether or not its program sends messages that long.</p></div>
+
+<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+</main>
+</body>
+</html>

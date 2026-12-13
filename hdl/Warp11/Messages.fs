@@ -120,7 +120,9 @@ let messageMerge (name: string) (inputs: Stream<Expr list> list) : Stream<Expr l
 
 /// Messages of `fields` cells after their address, as a stream: a beat a
 /// message, its cells the beat's fields. A message that ends early is
-/// dropped.
+/// dropped. A message is begun only while what takes the beats is ready
+/// for one, so what is busy does not look free to whoever is choosing
+/// where to send.
 let messageCells (name: string) (cellWidth: int) (fields: string list) (arriving: Stream<Expr list>) : Stream<Expr list> =
     let count = fields.Length
     let at = reg $"{name}_at" (bitsToHold (count + 1))
@@ -130,8 +132,10 @@ let messageCells (name: string) (cellWidth: int) (fields: string list) (arriving
     let whole = wireBit $"{name}_whole"
     eq at (uint64 count) ==> whole
     let takes = wireBit $"{name}_takes"
-    mux whole ready (lit 1UL 1) ==> arriving.ready
-    (arriving.valid &&& mux whole ready (lit 1UL 1)) ==> takes
+    let open' = wireBit $"{name}_open"
+    mux (whole ||| eq at 0UL) ready (lit 1UL 1) ==> open'
+    open' ==> arriving.ready
+    (arriving.valid &&& open') ==> takes
 
     If takes (fun () ->
         ifElse
@@ -401,6 +405,132 @@ let messageGrid (name: string) (columns: int) (perRouter: int) (nodes: MessagePo
     let undelivered = regBit $"{name}_undelivered"
     If (List.reduce (|||) (List.ofSeq dropped)) (fun () -> 1UL ==> undelivered)
     { undelivered = undelivered }
+
+/// What `messageLeaves` hands back.
+type MessageLeaves =
+    { /// The group, as one node for whatever connects the nodes.
+      messages: MessagePorts
+      /// A message named a leaf that is not there, and was dropped. Stays
+      /// up.
+      undelivered: Expr }
+
+/// `leaves` as one node. A leaf's number is the group's with its own
+/// beneath, counted from one, so a leaf's node numbers are that much longer
+/// than the group's. A message for the group itself, zero beneath its
+/// number, goes to whichever leaf is ready for one; a message that names
+/// a leaf goes to that leaf. Every message a leaf sends goes out through
+/// the group, a message at a time, each leaf taking its turn.
+///
+/// One way down and one way up, so the leaves cost little and share both:
+/// what is for one leaf waits behind what is for another.
+let messageLeaves (name: string) (leaves: MessagePorts list) : MessageLeaves =
+    if List.isEmpty leaves then
+        failwith $"messageLeaves '{name}' has no leaves"
+
+    let count = leaves.Length
+    let leafBits = bitsToHold (count + 1)
+    let cellWidth = leaves.Head.cellWidth
+    let nodeBits = leaves.Head.nodeBits - leafBits
+
+    if nodeBits < 1 then
+        failwith
+            $"messageLeaves '{name}': %d{count} leaves take %d{leafBits} bits of a leaf's node number, and its %d{leaves.Head.nodeBits} leave none for the group"
+
+    for index, leaf in List.indexed leaves do
+        if leaf.cellWidth <> cellWidth || leaf.nodeBits <> leaves.Head.nodeBits then
+            failwith
+                $"messageLeaves '{name}': leaf %d{index} has cells of %d{leaf.cellWidth} bits and node numbers of %d{leaf.nodeBits}; leaf 0 has %d{cellWidth} and %d{leaves.Head.nodeBits}"
+
+    let beat = messageLayout cellWidth
+    let node = wire $"{name}_node" nodeBits
+
+    for index, leaf in List.indexed leaves do
+        cat node (lit (uint64 (index + 1)) leafBits) ==> leaf.node
+
+    // Going down: one registered stage, then the leaf the message is for.
+    let arrivingCell = wire $"{name}_arriving_cell" cellWidth
+    let arrivingLast = wireBit $"{name}_arriving_last"
+    let arrivingValid = wireBit $"{name}_arriving_valid"
+    let arrivingReady = wireBit $"{name}_arriving_ready"
+    registerStreamReady arrivingReady
+
+    let down =
+        ({ payload = [ arrivingCell :> Expr; arrivingLast :> Expr ]
+           valid = arrivingValid
+           ready = arrivingReady
+           layout = beat }: Stream<Expr list>)
+        |> connectAs Connection.Forward
+
+    let cell, last = down.payload[0], down.payload[1]
+    let named = wire $"{name}_named" leafBits
+    slice (cellWidth - nodeBits - 1) (cellWidth - nodeBits - leafBits) cell ==> named
+    let free = wire $"{name}_free" leafBits
+
+    let anyFree, firstFree =
+        priorityPick [ for leaf in leaves -> leaf.arriving.ready ] [ [ for index in 1..count -> lit (uint64 index) leafBits ] ]
+
+    mux anyFree firstFree[0] (lit 0UL leafBits) ==> free
+    let inside = regBit $"{name}_inside"
+    let held = reg $"{name}_held" leafBits
+    let route = wire $"{name}_route" leafBits
+    mux inside held (mux (eq named 0UL) free named) ==> route
+    let takes = wireBit $"{name}_takes"
+
+    selectIndexed
+        route
+        [ for number in 0 .. (1 <<< leafBits) - 1 ->
+              if number = 0 then lit 0UL 1
+              elif number <= count then leaves[number - 1].arriving.ready
+              else lit 1UL 1 ]
+    ==> takes
+
+    takes ==> down.ready
+
+    If (down.valid &&& takes) (fun () ->
+        bnot last ==> inside
+        route ==> held)
+
+    for index, leaf in List.indexed leaves do
+        for target, value in List.zip (leaf.arriving.layout.pack leaf.arriving.payload) [ cell; last ] do
+            value ==> target
+
+        (down.valid &&& eq route (uint64 (index + 1))) ==> leaf.arriving.valid
+
+    let undelivered = regBit $"{name}_undelivered"
+
+    if count < (1 <<< leafBits) - 1 then
+        If (down.valid &&& bnot (lt route (lit (uint64 (count + 1)) leafBits))) (fun () -> 1UL ==> undelivered)
+
+    // Going up: every leaf's messages through a registered stage, onto one.
+    let leavingCell = wire $"{name}_leaving_cell" cellWidth
+    let leavingLast = wireBit $"{name}_leaving_last"
+    let leavingValid = wireBit $"{name}_leaving_valid"
+    let leavingReady = wireBit $"{name}_leaving_ready"
+
+    let up =
+        [ for leaf in leaves -> streamOfOutputPorts leaf.leaving |> connectAs Connection.Forward ]
+        |> messageMerge $"{name}_up"
+
+    up.payload[0] ==> leavingCell
+    up.payload[1] ==> leavingLast
+    up.valid ==> leavingValid
+    leavingReady ==> up.ready
+
+    { messages =
+        { arriving =
+            { payload = [ arrivingCell :> Expr; arrivingLast :> Expr ]
+              valid = arrivingValid
+              ready = arrivingReady
+              layout = beat }
+          leaving =
+            { targets = [ leavingCell :> Expr; leavingLast :> Expr ]
+              valid = leavingValid
+              ready = leavingReady
+              layout = beat }
+          node = node
+          cellWidth = cellWidth
+          nodeBits = nodeBits }
+      undelivered = undelivered }
 
 /// Two nodes wired straight to each other, numbered zero and one: what a
 /// network of two needs, with no router.

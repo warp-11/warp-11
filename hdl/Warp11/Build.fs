@@ -235,6 +235,22 @@ let private audioClockOf (t: BoardTop) : (int * Pin) option =
         | _ -> failwith $"{t.board.name}: an audio clock rate with no AudioClockIn pin"
     | _ -> None
 
+/// One of the processing system's further fabric clocks as the flow needs
+/// it: which of them (`pl_clk1` is 1), the domain it clocks, and its rate.
+type private DomainClock = { index: int; domain: string; hz: int }
+
+/// The processing system's further fabric clocks this top is driven from:
+/// the board's, in its order, for the domains the top actually carries — a
+/// board may offer a clock to a design that never names its domain.
+let private domainClocksOf (t: BoardTop) : DomainClock list =
+    t.board.domainClocks
+    |> List.filter (fun (domain, _) -> t.top.foreignDomains |> List.exists (fun fd -> fd.domainName = domain))
+    |> List.mapi (fun at (domain, hz) -> { index = at + 1; domain = domain; hz = hz })
+
+/// The name the processing system's own constraints give its fabric clock
+/// `index`, which is what a constraint of ours has to ask for.
+let private psClockName (index: int) = $"clk_pl_%d{index}"
+
 let private blockDesignTcl (t: BoardTop) (pinned: Pinned list) (psClock: int) =
     let cell = $"{t.name}_0"
     let bd = $"{snakeOf t.name}_bd"
@@ -259,6 +275,10 @@ let private blockDesignTcl (t: BoardTop) (pinned: Pinned list) (psClock: int) =
           "CONFIG.PSU__USE__IRQ0 {1}"
           "CONFIG.PSU__CRL_APB__PL0_REF_CTRL__SRCSEL {IOPLL}"
           $"CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ {{{megahertz t.board.fabricHz}}}" ]
+        @ [ for clock in domainClocksOf t do
+                yield $"CONFIG.PSU__FPGA_PL%d{clock.index}_ENABLE {{1}}"
+                yield $"CONFIG.PSU__CRL_APB__PL%d{clock.index}_REF_CTRL__SRCSEL {{IOPLL}}"
+                yield $"CONFIG.PSU__CRL_APB__PL%d{clock.index}_REF_CTRL__FREQMHZ {{{megahertz clock.hz}}}" ]
         @ (match memory with
            | Some m ->
                [ for port in masters |> List.map snd |> List.distinct do
@@ -283,6 +303,25 @@ let private blockDesignTcl (t: BoardTop) (pinned: Pinned list) (psClock: int) =
 
             " \\\n  [get_bd_pins rst_audio/ext_reset_in]"
         | None -> "", "", ""
+
+    // A domain on one of the processing system's further clocks gets the
+    // same: that clock to its pin on the top, and a proc_sys_reset of its
+    // own on that clock for its reset.
+    let domainParts =
+        [ for clock in domainClocksOf t ->
+              let reset = $"rst_{clock.domain}"
+              let net = $"zynq_ultra_ps_e_0_pl_clk%d{clock.index}"
+
+              $"set {reset} [ create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 {reset} ]",
+
+              $"connect_bd_net -net {net} [get_bd_pins zynq_ultra_ps_e_0/pl_clk%d{clock.index}] \\\n  [get_bd_pins {cell}/{clock.domain}_clk] \\\n  [get_bd_pins {reset}/slowest_sync_clk]\nconnect_bd_net -net {reset}_peripheral_reset [get_bd_pins {reset}/peripheral_reset] [get_bd_pins {cell}/{clock.domain}_rst]",
+
+              $" \\\n  [get_bd_pins {reset}/ext_reset_in]" ]
+
+    let lines (parts: string list) = parts |> List.filter (fun part -> part <> "") |> String.concat "\n"
+    let audioCells = lines (audioCells :: (domainParts |> List.map (fun (cells, _, _) -> cells)))
+    let audioNets = lines (audioNets :: (domainParts |> List.map (fun (_, nets, _) -> nets)))
+    let audioReset = audioReset + (domainParts |> List.map (fun (_, _, reset) -> reset) |> String.concat "")
 
     let ports =
         [ for p in pinned ->
@@ -389,6 +428,16 @@ let private xdc (pinned: Pinned list) (audio: (int * Pin) option) =
           // paths between the two are false by construction.
           yield "set_clock_groups -asynchronous -group [get_clocks audio_clk]"
       | None -> () ]
+    |> String.concat "\n"
+
+/// The constraints for the processing system's further clocks: each is
+/// taken as unrelated to every other clock. Whatever passes between two
+/// domains is a synchroniser or an asynchronous queue, checked where the
+/// design is elaborated, so those paths are not the timer's to judge. Read
+/// for implementation only: the clocks are the processing system's own, and
+/// it is a closed box while the design around it is synthesised.
+let private domainClocksXdc (clocks: DomainClock list) =
+    [ for clock in clocks -> $"set_clock_groups -asynchronous -group [get_clocks {psClockName clock.index}]" ]
     |> String.concat "\n"
 
 /// The post-implementation timing gate, verbatim from `hardware/vivado/`:
@@ -619,10 +668,12 @@ let private buildTcl (t: BoardTop) (hasPins: bool) =
         | None -> ""
 
     let constraints =
-        if hasPins then
-            $"add_files -norecurse -fileset constrs_1 [file normalize \"${{origin_dir}}/{snake}_pins.xdc\"]"
-        else
-            ""
+        [ if hasPins then
+              $"add_files -norecurse -fileset constrs_1 [file normalize \"${{origin_dir}}/{snake}_pins.xdc\"]"
+          if not (domainClocksOf t).IsEmpty then
+              $"add_files -norecurse -fileset constrs_1 [file normalize \"${{origin_dir}}/{snake}_clocks.xdc\"]"
+              $"set_property used_in_synthesis false [get_files [file normalize \"${{origin_dir}}/{snake}_clocks.xdc\"]]" ]
+        |> String.concat "\n"
 
     $"""# build.tcl — {t.name} for the {t.board.name}, generated by Warp11.Build.
 #
@@ -713,6 +764,12 @@ let private overlayDts (t: BoardTop) (app: string) (psClock: int) =
         else
             ""
 
+    // The fabric's clock and, after it, each further clock a domain of the
+    // design runs on: the processing system numbers them one after another.
+    let pinnedClocks = (psClock, t.board.fabricHz) :: [ for clock in domainClocksOf t -> psClock + clock.index, clock.hz ]
+    let clocks = pinnedClocks |> List.map (fun (index, _) -> $"<&zynqmp_clk %d{index}>") |> String.concat ", "
+    let rates = pinnedClocks |> List.map (fun (_, hz) -> $"<%d{hz}>") |> String.concat ", "
+
     $"""/dts-v1/;
 /plugin/;
 
@@ -728,9 +785,9 @@ let private overlayDts (t: BoardTop) (app: string) (psClock: int) =
         reg = <0x0 0x%x{baseAddr} 0x0 0x%x{apertureRange t.map}>;{interrupts}
         /* Loading a bitstream does not program the PS clock registers, so
          * the clock the design was elaborated for is pinned here. */
-        clocks = <&zynqmp_clk %d{psClock}>;
-        assigned-clocks = <&zynqmp_clk %d{psClock}>;
-        assigned-clock-rates = <%d{t.board.fabricHz}>;
+        clocks = {clocks};
+        assigned-clocks = {clocks};
+        assigned-clock-rates = {rates};
     }};
 }};
 """
@@ -796,6 +853,18 @@ let private writeVivado (dir: string) (t: BoardTop) : BuildOutput =
     let app = snake.Replace('_', '-')
     let pinned = pinGate t
     let audio = audioClockOf t
+    let domainClocks = domainClocksOf t
+
+    // Every domain the top carries has a clock here or the build is refused:
+    // its conjured pins would otherwise be left with nothing driving them.
+    for fd in t.top.foreignDomains do
+        let driven =
+            (fd.domainName = "audio" && audio.IsSome)
+            || domainClocks |> List.exists (fun clock -> clock.domain = fd.domainName)
+
+        if not driven then
+            failwith
+                $"{t.board.name}: '{t.name}' uses clock domain '{fd.domainName}', which this board has no clock for — give it one from the processing system (`withDomainClock \"{fd.domainName}\" <hz>`), or for the audio domain the board's oscillator (`withAudioClock`)"
 
     let psClock =
         match t.board.clock with
@@ -825,6 +894,10 @@ let private writeVivado (dir: string) (t: BoardTop) : BuildOutput =
                []
            else
                [ $"{snake}_pins.xdc", xdc pinned audio + "\n" ])
+        @ (if domainClocks.IsEmpty then
+               []
+           else
+               [ $"{snake}_clocks.xdc", domainClocksXdc domainClocks + "\n" ])
 
     System.IO.Directory.CreateDirectory dir |> ignore
 

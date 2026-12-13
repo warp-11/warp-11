@@ -100,6 +100,16 @@ let private boardNode (b: Board) : JsonObject =
     o["fabricHz"] <- num b.fabricHz
     b.audioClockHz |> Option.iter (fun hz -> o["audioClockHz"] <- num hz)
 
+    if not b.domainClocks.IsEmpty then
+        o["domainClocks"] <-
+            JsonArray(
+                [| for domain, hz in b.domainClocks ->
+                       let clock = JsonObject()
+                       clock["domain"] <- str domain
+                       clock["hz"] <- num hz
+                       clock :> JsonNode |]
+            )
+
     b.hostMemory
     |> Option.iter (fun m ->
         let hm = JsonObject()
@@ -341,6 +351,16 @@ let private readBoard (o: JsonNode) : Result<Board, string> =
                                                             optional o "audioClockHz"
                                                             |> Option.bind (fun v -> asInt "audioClockHz" v |> Result.toOption)
 
+                                                        // Optional likewise: a board with no clock for a domain says nothing.
+                                                        let domainClocks =
+                                                            match optional o "domainClocks" with
+                                                            | Some(:? JsonArray as clocks) ->
+                                                                [ for clock in clocks do
+                                                                      match getString clock "domain", getInt clock "hz" with
+                                                                      | Ok domain, Ok hz -> yield domain, hz
+                                                                      | _ -> () ]
+                                                            | _ -> []
+
                                                         (match optional o "hostMemory" with
                                                          | None -> Ok None
                                                          | Some hm ->
@@ -444,6 +464,7 @@ let private readBoard (o: JsonNode) : Result<Board, string> =
                                                                                           clock = clock
                                                                                           fabricHz = fabricHz
                                                                                           audioClockHz = audioClockHz
+                                                                                          domainClocks = domainClocks
                                                                                           hostMemory = hostMemory
                                                                                           boardMemory =
                                                                                             optional o "boardMemory"
@@ -801,6 +822,7 @@ let showBoard (b: Board) : string =
           $"      clock = {clock}"
           $"      fabricHz = %d{b.fabricHz}"
           (let audio = showOption string b.audioClockHz in $"      audioClockHz = {audio}")
+          (let clocks = b.domainClocks |> List.map (fun (domain, hz) -> $"{quote domain}, %d{hz}") |> String.concat "; " in if clocks = "" then "      domainClocks = []" else $"      domainClocks = [ {clocks} ]")
           $"      hostMemory = {memory}"
           (let chip = showOption (fun c -> sdramChips |> List.tryFind (fun (_, k) -> k = c) |> Option.map fst |> Option.defaultValue "a chip") b.boardMemory in $"      boardMemory = {chip}")
           $"      host = {host}"

@@ -121,6 +121,7 @@ let private diffDesignsAtDefault () =
       multiplyWrapping.def
       messageGridToy.def
       messageSumNode.def
+      messageLeavesToy.def
       eachChannelUneven.def
       connectionWire.def
       connectionForward.def
@@ -1684,7 +1685,8 @@ let private ringGathersInOrder () =
 /// A message node's claim: a message's cells after its address are the
 /// unit's operands in order, the answer goes where the first result says,
 /// and a message that ends early is dropped without disturbing the next,
-/// with and without stalls.
+/// with and without stalls; and a node whose answer nobody has taken does
+/// not begin another message.
 let private nodeAnswersMessages () =
     let address = 5UL <<< (messageCellWidth - messageNodeBits)
     let asks = [ [ 9UL; 3UL; 4UL ]; [ 0x7001UL; 100UL; 250UL ]; [ 2UL ]; [ 0x1234UL; 0xFFFFUL; 2UL ]; [ 6UL; 1UL ]; [ 8UL; 20UL; 22UL ] ]
@@ -1713,6 +1715,171 @@ let private nodeAnswersMessages () =
             |> List.ofSeq
 
         left = expected && sim.Peek "address" = address)
+    && (let sim = Sim messageSumNode.def
+        sim.Reset()
+        sim.Poke("messages_node", 5UL)
+        sim.Poke("messages_leaving_ready", 0UL)
+
+        // An answer nobody takes: the node is busy, and is not ready
+        // to begin another message.
+        let offer (cell: uint64) (last: bool) =
+            sim.Poke("messages_arriving_valid", 1UL)
+            sim.Poke("messages_arriving_cell", cell)
+            sim.Poke("messages_arriving_last", (if last then 1UL else 0UL))
+            let taken = sim.Peek "messages_arriving_ready" = 1UL
+            sim.Tick()
+            taken
+
+        let first = [ for at, cell in List.indexed [ address; 9UL; 3UL; 4UL ] -> offer cell (at = 3) ]
+        let after = [ for _ in 1..6 -> offer address false ]
+        List.forall id first && List.forall not after)
+
+/// A group of leaves' claim: a message that names a leaf arrives whole at
+/// that leaf and no other, a message for the group arrives whole at one
+/// leaf that was ready for it, a message for a leaf that is not there is
+/// dropped and said so, and what the leaves send leaves whole, a message
+/// at a time, each leaf's in the order it sent them.
+let private leavesShareOneNode () =
+    let leaves = [ 0 .. messageLeafCount - 1 ]
+    let leafBits = bitsToHold (messageLeafCount + 1)
+    let node = 1UL
+    let under = messageCellWidth - messageNodeBits
+    let destination (leaf: int) = (node <<< (under + leafBits)) ||| (uint64 leaf <<< under)
+
+    let beats (cells: uint64 list) =
+        [ for at, cell in List.indexed cells -> cell, at = cells.Length - 1 ]
+
+    let whole (taken: (uint64 * bool) list) =
+        (taken, ([], []))
+        ||> List.foldBack (fun (cell, last) (messages, current) ->
+            if last then (if List.isEmpty current then messages else current :: messages), [ cell ] else messages, cell :: current)
+        |> fun (messages, current) -> if List.isEmpty current then messages else current :: messages
+
+    let fresh () =
+        let sim = Sim messageLeavesToy.def
+        sim.Reset()
+        sim.Poke("node", node)
+        sim
+
+    let flag (value: bool) = if value then 1UL else 0UL
+
+    let goingDown (seed: int) (readyOnly: int option) (sent: (int * uint64 list) list) =
+        let rng = System.Random seed
+        let sim = fresh ()
+        let waiting = System.Collections.Generic.Queue(sent |> List.collect (fun (leaf, cells) -> beats (destination leaf :: cells)))
+        let taken = [| for _ in leaves -> ResizeArray<uint64 * bool>() |]
+        let mutable offering = false
+        let mutable quiet = 0
+        let mutable cycles = 0
+
+        while quiet < 40 && cycles < 20000 do
+            if not offering && waiting.Count > 0 && rng.Next 4 <> 0 then
+                offering <- true
+
+            let cell, last = if offering then waiting.Peek() else 0UL, false
+            sim.Poke("down_valid", flag offering)
+            sim.Poke("down_cell", cell)
+            sim.Poke("down_last", flag last)
+
+            let ready =
+                [ for leaf in leaves ->
+                      match readyOnly with
+                      | Some only -> leaf = only
+                      | None -> rng.Next 3 <> 0 ]
+
+            for leaf in leaves do
+                sim.Poke($"receive_%d{leaf}_ready", flag ready[leaf])
+
+            for leaf in leaves do
+                if ready[leaf] && sim.Peek $"receive_%d{leaf}_valid" = 1UL then
+                    taken[leaf].Add(sim.Peek $"receive_%d{leaf}_cell", sim.Peek $"receive_%d{leaf}_last" = 1UL)
+
+            if offering && sim.Peek "down_ready" = 1UL then
+                waiting.Dequeue() |> ignore
+                offering <- false
+
+            quiet <- if waiting.Count = 0 && not offering then quiet + 1 else 0
+            cycles <- cycles + 1
+            sim.Tick()
+
+        [ for leaf in leaves -> whole (List.ofSeq taken[leaf]) ], sim.Peek "undelivered" = 1UL, [ for leaf in leaves -> sim.Peek $"number_%d{leaf}" ]
+
+    let messagesFor (seed: int) (choices: int list) =
+        let rng = System.Random seed
+
+        [ for id in 0..59 ->
+              let leaf = choices[rng.Next choices.Length]
+              leaf, [ for at in 0 .. rng.Next 4 - 1 -> uint64 (id * 8 + at) ] ]
+
+    let delivers (seed: int) (choices: int list) =
+        let sent = messagesFor seed choices
+        let arrived, undelivered, numbers = goingDown seed None sent
+        let absent (leaf: int) = leaf > messageLeafCount
+        let named = [ for leaf in leaves -> [ for to', cells in sent do if to' = leaf + 1 then destination to' :: cells ] ]
+        let forGroup = [ for to', cells in sent do if to' = 0 then destination 0 :: cells ]
+
+        let namedArrive =
+            leaves
+            |> List.forall (fun leaf -> (arrived[leaf] |> List.filter (fun message -> message.Head <> destination 0)) = named[leaf])
+
+        let groupArrive = (arrived |> List.concat |> List.filter (fun message -> message.Head = destination 0) |> List.sort) = List.sort forGroup
+
+        namedArrive
+        && groupArrive
+        && undelivered = (sent |> List.exists (fst >> absent))
+        && numbers = [ for leaf in leaves -> (node <<< leafBits) ||| uint64 (leaf + 1) ]
+
+    let onlyTheReadyLeaf () =
+        let sent = [ for id in 0..5 -> 0, [ uint64 id; uint64 (id + 100) ] ]
+        let arrived, _, _ = goingDown 5 (Some 3) sent
+        [ for leaf in leaves -> arrived[leaf].Length ] = [ 0; 0; 0; sent.Length; 0 ]
+
+    let goingUp (seed: int) =
+        let rng = System.Random seed
+        let sim = fresh ()
+
+        let sent =
+            [ for leaf in leaves -> [ for id in 0..7 -> uint64 (0x4000 + leaf) :: [ for at in 0 .. rng.Next 4 - 1 -> uint64 (leaf * 1024 + id * 8 + at) ] ] ]
+
+        let waiting = [| for leaf in leaves -> System.Collections.Generic.Queue(sent[leaf] |> List.collect beats) |]
+        let offering = [| for _ in leaves -> false |]
+        let taken = ResizeArray<uint64 * bool>()
+        let mutable quiet = 0
+        let mutable cycles = 0
+
+        while quiet < 40 && cycles < 20000 do
+            for leaf in leaves do
+                if not offering[leaf] && waiting[leaf].Count > 0 && rng.Next 3 <> 0 then
+                    offering[leaf] <- true
+
+                let cell, last = if offering[leaf] then waiting[leaf].Peek() else 0UL, false
+                sim.Poke($"send_%d{leaf}_valid", flag offering[leaf])
+                sim.Poke($"send_%d{leaf}_cell", cell)
+                sim.Poke($"send_%d{leaf}_last", flag last)
+
+            let ready = rng.Next 3 <> 0
+            sim.Poke("up_ready", flag ready)
+
+            if ready && sim.Peek "up_valid" = 1UL then
+                taken.Add(sim.Peek "up_cell", sim.Peek "up_last" = 1UL)
+
+            for leaf in leaves do
+                if offering[leaf] && sim.Peek $"send_%d{leaf}_ready" = 1UL then
+                    waiting[leaf].Dequeue() |> ignore
+                    offering[leaf] <- false
+
+            quiet <- if waiting |> Array.forall (fun queue -> queue.Count = 0) && not (Array.exists id offering) then quiet + 1 else 0
+            cycles <- cycles + 1
+            sim.Tick()
+
+        let left = whole (List.ofSeq taken)
+        leaves |> List.forall (fun leaf -> (left |> List.filter (fun message -> message.Head = uint64 (0x4000 + leaf))) = sent[leaf])
+
+    delivers 1 [ 0; 1; 2; 3; 4; 5 ]
+    && delivers 2 [ 0; 1; 2; 3; 4; 5; 6; 7 ]
+    && delivers 3 [ 0 ]
+    && onlyTheReadyLeaf ()
+    && [ 11; 12; 13 ] |> List.forall goingUp
 
 /// Both storages, one model. The LUTRAM form and the block form are different
 /// circuits, and this is the assertion that a caller cannot tell.
@@ -3095,6 +3262,7 @@ let private mainDemo () =
     printfn $"fifo buffers in order:        %b{fifoBuffers ()}"
     printfn $"ring lane gathers in order:   %b{ringGathersInOrder ()}"
     printfn $"node answers messages:        %b{nodeAnswersMessages ()}"
+    printfn $"leaves share one node:        %b{leavesShareOneNode ()}"
     printfn $"boundary delivers in order:   %b{boundaryDelivers ()}"
     printfn $"fifo storage is invisible:    %b{fifoStorageIsInvisible ()}"
     printfn $"carried read pairs up:        %b{carriedReadPairsUp ()}"

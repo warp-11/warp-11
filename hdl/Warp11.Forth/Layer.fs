@@ -105,6 +105,14 @@ type KindPorts(p: Ports, cellWidth: int, noted: ForthPort -> LayerPort list -> u
         noted (StreamOut(portName, fields)) [ Offered ports ]
         ports
 
+    /// Memory the parent connects that takes a run of words at a place in
+    /// one write, `{name} store` in a program: the place, how many words,
+    /// and room for the longest run.
+    member _.runs (portName: string) (words: int) (word: NumberFormat) (most: int) : StreamOutputPorts<Expr list> =
+        let ports = streamOutputPortsAs p portName (layoutOfList (runFields words word most))
+        noted (Runs(portName, words, word, most)) [ Offered ports ]
+        ports
+
     /// Somewhere to send messages that the parent decides: the word
     /// `{name}` in a program pushes the address the parent wires here.
     member _.destination(portName: string) : Input =
@@ -169,6 +177,7 @@ let forthKindOf (kind: Warp11.Forth.Ports.ForthKind) (depths: StackDepths) : For
             | StreamIn(portName, fields) -> k.streamIn portName fields |> ignore
             | StreamOut(portName, fields) -> k.streamOut portName fields |> ignore
             | Window(portName, words, word, access) -> k.window portName words word access |> ignore
+            | Runs(portName, words, word, most) -> k.runs portName words word most |> ignore
             | Destination portName -> k.destination portName |> ignore)
 
 /// Where one of the layer's memories lives. Either is read in the cycle

@@ -40,7 +40,8 @@ type Bench(kind: ForthKind, manner: Manner, feeds: (string * uint64 list list) l
         for port in kind.ports do
             match port with
             | StreamIn(name, _) -> queues[name] <- feeds |> List.tryFind (fst >> (=) name) |> Option.map snd |> Option.defaultValue []
-            | StreamOut(name, _) -> collected[name] <- ResizeArray()
+            | StreamOut(name, _)
+            | Runs(name, _, _, _) -> collected[name] <- ResizeArray()
             | Window(name, words, _, _) -> memories[name] <- Array.zeroCreate words
             | Destination _ -> ()
             | Socket _ -> ()

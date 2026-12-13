@@ -23,6 +23,9 @@ type ForthPort =
     | Socket of name: string * operands: (string * NumberFormat) list * result: (string * NumberFormat)
     /// Memory addressed by index, `{name}@` and `{name}!` in a program.
     | Window of name: string * words: int * word: NumberFormat * access: WindowAccess
+    /// Memory addressed by index that takes a run of words at a place in
+    /// one write, `{name} store` in a program; `most` is the longest run.
+    | Runs of name: string * words: int * word: NumberFormat * most: int
     /// Somewhere messages can be sent that the parent decides: a word that
     /// pushes the address wired there.
     | Destination of name: string
@@ -37,6 +40,7 @@ let portName (port: ForthPort) =
     | StreamOut(name, _)
     | Socket(name, _, _)
     | Window(name, _, _, _)
+    | Runs(name, _, _, _)
     | Destination name -> name
 
 /// A core kind: its cell, and what it can reach. With a program, a core.
@@ -84,6 +88,14 @@ type ExternalOperation =
 /// How wide an index over `words` entries is.
 let indexWidthOf (words: int) = bitsToHold words
 
+/// What a run of words is offered as: the place of its first word, how
+/// many words it is, and room for the longest; a shorter run leaves the
+/// words past its count as they were.
+let runFields (words: int) (word: NumberFormat) (most: int) : (string * NumberFormat) list =
+    [ yield "place", unsignedInt (indexWidthOf words)
+      yield "count", unsignedInt (bitsToHold most)
+      for position in 0 .. most - 1 -> $"word%d{position}", word ]
+
 let private checkKind (kind: ForthKind) =
     if kind.cellWidth < instructionWidth || kind.cellWidth > 64 then
         failwith $"core kind '{kind.name}': a cell is %d{kind.cellWidth} bits; it must be 16 to 64"
@@ -119,6 +131,10 @@ let private checkKind (kind: ForthKind) =
 
             if indexWidthOf words > kind.cellWidth then
                 failwith $"core kind '{kind.name}': window '{name}' has more words than a cell can index"
+        | Runs(name, words, word, most) ->
+            if words < 1 then failwith $"core kind '{kind.name}': '{name}' has no words"
+            if most < 1 then failwith $"core kind '{kind.name}': the longest run '{name}' takes is %d{most} words"
+            runFields words word most |> List.iter (checkField name)
         | Destination _ -> ()
 
 /// The external operations of a core kind, in the order their index counts.
@@ -143,6 +159,11 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
 
                   if access <> ReadOnly then
                       yield WriteWord name
+              | Runs(name, words, word, most) ->
+                  for position in 1 .. (runFields words word most).Length - 1 do
+                      yield PutField(name, position)
+
+                  yield Offer name
               | Destination name -> yield PushDestination name
 
           yield! [ OwnName; OwnCore; SendTo; SendCell false; SendCell true; Receive; EndThread; Break ] ]
@@ -204,6 +225,7 @@ let streamFields (kind: ForthKind) (port: string) : (string * NumberFormat) list
     match findPort kind port with
     | Some(StreamIn(_, fields))
     | Some(StreamOut(_, fields)) -> fields
+    | Some(Runs(_, words, word, most)) -> runFields words word most
     | _ -> failwith $"core kind '{kind.name}' has no stream called '{port}'"
 
 /// How a thread's name is laid in a cell: at the bottom the generation

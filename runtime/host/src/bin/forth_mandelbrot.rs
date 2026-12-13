@@ -57,7 +57,9 @@ fn main() {
     let (registers, hash) = read_layout(&seam).unwrap_or_else(|e| fail(format!("cannot read {}: {e:?}", seam.display())));
     let offset = |name: &str| resolve(name, &registers).unwrap_or_else(|e| fail(e));
     let picture = read_region(&seam, "picture").unwrap_or_else(|e| fail(format!("no region 'picture': {e:?}")));
-    let cells = picture.records;
+    let records = picture.records;
+    let record_bytes = picture.record_bytes;
+    let cells = records * record_bytes / 4;
 
     let buf = Udmabuf::find(&buffer)
         .ok()
@@ -78,9 +80,11 @@ fn main() {
     let mut device = RegionDevice::open(window, hash).unwrap_or_else(|e| fail(format!("the top did not answer as a region carrier: {e:?}")));
 
     let stride = picture.stride_bytes;
-    let mut whole = vec![0u8; cells * stride];
-    for at in 0..cells {
-        whole[at * stride..at * stride + 4].copy_from_slice(&UNSTORED);
+    let mut whole = vec![0u8; records * stride];
+    for at in 0..records {
+        for cell in whole[at * stride..at * stride + record_bytes].chunks_exact_mut(4) {
+            cell.copy_from_slice(&UNSTORED);
+        }
     }
     arena.write(picture.offset, &whole).unwrap_or_else(|e| fail(format!("mark the picture: {e:?}")));
 
@@ -99,7 +103,7 @@ fn main() {
     println!("finished {finished}; cycles {cycles}; stored {stored} of {cells}; fault {fault}; undelivered {undelivered}; host waited {:?}", began.elapsed());
 
     let mut counts = Vec::new();
-    for what in ["lanes_working", "lanes_no_row", "lanes_blocked", "lanes_row_end", "farm_held", "farm_sent", "cores_refusing", "cores_taking"] {
+    for what in ["lanes_working", "lanes_no_row", "lanes_blocked", "lanes_row_end", "farm_held", "farm_sent", "cores_refusing", "cores_taking", "stores_waiting", "writer_held", "writer_taking"] {
         if let (Ok(low), Ok(high)) = (resolve(what, &registers), resolve(&format!("{what}_high"), &registers)) {
             counts.push((what, ((device.get(high).unwrap_or(0) as u64) << 32) | device.get(low).unwrap_or(0) as u64));
         }
@@ -120,8 +124,8 @@ fn main() {
 
     arena.read(picture.offset, &mut whole).unwrap_or_else(|e| fail(format!("read the picture: {e:?}")));
     let mut bytes = Vec::with_capacity(cells * 4);
-    for at in 0..cells {
-        bytes.extend_from_slice(&whole[at * stride..at * stride + 4]);
+    for at in 0..records {
+        bytes.extend_from_slice(&whole[at * stride..at * stride + record_bytes]);
     }
     let mut file = std::fs::File::create(&out).unwrap_or_else(|e| fail(format!("cannot create {}: {e}", out.display())));
     file.write_all(&bytes).unwrap_or_else(|e| fail(format!("cannot write {}: {e}", out.display())));

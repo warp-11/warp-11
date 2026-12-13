@@ -315,6 +315,8 @@ let private fuse (kind: ForthKind) (body: Token list) : Token list =
             match findPort kind first.text, second.text with
             | Some(StreamIn _), "in" -> { first with text = $"{first.text} in" } :: go rest
             | Some(StreamOut _), "out" -> { first with text = $"{first.text} out" } :: go rest
+            | Some(Runs _), "store" -> { first with text = $"{first.text} store" } :: go rest
+            | Some(Runs _), _ -> refuse first.line $"'{first.text}' takes runs of words; write `with` the place, the words and then `{first.text} store`"
             | Some(StreamIn _), _ -> refuse first.line $"'{first.text}' is a stream in; write `{first.text} in`"
             | Some(StreamOut _), _ -> refuse first.line $"'{first.text}' is a stream out; write `{first.text} out`"
             | _ -> first :: go (second :: rest)
@@ -322,6 +324,7 @@ let private fuse (kind: ForthKind) (body: Token list) : Token list =
             match findPort kind last.text with
             | Some(StreamIn _)
             | Some(StreamOut _) -> refuse last.line $"'{last.text}' is a stream; it is followed by `in` or `out`"
+            | Some(Runs _) -> refuse last.line $"'{last.text}' takes runs of words; it is followed by `store`"
             | _ -> [ last ]
         | [] -> []
 
@@ -559,6 +562,31 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                     (b, [ 1..cells ])
                     ||> List.fold (fun b cell -> b |> emit [ builtIn line (SendCell(cell = cells)) ] |> apply line "send" (simple 1 0) 0)
                 | _ -> mismatch "send" "with"
+            | text when text.EndsWith " store" ->
+                let port = text.Substring(0, text.Length - 6)
+
+                let most =
+                    match findPort kind port with
+                    | Some(Runs(_, _, _, most)) -> most
+                    | _ -> refuse line $"'{port}' does not take runs of words"
+
+                match closeControl line text b with
+                | WithOpen(depth, _), b ->
+                    let words = b.depth - depth - 1
+
+                    if words < 1 || words > most then
+                        refuse line $"`{text}` needs `with`, the place and then 1 to %d{most} words; this has %d{words}"
+
+                    let put (field: int) (b: Building) =
+                        b |> emit [ operationIndex line text ((=) (PutField(port, field))) ] |> apply line text (simple 1 0) 0
+
+                    (b, [ words + 1 .. -1 .. 2 ])
+                    ||> List.fold (fun b field -> put field b)
+                    |> literalWord line text (int64 words)
+                    |> put 1
+                    |> emit [ operationIndex line text ((=) (Offer port)) ]
+                    |> apply line text (simple 1 0) 0
+                | _ -> mismatch text "with"
             | text when text.StartsWith "spawn " ->
                 let name = text.Substring 6
 

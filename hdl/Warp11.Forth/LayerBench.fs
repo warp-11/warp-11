@@ -42,7 +42,8 @@ type Outside(kind: ForthKind, feeds: (string * uint64 list list) list, served: (
         for port in kind.ports do
             match port with
             | StreamIn(name, _) -> queues[name] <- feeds |> List.tryFind (fst >> (=) name) |> Option.map snd |> Option.defaultValue []
-            | StreamOut(name, _) -> collected[name] <- ResizeArray()
+            | StreamOut(name, _)
+            | Runs(name, _, _, _) -> collected[name] <- ResizeArray()
             | Window(name, words, _, _) -> memories[name] <- Array.zeroCreate words
             | Socket _
             | Destination _ -> ()
@@ -149,6 +150,7 @@ let runLayer
         [ for port in kind.kind.ports do
               match port with
               | StreamOut(name, fields) -> yield name, name, List.map fst fields, false
+              | Runs(name, words, word, most) -> yield name, name, List.map fst (runFields words word most), false
               | Window(name, _, _, access) when access <> ReadOnly -> yield name, $"{name}_write", [ "index"; "word" ], true
               | _ -> () ]
 

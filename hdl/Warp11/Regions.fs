@@ -451,40 +451,29 @@ let private buildWriteMaster
         | [ a; r; o ] -> a, r, o
         | _ -> failwith "a write is three fields"
 
-    // --- the held record: its descriptor, then its beats ---------------------
-    let held = regBit (named "held")
-    let heldAddr = reg (named "held_addr") 32
-    let heldRecord = reg (named "held_record") flatWidth
-    let heldOwner = reg (named "held_owner") ow
-    let descriptorSent = regBit (named "descriptor_sent")
-    let beatCount = reg (named "beat") 8
-
-    bnot held ==> merged.ready
-    let load = wireBit (named "load")
-    (merged.valid &&& bnot held) ==> load
-
-    let heldLen = wire (named "held_len") 8
+    // --- a record's descriptor, owner and beats leave together ---------------
+    let len = wire (named "len") 8
 
     (clients
      |> List.mapi (fun i c -> i, lit (uint64 (c.place.beats - 1)) 8)
      |> List.rev
-     |> List.fold (fun acc (i, len) -> if clients.Length = 1 then len else mux (eq heldOwner (lit (uint64 i) ow)) len acc) (lit 0UL 8))
-    ==> heldLen
+     |> List.fold (fun acc (i, len) -> if clients.Length = 1 then len else mux (eq owner (lit (uint64 i) ow)) len acc) (lit 0UL 8))
+    ==> len
 
     let descriptorReady = readyWire (named "descriptor_ready")
     let ownerInReady = readyWire (named "owner_in_ready")
-    let descriptorWanted = wireBit (named "descriptor_wanted")
-    (held &&& bnot descriptorSent &&& armed) ==> descriptorWanted
+    let recordInReady = readyWire (named "record_in_ready")
+    (armed &&& descriptorReady &&& ownerInReady &&& recordInReady) ==> merged.ready
 
     let descriptors: Stream<Expr * Expr> =
-        { payload = heldAddr, heldLen
-          valid = descriptorWanted &&& ownerInReady
+        { payload = addr, len
+          valid = merged.valid &&& armed &&& ownerInReady &&& recordInReady
           ready = descriptorReady
           layout = layout2 ("addr", 32) ("len", 8) }
 
     let ownersIn: Stream<Expr> =
-        { payload = heldOwner
-          valid = descriptorWanted &&& descriptorReady
+        { payload = owner
+          valid = merged.valid &&& armed &&& descriptorReady &&& recordInReady
           ready = ownerInReady
           layout = layout1 ("owner", ow) }
 
@@ -492,42 +481,41 @@ let private buildWriteMaster
         ownersIn
         |> streamFifo (named "owners") (max 2 (2 * outstanding))
 
-    let descriptorFire = wireBit (named "descriptor_fire")
-    (descriptorWanted &&& descriptorReady &&& ownerInReady) ==> descriptorFire
+    let recordsIn: Stream<Expr * Expr> =
+        { payload = record, len
+          valid = merged.valid &&& armed &&& descriptorReady &&& ownerInReady
+          ready = recordInReady
+          layout = layout2 ("record", flatWidth) ("len", 8) }
 
-    // A beat goes once its descriptor has: the burst master takes no beat
-    // before the burst it belongs to.
-    let beatSlices = [ for k in 0 .. maxBeats - 1 -> slice ((k + 1) * beatWidth - 1) (k * beatWidth) heldRecord ]
+    let records = recordsIn |> streamFifo (named "records") 2
+
+    // The burst master takes no beat before the burst it belongs to, and a
+    // record's descriptor is with it before the record is out of its queue.
+    let beatRecord = wire (named "beat_record") flatWidth
+    let beatLen = wire (named "beat_len") 8
+    fst records.payload ==> beatRecord
+    snd records.payload ==> beatLen
+    let beatCount = reg (named "beat") 8
+    let beatSlices = [ for k in 0 .. maxBeats - 1 -> slice ((k + 1) * beatWidth - 1) (k * beatWidth) beatRecord ]
     let beatData = wire (named "beat_data") beatWidth
     (if maxBeats = 1 then beatSlices.Head else selectIndexed beatCount beatSlices) ==> beatData
     let beatReady = readyWire (named "beat_ready")
-    let beatValid = wireBit (named "beat_valid")
-    (held &&& descriptorSent) ==> beatValid
 
     let beatsOut: Stream<Expr * Expr> =
         { payload = beatData, lit ((1UL <<< (beatWidth / 8)) - 1UL) (beatWidth / 8)
-          valid = beatValid
+          valid = records.valid
           ready = beatReady
           layout = layout2 ("data", beatWidth) ("strb", beatWidth / 8) }
 
     let beatFire = wireBit (named "beat_fire")
-    (beatValid &&& beatReady) ==> beatFire
+    (records.valid &&& beatReady) ==> beatFire
     let lastBeat = wireBit (named "last_beat")
-    eq beatCount heldLen ==> lastBeat
+    eq beatCount beatLen ==> lastBeat
+    (beatFire &&& lastBeat) ==> records.ready
 
     ifElse [
-        (load, fun () ->
-            lit 1UL 1 ==> held
-            addr ==> heldAddr
-            record ==> heldRecord
-            owner ==> heldOwner
-            lit 0UL 1 ==> descriptorSent
-            lit 0UL 8 ==> beatCount)
-        (beatFire &&& lastBeat, fun () ->
-            lit 0UL 1 ==> held
-            lit 0UL 8 ==> beatCount)
-        (beatFire, fun () -> beatCount + lit 1UL 8 ==> beatCount)
-        (descriptorFire, fun () -> lit 1UL 1 ==> descriptorSent) ]
+        (beatFire &&& lastBeat, fun () -> lit 0UL 8 ==> beatCount)
+        (beatFire, fun () -> beatCount + lit 1UL 8 ==> beatCount) ]
 
     let w = axiMasterWriterBurstOn bus outstanding descriptors beatsOut
 

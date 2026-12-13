@@ -3714,6 +3714,10 @@ let seamLines (t: BoardTop) : string list =
     // disagree with the fabric about how fast the fabric is (it did, by five
     // hertz, for the hand GoL top).
     @ [ ""; $"pub const FABRIC_HZ: u64 = %d{t.board.fabricHz};" ]
+    // And the clock of each further domain the design carries, likewise.
+    @ [ for domain, hz in t.board.domainClocks do
+            if t.top.foreignDomains |> List.exists (fun fd -> fd.domainName = domain) then
+                yield $"pub const {domain.ToUpperInvariant()}_HZ: u64 = %d{hz};" ]
     // How a host reaches the top, from the board: the baud its map is
     // spoken at, or the app whose name its uio node and its buffer carry.
     // A host told these separately is a host that can be told them wrong.
@@ -3931,7 +3935,7 @@ type SimHost =
 
 /// `t` in the simulator with as much of the host's memory behind it as
 /// its regions reach, reset, and told where its regions are.
-let simHost (t: BoardTop) : SimHost =
+let simHostClocked (periods: (string * int) list) (t: BoardTop) : SimHost =
     let constants = seamConstants t
 
     let constant (name: string) =
@@ -3955,7 +3959,7 @@ let simHost (t: BoardTop) : SimHost =
 
     // The arena a page in: a zero base is a disarmed one.
     let arena = 0x1000
-    let sim = Sim(t.top, checkAsserts = true)
+    let sim = Sim(t.top, checkAsserts = true, domainPeriods = periods)
     let memory = SimAxiMemory(sim, arena + reach + 4096, axiMasterPrefixesOf t.top)
     let client = Warp11.SimAxi.clientWith sim memory.Cycle
     sim.Reset()
@@ -3968,3 +3972,6 @@ let simHost (t: BoardTop) : SimHost =
       read = fun name -> client.read32 (offsetOf name)
       write = fun name value -> client.write32 (offsetOf name) value
       recordAt = fun region at -> arena + constant $"{region}_REGION_OFFSET" + at * constant $"{region}_STRIDE_BYTES" }
+
+/// The same for a top whose every register is on the one clock.
+let simHost (t: BoardTop) : SimHost = simHostClocked [] t

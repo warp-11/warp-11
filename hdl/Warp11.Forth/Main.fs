@@ -299,13 +299,41 @@ let main argv =
         Benchmarks.runThrough (Warp11.SimAxi.client sim) top only 100_000_000 (Benchmarks.printRun (float top.board.fabricHz))
         if sim.ViolationCount > 0 then printfn "the design's own claims failed"
         0
-    | "mandel-board" :: directory :: how when how.IsEmpty || how = [ "measured" ] ->
-        let out = Warp11.Build.write directory (Mandelbrot.topOf { Mandelbrot.boardShape with measured = not how.IsEmpty })
+    | "mandel-board" :: directory :: how when how.IsEmpty || how.Head = "measured" ->
+        let shape = { Mandelbrot.boardShape with measured = not how.IsEmpty }
+
+        let shape =
+            match how with
+            | [ _; mailbox; incoming ] -> { shape with mailbox = int mailbox; incoming = int incoming }
+            | _ -> shape
+
+        let shape =
+            match System.Environment.GetEnvironmentVariable "MANDEL_LANES_HZ" with
+            | null -> shape
+            | text -> { shape with lanesClock = Some(int text) }
+
+        let shape =
+            match System.Environment.GetEnvironmentVariable "MANDEL_DEPTH" with
+            | null -> shape
+            | text ->
+                match text.Split ',' with
+                | [| products; kept |] -> { shape with depth = { products = int products; kept = kept = "1" } }
+                | _ -> failwith "MANDEL_DEPTH is the registers after the multiply and whether the kept products are registered, as 4,1"
+
+        let out = Warp11.Build.write directory (Mandelbrot.topOf shape)
 
         for file in out.files do
             printfn $"wrote {file}"
 
         printfn $"build with: {out.run}"
+        0
+    | [ "mandel-lane"; directory; products; kept ] ->
+        System.IO.Directory.CreateDirectory directory |> ignore
+        let depth: Mandelbrot.LaneDepth = { products = int products; kept = kept = "1" }
+        let lane = Mandelbrot.laneNode 10 depth Mandelbrot.boardShape.picture false
+        let file = System.IO.Path.Combine(directory, "MandelbrotLaneNode.v")
+        System.IO.File.WriteAllText(file, emitDesign lane.def + "\n")
+        printfn $"wrote {file}"
         0
     | [ "mandel-predict" ] ->
         let shape = Mandelbrot.boardShape
@@ -346,13 +374,46 @@ let main argv =
 
         let shape =
             match sizes |> List.map int with
-            | columns :: rows :: lanes :: cores :: storers when storers.Length <= 1 ->
+            | columns :: rows :: lanes :: cores :: rest when rest.Length <= 2 ->
+                let storers = List.truncate 1 rest
+
+                let groups =
+                    match rest with
+                    | [ _; groups ] -> groups
+                    | _ -> [ 1 .. min cores 8 ] |> List.filter (fun groups -> lanes % groups = 0) |> List.max
+
                 { small with
                     picture = { small.picture with columns = columns; rows = rows; step = int32 (3L * (1L <<< Benchmarks.boardFractionBits) / int64 columns) }
                     lanes = lanes
+                    groups = groups
                     cores = cores
                     storers = (match storers with | [ storers ] -> storers | _ -> 1) }
             | _ -> small
+
+        let shape =
+            match System.Environment.GetEnvironmentVariable "MANDEL_MAILBOX" with
+            | null -> shape
+            | text ->
+                match text.Split ',' |> Array.map int with
+                | [| mailbox; incoming |] -> { shape with mailbox = mailbox; incoming = incoming }
+                | _ -> failwith "MANDEL_MAILBOX is the thread's limit and the messages not yet filed, as 62,16"
+
+        let shape =
+            match System.Environment.GetEnvironmentVariable "MANDEL_LANES_HZ" with
+            | null -> shape
+            | text -> { shape with lanesClock = Some(int text) }
+
+        let shape =
+            match System.Environment.GetEnvironmentVariable "MANDEL_DEPTH" with
+            | null -> shape
+            | text ->
+                match text.Split ',' with
+                | [| products; kept |] -> { shape with depth = { products = int products; kept = kept = "1" } }
+                | _ -> failwith "MANDEL_DEPTH is the registers after the multiply and whether the kept products are registered, as 4,1"
+
+        match System.Environment.GetEnvironmentVariable "MANDEL_SLICE" with
+        | null -> ()
+        | text -> Mandelbrot.sliceCycles <- int text
 
         let limit = match System.Environment.GetEnvironmentVariable "MANDEL_LIMIT" with | null -> 50_000_000 | text -> int text
         let run = Mandelbrot.runInSimulator shape limit

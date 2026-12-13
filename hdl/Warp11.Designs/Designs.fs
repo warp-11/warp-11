@@ -2805,6 +2805,42 @@ let messageSum: Fu.Fu<Expr * Expr * Expr, Expr * Expr> =
 let messageSumNode =
     messageNode "MessageSumNode" messageCellWidth messageNodeBits messageSum (Fu.stage [] messageSum "sum")
 
+/// How many leaves `messageLeavesToy` has, which leaves two of a leaf's
+/// eight numbers naming none.
+let messageLeafCount = 5
+
+/// Five nodes as the leaves of one: what the network would send the group
+/// goes in at `down`, what the leaves send comes out at `up`, and each
+/// leaf's sending and receiving is brought to the top.
+let messageLeavesToy =
+    let beat = messageLayout messageCellWidth
+    let leaves = [ 0 .. messageLeafCount - 1 ]
+    let groupBits = messageNodeBits - bitsToHold (messageLeafCount + 1)
+
+    defModule
+        "MessageLeavesToy"
+        (fun p ->
+            (streamInputPortsAs p "down" beat,
+             streamOutputPortsAs p "up" beat,
+             p.inPort "node" groupBits,
+             [ for leaf in leaves -> streamInputPortsAs p $"send_%d{leaf}" beat ],
+             [ for leaf in leaves -> streamOutputPortsAs p $"receive_%d{leaf}" beat ],
+             [ for leaf in leaves -> p.outPort $"number_%d{leaf}" messageNodeBits ],
+             p.outPort "undelivered" 1))
+        (fun (down, up, node, sends, receives, numbers, undelivered) ->
+            let taps = [ for leaf in leaves -> messageTap |> instanceNamed $"tap_%d{leaf}" ]
+
+            for (_, send, receive, number), (sent, received, numbered) in List.zip taps (List.zip3 sends receives numbers) do
+                streamSource sent |> streamToInputPorts send
+                streamOfOutputPorts receive |> streamSink received
+                number ==> numbered
+
+            let group = messageLeaves "leaves" [ for network, _, _, _ in taps -> network ]
+            streamSource down |> streamToInputPorts group.messages.arriving
+            streamOfOutputPorts group.messages.leaving |> streamSink up
+            node ==> group.messages.node
+            group.undelivered ==> undelivered)
+
 /// The stereo gain, each channel's multiply served by the caller in place:
 /// two multipliers, the stage as it has always been.
 let audioGainInPlace =

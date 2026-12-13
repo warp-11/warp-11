@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forth Memories and Registers</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<main data-page="memory">
+<h1>Memories and registers</h1>
+<p class="lead">Everything that holds state, with its size in the board build and what it is made of on the chip: LUT memory, block RAM or registers. No UltraRAM is used.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code> (<code>forthCore</code>, the <code>memoryOf</code> lines), <code>Benchmarks.fs</code> (<code>boardBuild</code>). What each became on the chip is read from the routed build of 2026-12-11 (<code>where-a2.txt</code>).</p>
+
+<h2 id="who-decides">Who decides what a memory is made of</h2>
+<p>The application does. <code>ForthBuild</code> names a storage for each family of memories (<code>records</code>, <code>dataStack</code>, <code>returnStack</code>, <code>answers</code>, <code>code</code>, <code>ring</code>, <code>mailboxes</code>), each <code>InBlock</code> or <code>InLutMemory</code>. Either way a word is read in the cycle after it is addressed (<code>readOf</code> puts a register after a LUT memory), so the core's timing does not change with the choice. The board build starts from <code>ForthBuild.allBlock</code> and moves three families to LUT memory: <code>records</code>, <code>answers</code> and <code>ring</code>.</p>
+<p>Queues made with <code>streamFifo</code> choose for themselves from their depth: registers at 2 beats, LUT memory up to 64, block RAM above.</p>
+
+<h2 id="core">One core's memories</h2>
+<div class="scroll">
+<table>
+<tr><th>Memory</th><th class="n">Words × bits</th><th class="n">Bits</th><th>Made of</th><th class="n">Primitives</th><th>Addressed by</th><th>Holds</th></tr>
+<tr><td><code>records</code></td><td class="n">32 × 62</td><td class="n">1,984</td><td><span class="k lut">LUT memory</span></td><td class="n">5</td><td>slot</td><td>A thread's program counter, top of stack, two stack pointers, awaiting bit and generation.</td></tr>
+<tr><td><code>answers</code></td><td class="n">32 × 33</td><td class="n">1,056</td><td><span class="k lut">LUT memory</span></td><td class="n">3</td><td>slot</td><td>What a port or the mailbox hands a parked thread when it wakes: a cell and a last mark.</td></tr>
+<tr><td><code>ring</code></td><td class="n">32 × 5</td><td class="n">160</td><td><span class="k lut">LUT memory</span></td><td class="n">1</td><td><code>ring_head</code>, <code>ring_tail</code></td><td>The run queue: slots of threads ready for a turn.</td></tr>
+<tr><td><code>free_ring</code></td><td class="n">32 × 5</td><td class="n">160</td><td><span class="k lut">LUT memory</span></td><td class="n">1</td><td><code>free_head</code>, <code>free_tail</code></td><td>Slots threads have left.</td></tr>
+<tr><td><code>data_stack</code></td><td class="n">2,048 × 32</td><td class="n">65,536</td><td><span class="k block">Block RAM</span></td><td class="n">2</td><td>slot, then pointer (5 + 6 bits)</td><td>Every thread's data stack beneath its top: 64 words a slot, 63 used.</td></tr>
+<tr><td><code>return_stack</code></td><td class="n">2,048 × 32</td><td class="n">65,536</td><td><span class="k block">Block RAM</span></td><td class="n">2</td><td>slot, then pointer</td><td>Every thread's return stack.</td></tr>
+<tr><td><code>code</code></td><td class="n">program × 16</td><td class="n"></td><td><span class="k block">Block RAM</span></td><td class="n">1</td><td>program counter</td><td>The program, as a read-only memory the next power of two above its length. Writable only in a build with the debug port.</td></tr>
+<tr><td><code>mailbox</code></td><td class="n">256 × 33</td><td class="n">8,448</td><td><span class="k block">Block RAM</span></td><td class="n">1</td><td>pool cell</td><td>The pool: a cell of a message and its last mark.</td></tr>
+<tr><td><code>mail_links</code></td><td class="n">256 × 8</td><td class="n">2,048</td><td><span class="k block">Block RAM</span></td><td class="n">1</td><td>pool cell</td><td>The pool cell that follows this one in its chain.</td></tr>
+<tr><td><code>mail_free</code></td><td class="n">256 × 8</td><td class="n">2,048</td><td><span class="k block">Block RAM</span></td><td class="n">1</td><td><code>mail_free_head</code>, <code>mail_free_tail</code></td><td>Pool cells given back.</td></tr>
+<tr><td><code>mail_pointers</code></td><td class="n">32 × 26</td><td class="n">832</td><td><span class="k block">Block RAM</span></td><td class="n">1</td><td>slot</td><td>A thread's mailbox: head, tail, count, and whether the thread is waiting.</td></tr>
+<tr><td><code>generations</code></td><td class="n">32 × 5</td><td class="n">160</td><td><span class="k block">Block RAM</span></td><td class="n">1</td><td>slot</td><td>Whether the slot holds a thread, and how often it has been reused.</td></tr>
+<tr><td><code>send_queue</code></td><td class="n">128 × 33</td><td class="n">4,224</td><td><span class="k block">Block RAM</span></td><td class="n">1</td><td>its own pointers</td><td>Beats of finished messages waiting to leave the core.</td></tr>
+<tr><td><code>reports_queue</code></td><td class="n">8 × 96</td><td class="n">768</td><td><span class="k lut">LUT memory</span></td><td class="n">4</td><td>its own pointers</td><td>Reports waiting to be sent: code, about, detail.</td></tr>
+<tr><td><code>unfiled</code></td><td class="n">2 × 57</td><td class="n">114</td><td><span class="k regs">Registers</span></td><td class="n"></td><td></td><td>Messages landed whole and not yet filed: destination, head, tail, count.</td></tr>
+<tr><td><code>arrive_queue</code></td><td class="n">2 × 33</td><td class="n">66</td><td><span class="k regs">Registers</span></td><td class="n"></td><td></td><td>Two beats between the network and the core.</td></tr>
+</table>
+</div>
+<p>A core is 11 block RAM primitives and 14 LUT memory primitives, 1,618 LUTs and 1,073 flip-flops in that build. The four primitives of the stacks are whole 36 kilobit blocks; the other seven fit half blocks. Sixteen cores are 120 of the chip's 144 block RAM tiles: 64 for stacks, 56 for the rest.</p>
+<div class="note open"><p><b>Worth a look.</b> Block RAM is the tightest resource on the chip at 83%. <code>mail_pointers</code> (832 bits) and <code>generations</code> (160 bits) each take half a block because the whole <code>mailboxes</code> family is one setting. Moving those two to LUT memory would free 16 tiles across the cores. Nothing has been decided or measured.</p></div>
+
+<h2 id="words">What a word of each memory holds</h2>
+<pre class="bits" data-title="records: one thread's record, 62 bits">
+61:58 | generation | How often this slot has been reused. Part of the thread's name.
+57 | awaiting | The thread parked on an external instruction and its answer is in the answers memory.
+56:51 | return pointer | Cells on the return stack, 0 to 63.
+50:45 | data pointer | Cells on the data stack beneath the top, 0 to 63.
+44:13 | top | The top of the data stack.
+12:0 | program counter | The instruction the thread runs next.
+</pre>
+<pre class="bits" data-title="answers: 33 bits">
+32 | last | For a received cell: it is its message's last. Zero from other ports.
+31:0 | cell | The result of a socket or window read, a field of a stream's beat, or a received cell.
+</pre>
+<pre class="bits" data-title="mailbox: one pool cell, 33 bits">
+32 | last | This cell ends its message.
+31:0 | cell | A cell of a message, its destination not kept.
+</pre>
+<pre class="bits" data-title="mail_pointers: one thread's mailbox, 26 bits">
+25 | waiting | The thread asked to receive and nothing was there.
+24:16 | count | Cells in the thread's chain, 0 to 256.
+15:8 | tail | The chain's last pool cell.
+7:0 | head | The chain's first pool cell.
+</pre>
+<pre class="bits" data-title="generations: 5 bits">
+4 | alive | The slot holds a thread that can be sent to.
+3:0 | generation | The count a name must carry to reach this thread.
+</pre>
+<pre class="bits" data-title="unfiled: one record, 57 bits">
+56:48 | count | Cells in the message.
+47:40 | tail | The message's last pool cell.
+39:32 | head | The message's first pool cell.
+31:0 | destination | The message's first cell as it arrived: node, slot and generation.
+</pre>
+<p>The widths come from the build: a pool of 256 cells gives 8-bit cell numbers (<code>bitsToHold 256</code>) and a 9-bit count (<code>bitsToHold 257</code>); stacks of 63 give 6-bit pointers; an address is 13 bits; the record is 13 + 32 + 6 + 6 + 1 + 4.</p>
+
+<h2 id="registers">One core's registers, by what they serve</h2>
+<p>The larger registers. Names are the source's, so each can be looked at in the simulator as <code>core_k.name</code>.</p>
+<div class="scroll">
+<table>
+<tr><th>Serving</th><th>Registers</th><th>Bits, about</th></tr>
+<tr><td>The turn</td><td><code>slot_2</code>, <code>slot_3</code>, <code>valid_2</code>, <code>valid_3</code>, <code>record_held</code> (62), <code>next_kept_cell</code> (32), <code>return_top_kept_cell</code> (32), <code>slice_left</code> (8), and a read register behind each LUT memory</td><td class="n">300</td></tr>
+<tr><td>Run queue and free slots</td><td><code>ring_head</code>, <code>ring_tail</code>, <code>ring_waiting</code>, <code>ring_bypassed</code>, <code>free_fresh</code>, <code>free_head</code>, <code>free_tail</code>, <code>free_count</code>, <code>free_next</code></td><td class="n">50</td></tr>
+<tr><td>Thread creator</td><td><code>build_active</code>, <code>build_slot</code>, <code>build_wait</code>, <code>building_cell_2</code>, <code>building_cell_3</code> (32 each)</td><td class="n">75</td></tr>
+<tr><td>Arriving</td><td><code>accept_destination</code> (32), <code>accept_inside</code>, the two beats of <code>arrive_queue</code>, the inbox merge's <code>inbox_owner</code>, <code>inbox_turn</code></td><td class="n">106</td></tr>
+<tr><td>Landing and the pool</td><td><code>land_head</code>, <code>land_tail</code>, <code>land_count</code>, <code>mail_pool_fresh</code>, <code>mail_free_head</code>, <code>mail_free_tail</code>, <code>mail_pool_free_count</code>, the two records of <code>unfiled</code></td><td class="n">178</td></tr>
+<tr><td>Mailbox machine</td><td><code>mail_state</code>, <code>mail_kind</code>, <code>mail_slot</code>, <code>mail_cell</code> (33), <code>mail_stalled</code>, <code>mail_held_head</code>, <code>mail_held_tail</code>, <code>mail_held_count</code>, <code>mail_reclaim_left</code>, <code>mail_reclaim_at</code></td><td class="n">54</td></tr>
+<tr><td>Sending</td><td><code>send_destination</code> (32), <code>send_made_0</code> to <code>send_made_3</code> (32 each), <code>send_claimed</code>, <code>send_claimant</code>, <code>send_count</code>, <code>send_at</code>, the queue's pointers and its two-beat head</td><td class="n">266</td></tr>
+<tr><td>The kind's ports</td><td><code>answer_value_cell</code> (32); for the picture's runs <code>picture_place_cell</code>, <code>picture_count_cell</code> and <code>picture_word0_cell</code> to <code>picture_word3_cell</code> (32 each); each port's <code>claimed</code>, <code>claimant</code>, <code>offering</code> and <code>gone</code></td><td class="n">240 as declared; not counted in a routed build since the port changed on 2026-12-12</td></tr>
+<tr><td>Reports</td><td><code>reports_held</code>, <code>report_at</code>, the queue's pointers</td><td class="n">14</td></tr>
+<tr><td>Signs</td><td><code>fault_held</code>, <code>undelivered_held</code></td><td class="n">2</td></tr>
+</table>
+</div>
+<p>The bit counts in the right column are the flip-flops counted in the routed build of 2026-12-11 for each part, where that build named them; the turn's figure is the sum of the registers listed, because synthesis left much of the turn without a name.</p>
+
+<h2 id="elsewhere">Outside the cores</h2>
+<div class="scroll">
+<table>
+<tr><th>Part</th><th>State</th><th>Made of</th></tr>
+<tr><td>A lane</td><td>The row (<code>cy</code>, <code>first</code>, <code>storer</code>: 96 bits), the walk, the point at the head and the cut registers, two gathering cells with their counts. 553 flip-flops and 12 multiplier blocks in the routed build of 2026-12-11. No memory.</td><td><span class="k regs">Registers</span></td></tr>
+<tr><td>A lane's message ends</td><td><code>arriving_*</code>: two held cells and a counter. <code>leaving_*</code>: three held cells and a counter.</td><td><span class="k regs">Registers</span></td></tr>
+<tr><td>A leaf group</td><td>One beat going down, one beat for each lane going up, <code>leaves_g_inside</code>, <code>leaves_g_held</code>, the merge's owner and turn.</td><td><span class="k regs">Registers</span></td></tr>
+<tr><td>A group's queue of rows that wait</td><td><code>waiting_g</code>: eight beats on the board, each a cell and its last mark. Added on 2026-12-12; not in the routed build the figures here come from.</td><td><span class="k lut">LUT memory</span></td></tr>
+<tr><td>A grid router</td><td>On every input a skid and a stage (66 flip-flops), a route held for the message; on every output a merge's owner and turn. No queue.</td><td><span class="k regs">Registers</span></td></tr>
+<tr><td>Placing unit</td><td><code>alive_count_k</code> and <code>pending_k</code> for each core (7 bits each), <code>choice</code>.</td><td><span class="k regs">Registers</span></td></tr>
+<tr><td>The design's counts</td><td><code>picture_cycles</code> (64), <code>picture_stored</code> (32), and in a measured build eleven totals of 64 bits.</td><td><span class="k regs">Registers</span></td></tr>
+<tr><td>The picture</td><td>8,000,000 cells of 32 bits as 2,000,000 records of four cells, 128 bits and one write each: 32 megabytes, in the host's memory behind an AXI master. The example asks the board to set aside 256 megabytes.</td><td>Host memory</td></tr>
+</table>
+</div>
+
+<h2 id="chip">Against the chip</h2>
+<div class="scroll">
+<table>
+<tr><th>Resource of the KV260's part</th><th class="n">Used</th><th class="n">Of</th><th>By what</th></tr>
+<tr><td>LUT sites</td><td class="n">94,718</td><td class="n">117,120</td><td>Farm 66%, cores 23%, grid 9% of the LUTs as synthesised.</td></tr>
+<tr><td>Flip-flops</td><td class="n">112,175</td><td class="n">234,240</td><td>Lanes and their plumbing hold three quarters.</td></tr>
+<tr><td>Block RAM tiles</td><td class="n">120</td><td class="n">144</td><td>All in the cores: stacks 64, mailboxes 40, code 8, send queues 8.</td></tr>
+<tr><td>UltraRAM blocks</td><td class="n">0</td><td class="n">64</td><td>Nothing uses them. 18.4 megabits stand idle.</td></tr>
+<tr><td>Multiplier blocks</td><td class="n">1,248</td><td class="n">1,248</td><td>Twelve a lane, 104 lanes.</td></tr>
+</table>
+</div>
+<p>These are the routed build of 2026-12-11, in which the farm was still one node. The design with lanes as nodes has not been built for the board; synthesis of thirteen lanes alone put a lane at 632 LUTs all in against 726 before.</p>
+
+<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+</main>
+</body>
+</html>

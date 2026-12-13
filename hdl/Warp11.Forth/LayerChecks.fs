@@ -245,6 +245,42 @@ let private triples (build: ForthBuild) (threads: int) (manner: Manner) () : str
         Some $"a beat no pair makes came out: %A{stray}"
     | None -> None
 
+/// Threads sharing one stream in and one memory that takes runs: every
+/// run that comes out is whole, a place and two words from one pair in a
+/// memory whose runs may be three.
+let private runsKind =
+    { name = "ForthRuns"
+      cellWidth = 16
+      ports =
+        [ StreamIn("pair", [ "a", unsignedInt 16; "b", unsignedInt 16 ])
+          Runs("area", 64, unsignedInt 16, 3) ] }
+
+let private runsSource =
+    """
+: main
+  begin pair in with over over dup 1 + area store 2drop again ;
+"""
+
+let private runs (build: ForthBuild) (threads: int) (manner: Manner) () : string option =
+    let generator = System.Random 29
+    let pairs = [ for _ in 1 .. 20 * threads -> [ uint64 (generator.Next 65536); uint64 (generator.Next 65536) ] ]
+    let kind = forthKindOf runsKind depths
+    let program = compile runsKind runsSource
+    let outside = Outside(runsKind, [ "pair", pairs ], [])
+    let finished () = (outside.Delivered "area").Length >= pairs.Length
+    let run = runLayer build kind program (List.replicate threads 0) outside manner 400000 finished
+    let place (cell: uint64) = cell &&& ((1UL <<< indexWidthOf 64) - 1UL)
+    let wanted = [ for pair in pairs -> [ place pair[0]; 2UL; pair[1]; (pair[1] + 1UL) &&& 0xFFFFUL; 0UL ] ] |> List.sort
+    let got = outside.Delivered "area" |> List.sort
+
+    match run.divergence with
+    | Some difference -> Some difference
+    | None when got.Length < wanted.Length -> Some $"%d{got.Length} of %d{wanted.Length} runs came out in %d{run.cycles} cycles"
+    | None when got <> wanted ->
+        let stray = got |> List.find (fun beat -> not (List.contains beat wanted))
+        Some $"a run no pair makes came out: %A{stray}"
+    | None -> None
+
 /// What the message checks reach: a stream of single cells and a stream
 /// of pairs.
 let private messageKind =
@@ -471,6 +507,35 @@ let private empties (build: ForthBuild) (manner: Manner) () : string option =
         [ if List.filter (fun cell -> cell >= 100UL) got <> [ 100UL .. 111UL ] then Some $"the first thread's answers are %A{got}" else None
           if List.filter (fun cell -> cell < 100UL) got <> [ 0UL .. 11UL ] then Some $"the second thread's answers are %A{got}" else None
           if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private behindSource =
+    """
+: main
+  12 begin dup while
+    receive ( a b c ) >r >r answer out r> answer out r> answer out
+    5 begin 1- dup 0= until drop
+  1- repeat drop ;
+"""
+
+/// Twelve messages of three cells, back to back, for a thread that takes
+/// them more slowly than they come: a message is joined to its mailbox
+/// while cells of a later one are landing and the thread is receiving,
+/// and they come out whole and in order.
+let private behind (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let main = nameCell (build.names 16) { node = benchNode; creator = false; slot = 0; generation = 0 }
+
+    for message in 0UL .. 11UL do
+        outside.Send(main, [ 3UL * message + 1UL; 3UL * message + 2UL; 3UL * message + 3UL ])
+
+    let run = pooled build behindSource manner outside (fun () -> (outside.Delivered "answer").Length >= 36)
+    let got = outside.Delivered "answer" |> List.map List.head
+
+    verdict
+        run
+        [ if got <> [ 1UL .. 36UL ] then Some $"the answers are %A{got}" else None
           if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None
           if run.undelivered then Some "undelivered is up" else None ]
 
@@ -1497,12 +1562,17 @@ let checks: (string * (unit -> string option)) list =
               yield $"layer: a thread holding most of the pool does not stop another's messages ({label}, {describe manner})", shares build manner
               yield $"layer: an empty pool makes its sender wait and loses nothing ({label}, {describe manner})", empties build manner
               yield $"layer: a thread that ends with messages waiting gives their cells back ({label}, {describe manner})", returns build manner
+              yield $"layer: messages of several cells for a thread that is behind arrive whole and in order ({label}, {describe manner})", behind build manner
 
           for manner in manners do
               for threads in [ 1; 2; build.slots ] do
                   yield
                       $"layer: %d{threads} threads share a stream in and a three-field stream out, every beat whole ({label}, {describe manner})",
-                      triples build threads manner ]
+                      triples build threads manner
+
+                  yield
+                      $"layer: %d{threads} threads store runs of two words in a memory that takes three, every run whole ({label}, {describe manner})",
+                      runs build threads manner ]
 
 /// Instructions and busy-socket turns a cycle, by threads and by how slow
 /// the units are.

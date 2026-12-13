@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forth Instructions</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<main data-page="instructions">
+<h1>Instructions</h1>
+<p class="lead">An instruction is 16 bits. There are six kinds: a literal, three that change the program counter, a compute instruction that always takes one cycle, and an external instruction that asks one of the core's ports and waits for as long as that takes.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Instructions.fs</code> (the encoding and what each operation means), <code>hdl/Warp11.Forth/Ports.fs</code> (external operations), <code>hdl/Warp11.Forth/Compiler.fs</code> (what Forth words become).</p>
+
+<p>On this page T is the top of the data stack, N is the cell under it and R is the top of the return stack. How the core runs an instruction is on <a href="core.html">The core's turn</a>.</p>
+
+<h2 id="encoding">The six encodings</h2>
+<pre class="bits" data-title="Literal">
+15 | 1 | Says a literal.
+14:0 | value | Pushed with zeros above it. The old top is written to the data stack.
+</pre>
+<pre class="bits" data-title="Jump">
+15:13 | 000 | Says a jump.
+12:0 | address | The next instruction.
+</pre>
+<pre class="bits" data-title="Branch">
+15:13 | 001 | Says a branch.
+12:0 | address | The next instruction when T is zero. T is dropped either way.
+</pre>
+<pre class="bits" data-title="Call">
+15:13 | 010 | Says a call.
+12:0 | address | The next instruction. The address after the call is pushed on the return stack.
+</pre>
+<pre class="bits" data-title="Compute">
+15:12 | 0110 | Says a compute instruction.
+11 | returns | The next instruction is at R. A word's exit is this bit with a return move of one fewer.
+10 | write next | The old top is written to the data stack, where it becomes N.
+9 | write return | The old top is written to the return stack.
+8:7 | data move | How the data stack pointer moves.
+6:5 | return move | How the return stack pointer moves.
+4:0 | operation | What the new top is made from T, N and R.
+</pre>
+<pre class="bits" data-title="External">
+15:12 | 0111 | Says an external instruction.
+11 | returns | The next instruction is at R, and the return stack drops one.
+10 | takes result | The operation hands back a cell, which becomes the top. Without it the top becomes N.
+9:8 | data move | How the data stack pointer moves.
+7:0 | index | Which of the kind's external operations.
+</pre>
+<p>An address is 13 bits (<code>addressWidth</code>), so a core holds at most 8,192 instructions. An external index is 8 bits, so a kind has at most 256 external operations.</p>
+
+<h3 id="moves">A stack move</h3>
+<div class="scroll"><table>
+<tr><th>Bits</th><th>The pointer</th></tr>
+<tr><td class="mono">00</td><td>does not move</td></tr>
+<tr><td class="mono">01</td><td>one more cell</td></tr>
+<tr><td class="mono">11</td><td>one fewer</td></tr>
+<tr><td class="mono">10</td><td>not an instruction; <code>decode</code> hands back nothing for it</td></tr>
+</table></div>
+
+<h3 id="literals">Literals wider than 15 bits</h3>
+<p>A literal carries 15 bits (<code>literalWidth</code>). The compiler builds a wider number from several instructions. A number whose complement fits 15 bits is a literal and an invert. Any other is built from the top down: the high part, then a literal of the low 15 bits, then the <code>ExtendLiteral</code> operation, which makes the top from N shifted left 15 with T beneath and drops one cell. A 32-bit number is at most five instructions.</p>
+
+<h2 id="operations">The compute operations</h2>
+<p>The code is the operation's place in the list in <code>Instructions.fs</code>. Comparisons leave all ones when they hold and zero when they do not. Codes 17 to 31 are free and are not instructions.</p>
+<div class="scroll"><table>
+<tr><th class="n">Code</th><th>Operation</th><th>New top</th></tr>
+<tr><td class="n">0</td><td><code>KeepTop</code></td><td>T</td></tr>
+<tr><td class="n">1</td><td><code>TakeNext</code></td><td>N</td></tr>
+<tr><td class="n">2</td><td><code>TakeReturn</code></td><td>R</td></tr>
+<tr><td class="n">3</td><td><code>Add</code></td><td>N + T</td></tr>
+<tr><td class="n">4</td><td><code>Subtract</code></td><td>N &minus; T</td></tr>
+<tr><td class="n">5</td><td><code>And</code></td><td>N and T</td></tr>
+<tr><td class="n">6</td><td><code>Or</code></td><td>N or T</td></tr>
+<tr><td class="n">7</td><td><code>Xor</code></td><td>N exclusive or T</td></tr>
+<tr><td class="n">8</td><td><code>Invert</code></td><td>every bit of T turned over</td></tr>
+<tr><td class="n">9</td><td><code>Equal</code></td><td>N = T</td></tr>
+<tr><td class="n">10</td><td><code>LessSigned</code></td><td>N &lt; T, both as signed numbers</td></tr>
+<tr><td class="n">11</td><td><code>LessUnsigned</code></td><td>N &lt; T, both as unsigned numbers</td></tr>
+<tr><td class="n">12</td><td><code>IsZero</code></td><td>T = 0</td></tr>
+<tr><td class="n">13</td><td><code>ShiftLeft</code></td><td>T shifted left one bit</td></tr>
+<tr><td class="n">14</td><td><code>ShiftRightSigned</code></td><td>T shifted right one bit, its sign kept</td></tr>
+<tr><td class="n">15</td><td><code>ShiftRightUnsigned</code></td><td>T shifted right one bit, zero in at the top</td></tr>
+<tr><td class="n">16</td><td><code>ExtendLiteral</code></td><td>N shifted left 15 bits, or T</td></tr>
+</table></div>
+<p>An ordinary Forth word is one compute instruction: an operation with the three flags and the two moves that give it its stack effect. For example <code>drop</code> is <code>TakeNext</code> with a data move of one fewer, and a word's exit is <code>KeepTop</code> with the returns bit and a return move of one fewer. There is no multiply or divide: an operation of that size is a socket the parent serves, reached by an external instruction.</p>
+
+<h2 id="external">External operations</h2>
+<p>What a core can reach beyond its stacks is its kind's ports, and each port becomes one or more numbered external operations. The numbering is the same list for the compiler, the software twin and the hardware (<code>externalOperations</code>): the kind's ports in the order they are declared, then eight that every kind has.</p>
+<div class="scroll"><table>
+<tr><th>From</th><th>Operations, in order</th></tr>
+<tr><td>A stream in of <i>f</i> fields</td><td><code>TakeField</code> for each field, 0 to <i>f</i> &minus; 1. The first waits for a beat; the last takes it.</td></tr>
+<tr><td>A stream out of <i>f</i> fields</td><td><code>PutField</code> for fields 1 to <i>f</i> &minus; 1, then <code>Offer</code>, whose own top is field 0.</td></tr>
+<tr><td>A socket</td><td><code>Exchange</code> with one or two operands.</td></tr>
+<tr><td>A window</td><td><code>Exchange</code> with one operand if it can be read, then <code>WriteWord</code> if it can be written.</td></tr>
+<tr><td>A memory that takes runs of up to <i>m</i> words</td><td>The same as a stream out of <i>m</i> + 2 fields: <code>PutField</code> for the count and for each word, fields 1 to <i>m</i> + 1, then <code>Offer</code>, whose own top is the place.</td></tr>
+<tr><td>A destination</td><td><code>PushDestination</code>.</td></tr>
+<tr><td>Every kind, last</td><td><code>OwnName</code>, <code>OwnCore</code>, <code>SendTo</code>, <code>SendCell</code> (more to come), <code>SendCell</code> (whole), <code>Receive</code>, <code>EndThread</code>, <code>Break</code>.</td></tr>
+</table></div>
+
+<h3 id="shapes">The shape of each</h3>
+<p>An operation's kind fixes the instruction's two shape fields (<code>externalInstruction</code>).</p>
+<div class="scroll"><table>
+<tr><th>Operation</th><th>Takes result</th><th>Data move</th><th>Waits?</th></tr>
+<tr><td><code>TakeField</code>, first field</td><td>yes</td><td>+1</td><td>Parks until a beat is offered.</td></tr>
+<tr><td><code>TakeField</code>, later fields</td><td>yes</td><td>+1</td><td>No. The beat is already in the thread's answer.</td></tr>
+<tr><td><code>PutField</code></td><td>no</td><td>&minus;1</td><td>Retries while another thread has the stream.</td></tr>
+<tr><td><code>Offer</code></td><td>no</td><td>&minus;1</td><td>Parks until the beat is taken.</td></tr>
+<tr><td><code>Exchange</code>, one operand</td><td>yes</td><td>0</td><td>Parks until the result comes.</td></tr>
+<tr><td><code>Exchange</code>, two operands</td><td>yes</td><td>&minus;1</td><td>Parks until the result comes.</td></tr>
+<tr><td><code>WriteWord</code></td><td>no</td><td>&minus;1</td><td>Parks until the write is taken. The compiler follows it with a drop for the second cell.</td></tr>
+<tr><td><code>PushDestination</code>, <code>OwnName</code>, <code>OwnCore</code></td><td>yes</td><td>+1</td><td>No.</td></tr>
+<tr><td><code>SendTo</code>, <code>SendCell</code></td><td>no</td><td>&minus;1</td><td>Retries while another thread is making a message.</td></tr>
+<tr><td><code>Receive</code></td><td>yes</td><td>+1</td><td>Parks until a cell is given. Runs again for each cell of the message.</td></tr>
+<tr><td><code>EndThread</code></td><td>no</td><td>0</td><td>No, unless there is no room for the report of the end.</td></tr>
+<tr><td><code>Break</code></td><td>no</td><td>0</td><td>Parks until the debug port resumes the thread.</td></tr>
+</table></div>
+
+<h3 id="mandelbrot">The Mandelbrot kind's list</h3>
+<p>The kind declares four ports in this order (<code>kindOf</code> in <code>Mandelbrot.fs</code>): the stream out <code>answer</code> with one field, the destinations <code>workers</code> and <code>lanes</code>, and <code>picture</code>, a memory that takes runs of up to four cells (<code>k.runs</code>). So its external operations are these seventeen.</p>
+<div class="scroll"><table>
+<tr><th class="n">Index</th><th>Operation</th><th>Word in a program</th><th>Encoded</th><th>What it does here</th></tr>
+<tr><td class="n">0</td><td><code>Offer answer</code></td><td><code>answer out</code></td><td class="mono">0x7300</td><td>Offers the top on the answer stream. The design counts this as the program having answered.</td></tr>
+<tr><td class="n">1</td><td><code>PushDestination workers</code></td><td><code>workers</code></td><td class="mono">0x7501</td><td>Pushes the placing unit's address.</td></tr>
+<tr><td class="n">2</td><td><code>PushDestination lanes</code></td><td><code>lanes</code></td><td class="mono">0x7502</td><td>Pushes the address of this core's group of lanes.</td></tr>
+<tr><td class="n">3</td><td><code>PutField picture, count</code></td><td>part of <code>picture store</code></td><td class="mono">0x7303</td><td>Pops the number of cells in the run into the port's count register.</td></tr>
+<tr><td class="n">4</td><td><code>PutField picture, word 0</code></td><td>part of <code>picture store</code></td><td class="mono">0x7304</td><td>Pops the run's first cell into the port's register for it.</td></tr>
+<tr><td class="n">5</td><td><code>PutField picture, word 1</code></td><td>part of <code>picture store</code></td><td class="mono">0x7305</td><td>Pops the second cell.</td></tr>
+<tr><td class="n">6</td><td><code>PutField picture, word 2</code></td><td>part of <code>picture store</code></td><td class="mono">0x7306</td><td>Pops the third cell.</td></tr>
+<tr><td class="n">7</td><td><code>PutField picture, word 3</code></td><td>part of <code>picture store</code></td><td class="mono">0x7307</td><td>Pops the fourth cell.</td></tr>
+<tr><td class="n">8</td><td><code>Offer picture</code></td><td>part of <code>picture store</code></td><td class="mono">0x7308</td><td>Pops the place of the run's first cell, offers the run and parks the thread until the design has taken it.</td></tr>
+<tr><td class="n">9</td><td><code>OwnName</code></td><td><code>self</code></td><td class="mono">0x7509</td><td>Pushes the running thread's name.</td></tr>
+<tr><td class="n">10</td><td><code>OwnCore</code></td><td><code>this-core</code></td><td class="mono">0x750A</td><td>Pushes this core's thread creator as a destination.</td></tr>
+<tr><td class="n">11</td><td><code>SendTo</code></td><td>part of <code>send</code>, <code>spawn</code></td><td class="mono">0x730B</td><td>Pops the destination of the message that follows.</td></tr>
+<tr><td class="n">12</td><td><code>SendCell</code>, more to come</td><td>part of <code>send</code>, <code>spawn</code></td><td class="mono">0x730C</td><td>Pops a cell into the message.</td></tr>
+<tr><td class="n">13</td><td><code>SendCell</code>, whole</td><td>part of <code>send</code>, <code>spawn</code></td><td class="mono">0x730D</td><td>Pops the message's first cell and lets the message go.</td></tr>
+<tr><td class="n">14</td><td><code>Receive</code></td><td><code>receive</code></td><td class="mono">0x750E</td><td>Pushes the cells of the thread's oldest waiting message.</td></tr>
+<tr><td class="n">15</td><td><code>EndThread</code></td><td><code>end-thread</code></td><td class="mono">0x700F</td><td>Ends the thread and frees its slot.</td></tr>
+<tr><td class="n">16</td><td><code>Break</code></td><td><code>break</code></td><td class="mono">0x7010</td><td>Stops the thread for the debug port. The Mandelbrot build has no debug port, so nothing would resume it.</td></tr>
+</table></div>
+<p>The encoded column is worked out by hand from <code>encode</code> and the shapes above, with the returns bit clear. It has not been checked against a compiled program.</p>
+
+<h2 id="words">What the message words compile to</h2>
+<p>The compiler writes each of these as plain instructions in the word's body. Nothing is expanded on the core.</p>
+<div class="scroll"><table>
+<tr><th>Source</th><th>Instructions, in order</th><th>Stack before, and the message that leaves</th></tr>
+<tr><td><code>with a b dest send</code></td><td><code>SendTo</code>, then one <code>SendCell</code> for each cell, the last of them whole</td><td>Stack: a, b, dest. <code>SendTo</code> pops dest. The cells are popped from the top, b then a, and the message leaves as [dest; a; b], in the order written.</td></tr>
+<tr><td><code>with a b where spawn word</code></td><td><code>SendTo</code>; a <code>SendCell</code> (more to come) for each cell; the literal of the word's address; <code>SendCell</code> (whole)</td><td>Stack: a, b, where. The message leaves as [where; address of word; a; b]. The core it reaches starts a thread at that address with a and b on its stack, b on top.</td></tr>
+<tr><td><code>receive ( x y )</code></td><td>one <code>Receive</code></td><td>The comment's names say how many cells the message has, for the compiler's stack count. The one instruction runs once for each cell and pushes them in the order they were sent, so y is on top.</td></tr>
+<tr><td><code>self</code></td><td>one <code>OwnName</code></td><td>Pushes [node; slot; generation] of the running thread. See <a href="network.html">The message network</a> for the layout of a name.</td></tr>
+<tr><td><code>this-core</code></td><td>one <code>OwnCore</code></td><td>Pushes this core's address with the creator bit set.</td></tr>
+<tr><td><code>name</code> of a destination port</td><td>one <code>PushDestination</code></td><td>Pushes the address the parent wired to that port.</td></tr>
+<tr><td><code>name out</code>, a stream of <i>f</i> fields</td><td><code>PutField</code> for fields <i>f</i> &minus; 1 down to 1, then <code>Offer</code></td><td>The fields are on the stack in order, field 0 deepest.</td></tr>
+<tr><td><code>name!</code>, a window</td><td><code>WriteWord</code>, then a drop</td><td>Stack: word, index. Both are gone afterwards.</td></tr>
+<tr><td><code>with place w0 w1 name store</code>, a memory that takes runs</td><td><code>PutField</code> for each word, the last written first; the literal of how many words; <code>PutField</code> for the count; <code>Offer</code></td><td>Stack: place, w0, w1. The run leaves as the place, the count and the words, and the thread parks until the design has taken it. A run of <i>n</i> words is <i>n</i> + 3 instructions: seven for the picture's four cells. The compiler refuses a run of no words or of more than the port was declared to take.</td></tr>
+</table></div>
+<p><code>with</code> itself compiles to nothing. It marks the stack depth so that <code>send</code>, <code>spawn</code> and <code>store</code> can count the cells written since, and the compiler refuses a <code>spawn</code> that hands over a different number of cells than the word's stack comment says it takes.</p>
+<h3 id="store">A run of words to a memory</h3>
+<p>A window's <code>name!</code> writes one word at an index. A port declared with <code>k.runs name words word most</code> takes a run instead: from one to <code>most</code> words that sit one after another in the memory, with the place of the first. In a program that is <code>with</code>, the place, the words in order, and <code>name store</code>. On the core it is a stream out whose fields are <code>place</code>, <code>count</code> and <code>word0</code> to the last (<code>runFields</code> in <code>Ports.fs</code>), so it has a stream's registers and a stream's rules: the first <code>PutField</code> claims the port for the thread, another thread's <code>PutField</code> retries until the run has gone, and <code>Offer</code> parks the thread until the run is taken.</p>
+<p>A run shorter than the longest leaves the word registers past its count as they were; whatever takes the run reads the count. What the run becomes outside the core is the design's: the Mandelbrot design writes each run of four cells as one record of its picture (<a href="program.html">a run, end to end</a>).</p>
+
+<p>The cells of a message are popped last first, and the message being made is emptied from the cell written last, so the cells leave in source order. The registers that hold the message, and what happens when two threads send at once, are on <a href="sending.html">Sending</a>. What a core does with a message that starts a thread is on <a href="threads.html">Threads and scheduling</a>.</p>
+
+<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+</main>
+</body>
+</html>

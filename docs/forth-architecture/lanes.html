@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forth Lanes and Farm</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<main data-page="lanes">
+<h1>Lanes and the farm</h1>
+<p class="lead">The heavy arithmetic of the Mandelbrot example is not done by Forth. It is done by 104 hardware lanes, each a ring that keeps three points going round its multipliers. A lane is a node among the messages: it is sent a row and sends back the row's cells.</p>
+<p class="source">Source: <code>hdl/Warp11/Ring.fs</code> (the ring lane, a library), <code>hdl/Warp11.Forth/Mandelbrot.fs</code> (<code>ringLane</code>, <code>laneNode</code>, <code>ringFarm</code>), <code>hdl/Warp11/Messages.fs</code> (<code>messageServe</code>, <code>messageLeaves</code>). Toy and check for the library lane: <code>RingCountdown</code> in <code>hdl/Warp11.Designs</code>.</p>
+
+<h2 id="ring">What a ring lane is</h2>
+<p>A ring lane repeats one calculation on each element of a job until the element is finished. The calculation is a lap: combinational stages cut by registers and joined end to start. An element waits in the calculation's own registers and nowhere else, so as many elements go round at once as there are register stages, and the logic between the registers has work every cycle.</p>
+<p>A lane is written as a <code>Ring.Lane</code> record: what a job is, what an element is, how an element starts, and the lap as <code>Ring.stage</code>, <code>Ring.cut</code>, <code>Ring.also</code> and <code>Ring.finish</code>. The lane has one register stage at its head and one for every register a <code>cut</code> asked for: <code>Ring.slots lane = lane.lap.cuts + 1</code>. The Mandelbrot lane has one cut of <code>productStages</code> = 2 registers, so three points are in flight.</p>
+
+<figure>
+<div class="frame">
+<svg class="diagram" viewBox="0 0 720 330" width="720" role="img" aria-label="The Mandelbrot ring lane: the head registers, three products, two registers, the finish, and back to the head">
+<rect class="box accent" x="20" y="70" width="130" height="80" rx="6"/><text class="title" x="85" y="92" text-anchor="middle">Head</text><text class="small" x="85" y="108" text-anchor="middle">x, y, cx, n</text><text class="small" x="85" y="123" text-anchor="middle">live, place</text><text class="small" x="85" y="138" text-anchor="middle">registers</text>
+<rect class="box" x="190" y="70" width="120" height="80" rx="6"/><text class="title" x="250" y="92" text-anchor="middle">Products</text><text class="small" x="250" y="108" text-anchor="middle">x·x, y·y, x·y</text><text class="small" x="250" y="123" text-anchor="middle">64 bits each</text><text class="small" x="250" y="138" text-anchor="middle">12 multiplier blocks</text>
+<rect class="box accent" x="350" y="70" width="70" height="80" rx="6"/><text class="title" x="385" y="106" text-anchor="middle">Cut 1</text><text class="small" x="385" y="122" text-anchor="middle">registers</text>
+<rect class="box accent" x="440" y="70" width="70" height="80" rx="6"/><text class="title" x="475" y="106" text-anchor="middle">Cut 2</text><text class="small" x="475" y="122" text-anchor="middle">registers</text>
+<rect class="box" x="550" y="70" width="150" height="80" rx="6"/><text class="title" x="625" y="92" text-anchor="middle">Finish</text><text class="small" x="625" y="108" text-anchor="middle">hold at the limits</text><text class="small" x="625" y="123" text-anchor="middle">xx + yy ≥ 4 ?</text><text class="small" x="625" y="138" text-anchor="middle">next x, next y, n + 1</text>
+<line class="wire" x1="150" y1="110" x2="184" y2="110"/><polygon class="head" points="190,110 182,106 182,114"/>
+<line class="wire" x1="310" y1="110" x2="344" y2="110"/><polygon class="head" points="350,110 342,106 342,114"/>
+<line class="wire" x1="420" y1="110" x2="434" y2="110"/><polygon class="head" points="440,110 432,106 432,114"/>
+<line class="wire" x1="510" y1="110" x2="544" y2="110"/><polygon class="head" points="550,110 542,106 542,114"/>
+<path class="wire" d="M625 70 V30 H85 V64"/><polygon class="head" points="85,70 81,62 89,62"/>
+<text class="small" x="355" y="24" text-anchor="middle">not finished: the point goes round again</text>
+<rect class="box" x="20" y="220" width="130" height="70" rx="6"/><text class="title" x="85" y="242" text-anchor="middle">Issue</text><text class="small" x="85" y="258" text-anchor="middle">next_cx, unissued</text><text class="small" x="85" y="273" text-anchor="middle">issue_at</text>
+<path class="wire" d="M85 220 V156"/><polygon class="head" points="85,150 81,158 89,158"/>
+<text class="small" x="95" y="190">a new point, the cycle one finishes</text>
+<rect class="box" x="550" y="220" width="150" height="70" rx="6"/><text class="title" x="625" y="242" text-anchor="middle">Gather</text><text class="small" x="625" y="258" text-anchor="middle">two cells of 32 bits</text><text class="small" x="625" y="273" text-anchor="middle">bits_0, bits_1</text>
+<path class="wire" d="M625 150 V214"/><polygon class="head" points="625,220 621,212 629,212"/>
+<text class="small" x="635" y="190">finished: its bit</text>
+<rect class="box soft" x="240" y="230" width="150" height="50" rx="6"/><text class="title" x="315" y="251" text-anchor="middle">Row in</text><text class="small" x="315" y="267" text-anchor="middle">cy, first, storer</text>
+<line class="wire" x1="240" y1="255" x2="156" y2="255"/><polygon class="head" points="150,255 158,251 158,259"/>
+<path class="wire" d="M625 290 V312 H470"/><polygon class="head" points="464,312 472,308 472,316"/>
+<text class="small" x="330" y="316">a full cell out: (row, which, bits)</text>
+</svg>
+</div>
+<figcaption>The Mandelbrot lane. A point is at the head, in cut 1 or in cut 2, so three points go round. A lap takes three cycles and is one iteration.</figcaption>
+</figure>
+
+<h2 id="lap">The Mandelbrot lap</h2>
+<p>A point goes round as four values: <code>x</code>, <code>y</code>, <code>cx</code> and its count <code>n</code>. The row's <code>cy</code> is held still in the lane's job registers for the whole row. Numbers are 32-bit fixed point with 28 bits after the point (<code>boardFractionBits</code>).</p>
+<pre class="flow">
+Stage :: from the head: the whole 64-bit products x·x, y·y and x·y, signed -> Cut :: two registers on the three products, on cx and on n -> Finish :: each product cut to 32 bits and held at the largest or smallest number when it does not fit -> Escape test :: escaped when xx + yy is not less than 4 -> Next :: x = xx − yy + cx, y = 2·xy + cy, n = n + 1
+</pre>
+<p>The point is finished when it has escaped or when <code>n + 1</code> equals the limit. Its result is one bit: up when it did not escape. An iteration is a lap, and a point that leaves takes one lap more to find that it has, which is what <code>lapsOf</code> counts.</p>
+
+<h2 id="registers">A lane's registers</h2>
+<p>Widths are for the board picture: 16,000 columns, a limit of 50, results of one bit, so a cell holds 32 results and a row is 500 cells. Names are prefixed with the lane's instance name.</p>
+<div class="scroll"><table>
+<tr><th>Register</th><th class="n">Bits</th><th>What it holds</th></tr>
+<tr><td><code>busy</code></td><td class="n">1</td><td>The lane has a row. Its request stream is ready only while this is down.</td></tr>
+<tr><td><code>cy</code>, <code>first</code>, <code>storer</code></td><td class="n">3 × 32</td><td>The row: its imaginary part, the place in the picture of its first cell, and the thread its cells are for. Held for the row's length.</td></tr>
+<tr><td><code>next_cx</code></td><td class="n">32</td><td>The walk: the real part of the next point to issue. Starts at the picture's left edge and steps by the picture's step.</td></tr>
+<tr><td><code>unissued</code></td><td class="n">14</td><td>Points of the row not yet issued. Starts at 16,000.</td></tr>
+<tr><td><code>issue_at</code></td><td class="n">6</td><td>Where the next point's result will go: 5 bits of place in a cell, and above them which of the two cells.</td></tr>
+<tr><td><code>gathering</code></td><td class="n">2</td><td>Cells that have had all their points issued and have not yet been sent: 0, 1 or 2.</td></tr>
+<tr><td><code>which</code></td><td class="n">32</td><td>Which cell of the row is sent next, 0 to 499.</td></tr>
+<tr><td><code>send_side</code></td><td class="n">1</td><td>Which of the two gathering cells is sent next.</td></tr>
+<tr><td><code>live</code>, and its delay of 2</td><td class="n">1 + 2</td><td>The place at the head, and at each cut, holds a point.</td></tr>
+<tr><td><code>x</code>, <code>y</code>, <code>cx</code>, <code>n</code></td><td class="n">32, 32, 32, 6</td><td>The point at the head.</td></tr>
+<tr><td><code>place</code>, and its delay of 2</td><td class="n">6 + 12</td><td>The head point's <code>issue_at</code>, carried round with it.</td></tr>
+<tr><td><code>xx_whole_1/2</code>, <code>yy_whole_1/2</code>, <code>xy_whole_1/2</code></td><td class="n">6 × 64</td><td>The cut: the three products, two registers each.</td></tr>
+<tr><td><code>cx_1/2</code>, <code>n_1/2</code></td><td class="n">2 × 32, 2 × 6</td><td>The cut: what goes round beside the products.</td></tr>
+<tr><td><code>bits_0</code>, <code>bits_1</code></td><td class="n">2 × 32</td><td>The two cells gathering results.</td></tr>
+<tr><td><code>in_0</code>, <code>in_1</code></td><td class="n">2 × 6</td><td>Results in each gathering cell so far, 0 to 32.</td></tr>
+</table></div>
+<p>All of this is <span class="k regs">Registers</span>. A lane has no memory. Synthesis moves some of the cut's registers into the multiplier blocks, so the routed count of flip-flops (553 a lane) is lower than the sum of this table.</p>
+
+<h2 id="issuing">Issuing and gathering</h2>
+<p><strong>A new point takes a finished one's place in the same cycle.</strong> Each cycle one place comes out of the lap. <code>issues</code> is up when the lane is <code>busy</code>, has points <code>unissued</code>, is not already gathering two cells, and that place is empty or its point has just <code>finished</code>. The new point is loaded into the head with <code>x</code>, <code>y</code> and <code>n</code> zero and its <code>cx</code> from the walk. Otherwise an unfinished point's next values are loaded, or the head is empty.</p>
+<p><strong>Two cells gather at once.</strong> Points finish in any order: one leaves after two laps and its neighbour stays for fifty. A cell therefore gathers its 32 bits by place until all are in. If only one cell gathered, the ring would run nearly empty while the last slow points of each cell finished. With two, points of the next cell are already going round. A point's <code>place</code> says which cell and which bit; a finished point sets that bit in <code>bits_0</code> or <code>bits_1</code> and adds one to <code>in_0</code> or <code>in_1</code>.</p>
+<p><strong>A full cell leaves.</strong> <code>full</code> is up when the cell on <code>send_side</code> holds 32 results. The lane then offers <code>(the row, which, bits)</code>, and <code>sends</code> when that is taken: the cell is cleared, <code>send_side</code> flips and <code>which</code> moves on. Cells leave in order. After cell 499 <code>busy</code> drops and the lane is ready for a row.</p>
+
+<h3 id="watch">What a lane's place is doing each cycle</h3>
+<p>A measured build (<code>Shape.measured</code>, <code>Ring.laneWatched</code>) counts, for the one place that passes the head each cycle, exactly one of four things.</p>
+<div class="scroll"><table>
+<tr><th>Name</th><th>When</th><th>What it means</th></tr>
+<tr><td><code>working</code></td><td>A point was issued, or an unfinished one goes round again.</td><td>The multipliers have work.</td></tr>
+<tr><td><code>noJob</code> (counted as <code>lanes_no_row</code>)</td><td><code>busy</code> is down.</td><td>The lane is waiting to be sent a row.</td></tr>
+<tr><td><code>blocked</code></td><td>Busy, the place empty, points still to issue.</td><td>Both gathering cells are waiting: for their last points, or for a full cell to be taken. In practice, the lane is waiting for results to leave.</td></tr>
+<tr><td><code>jobEnd</code> (counted as <code>lanes_row_end</code>)</td><td>Busy, the place empty, nothing left to issue.</td><td>The row's last points are finishing.</td></tr>
+</table></div>
+
+<h2 id="node">The lane as a message node</h2>
+<p><code>laneNode</code> is the module <code>MandelbrotLaneNode</code>: <code>messageServe</code> around one lane placed with <code>Fu.stage</code>. See <a href="network.html#adapters">a unit as a node</a> for the two adapters.</p>
+<pre class="flow">
+messages_arriving :: 4 beats a request -> messageCells "arriving" :: address dropped, cy and first kept, valid at storer -> ring lane :: 500 cells a row -> streamMapTo placed :: storer, first + which, bits -> cellsMessage "leaving" :: 3 cells held, a beat a cycle -> messages_leaving :: 3 beats a result
+</pre>
+<div class="scroll"><table>
+<tr><th>Message</th><th>Beats</th><th>Cells, in order</th></tr>
+<tr><td>A request: a row to work out</td><td class="n">4</td><td>The address of the group (any free lane) or of one lane; <code>cy</code>; <code>first</code>, the place in the picture of the row's first cell; <code>storer</code>, the name of the thread the cells are for.</td></tr>
+<tr><td>A result: one cell of the picture</td><td class="n">3</td><td><code>storer</code>, which is the message's destination; <code>first + which</code>, the cell's place in the picture; <code>bits</code>, the 32 points of the cell.</td></tr>
+</table></div>
+<p>The lane adds <code>first</code> and <code>which</code> itself, so a result says where it belongs and the thread that stores it needs to know nothing about rows. A row of the board picture is 500 result messages, 1,500 beats.</p>
+
+<figure>
+<pre class="seq" data-label="A row from the asker to a lane, and its cells to the storer named in it">
+actors: a=Asker, core 0 | g=Grid | l=Leaf group | n=A lane | s=The storer's core
+a -> g : request: group address, cy, first, the storer's name (4 beats)
+g -> l : across the grid to the group's router, then into the group's queue
+note l : the leaf bits are zero: pick the lowest numbered lane that is ready; with none ready the request waits in the queue
+l -> n : the 4 beats
+note n : messageCells keeps cy and first, and offers the row when storer arrives. The lane takes it: busy.
+note n : points are issued and go round. The first cell fills.
+n -> l : result 0: storer, first + 0, bits (3 beats)
+note l : the group's merge up gives the way to one lane's message at a time
+l -> g : result 0
+g -> s : to the storer's core, whose node number is at the top of storer
+note s : the cells land in the pool and are filed to the storer thread's mailbox
+n -> l : result 1
+l -> g : result 1
+g -> s : result 1
+note n..s : and so on to result 499
+note n : busy drops. The lane is ready, and the group gives it the next row.
+</pre>
+<figcaption>One row. The lane answers the thread named in the request's last cell, which the lane calls <code>storer</code>. In the Mandelbrot program the asker on core 0 sends every request, to the group a storer named when it said it was ready, and that storer has no other row asked for. What the storer's core does with a result is on <a href="mail.html">receiving and mailboxes</a>; the asker and the ready are on <a href="program.html#row">a run, end to end</a>.</figcaption>
+</figure>
+<p>A request's first beat is taken only while the lane is not busy (the begin rule of <code>messageCells</code>), so a lane at work does not look ready to the group's pick.</p>
+
+<h2 id="farm">The farm</h2>
+<p><code>ringFarm nodeBits picture lanes groups waiting measured</code> is the module <code>MandelbrotRingFarm{lanes}In{groups}Waiting{waiting}</code>. It splits the lanes into equal groups. Each group is a <code>messageLeaves</code> called <code>leaves_{group}</code> over lane instances <code>lane_{group}_{at}</code>, and is one node on the grid, with ports <code>group_{group}</code> and its address on <code>address_{group}</code>: the group's number with zero beneath, which means any free lane.</p>
+<p><b>Rows that wait.</b> <code>waiting</code> is the most rows that can be asked of one group while every lane of it has a row. When it is not zero, a queue called <code>waiting_{group}</code> (a <code>streamFifo</code>, four beats for each such row, rounded up to a power of two) stands between the group's port on the grid and its leaves, so a row that has no lane yet waits there and not in the network, where it would hold up whatever came behind it. <code>designOf</code> works the number out: a core sends to one group, so a group is asked for as many rows at once as there are storers on its cores, and <code>waiting</code> is that less the group's lanes. On the board 28 storers ask each group of 26 lanes, so two rows can wait and the queue is eight beats.</p>
+<div class="scroll"><table>
+<tr><th>On the board (<code>boardShape</code>)</th><th class="n">Value</th></tr>
+<tr><td>Lanes</td><td class="n">104</td></tr>
+<tr><td>Groups</td><td class="n">4</td></tr>
+<tr><td>Lanes a group</td><td class="n">26</td></tr>
+<tr><td>A lane's node number</td><td class="n">10 bits: 5 of group, 5 of leaf</td></tr>
+<tr><td>Multiplier blocks a lane</td><td class="n">12</td></tr>
+<tr><td>Multiplier blocks in all</td><td class="n">1,248, every one on the KV260</td></tr>
+</table></div>
+<p>The design wires <code>farm.addresses[k % groups]</code> to core <em>k</em>'s destination <code>lanes</code>, so core <em>k</em> sends its rows to group <em>k</em> mod 4. A design with more groups than cores is refused. The farm raises <code>undelivered</code> when a message names a lane that is not there.</p>
+
+<h2 id="measured">Measured</h2>
+<h3>Area</h3>
+<div class="scroll"><table>
+<tr><th>Part of one lane, routed build of 2026-12-11</th><th class="n">LUTs</th><th class="n">Flip-flops</th><th class="n">Multiplier blocks</th></tr>
+<tr><td>The three products, with their hold at the limits</td><td class="n">269</td><td class="n">162</td><td class="n">12</td></tr>
+<tr><td>Gathering results into two cells</td><td class="n">105</td><td class="n">76</td><td class="n">0</td></tr>
+<tr><td>Issuing points and placing results</td><td class="n">38</td><td class="n">38</td><td class="n">0</td></tr>
+<tr><td>Walking cx, and cx beside each point</td><td class="n">34</td><td class="n">94</td><td class="n">0</td></tr>
+<tr><td>Count, busy, live and the rest</td><td class="n">31</td><td class="n">87</td><td class="n">0</td></tr>
+<tr><td>The row held for its length</td><td class="n">0</td><td class="n">96</td><td class="n">0</td></tr>
+<tr><td>One lane</td><td class="n">477</td><td class="n">553</td><td class="n">12</td></tr>
+</table></div>
+<p>That build had the farm as one node, with its own logic to hand rows out and gather results: 726 LUTs a lane all in. With each lane a node on a leaf group, synthesis alone of 13 lanes gives 632 LUTs a lane all in: the lane about 465, its two message adapters about 105, and its share of the group's routing about 18. The lanes-as-nodes farm has not been placed and routed.</p>
+
+<h3>Time, in the simulator</h3>
+<p>2026-12-11: a picture of 1,024 by 1,600, 104 lanes, 16 cores. With every multiplier at work every cycle the picture would take 143,387 cycles.</p>
+<div class="scroll"><table>
+<tr><th>Farm</th><th class="n">Cycles</th><th class="n">Working</th><th class="n">No row</th><th class="n">Blocked</th></tr>
+<tr><td>One node for all 104 lanes (before)</td><td class="n">275,268</td><td class="n">52.1%</td><td class="n">5.3%</td><td class="n">39.1%</td></tr>
+<tr><td>2 groups of 52</td><td class="n">227,619</td><td class="n"></td><td class="n"></td><td class="n"></td></tr>
+<tr><td>4 groups of 26</td><td class="n">191,987</td><td class="n">74.7%</td><td class="n">1.6%</td><td class="n">21.7%</td></tr>
+<tr><td>4 groups of 26, 2026-12-12: fixed rows, four cells a write, the writer taking a record a cycle</td><td class="n">150,434</td><td class="n">95.3%</td><td class="n">3.7%</td><td class="n">0.7%</td></tr>
+<tr><td>4 groups of 26, 2026-12-12: one asker, storers that say ready, rows waiting at the group</td><td class="n">170,552</td><td class="n">84.1%</td><td class="n">10.7%</td><td class="n">4.7%</td></tr>
+<tr><td>8 groups of 13</td><td class="n">224,991</td><td class="n">63.7%</td><td class="n">25.2%</td><td class="n">10.1%</td></tr>
+</table></div>
+
+<h2 id="open">Open</h2>
+<div class="note"><p>The first four rows of the table were measured on 2026-12-11 with an asking and a storing thread on each core and a write to memory for every cell. At four groups the lanes were then blocked about a fifth of the time. The cause, found on 2026-12-12, was neither the lanes nor the grid: the picture's one writer moved a cell in three cycles, and everything behind it backed up. With the writer taking a record a cycle, a row a thread and four cells a write, the lanes were blocked 0.7% of the time. The program as it stands, with one asker, is slower in this picture because its rows are short; with rows of 256 cells the two programs are within 0.5%. See <a href="program.html#measured">a run, end to end</a>.</p></div>
+<div class="note open"><p>At eight groups, measured on 2026-12-11 with the earlier program, the lanes stand with no row a quarter of the time, because requests for a full group park in the grid. It has not been measured with the program as it stands, in which a row that waits does so in the group's queue. See <a href="network.html#consequences">the message network</a>.</p></div>
+
+<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+</main>
+</body>
+</html>

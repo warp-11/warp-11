@@ -1,0 +1,174 @@
+<title>Warp 11 Forth Architecture</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+<main data-page="index">
+<h1>Warp 11 Forth: how it works</h1>
+<p class="lead">Forth cores in FPGA fabric that run threads and pass messages, beside hardware units that are nodes on the same message network. These pages describe every step as the source has it today, using the Mandelbrot example on the KV260 as the worked case.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/</code> and <code>hdl/Warp11/Messages.fs</code>, <code>hdl/Warp11/Ring.fs</code>.</p>
+
+<h2 id="whole">The whole system</h2>
+<figure>
+<div class="frame">
+<svg class="diagram" viewBox="0 0 1000 590" width="1000" role="img" aria-label="The Mandelbrot design: the host starts a program on core 0 through a starter node; cores, the placing unit and four groups of lanes exchange messages over a grid of routers; cores store result cells through a picture writer into the host's memory.">
+  <rect class="box soft" x="14" y="14" width="196" height="562" rx="10"/>
+  <text class="title" x="28" y="38">Host: ARM and Linux</text>
+  <rect class="box" x="30" y="56" width="164" height="62" rx="6"/>
+  <text class="title" x="42" y="80">Host program</text>
+  <text class="small" x="42" y="98">writes start, reads counts</text>
+  <rect class="box" x="30" y="170" width="164" height="118" rx="6"/>
+  <text class="title" x="42" y="194">Registers</text>
+  <text class="small" x="42" y="212">start</text>
+  <text class="small" x="42" y="228">cycles, stored, finished</text>
+  <text class="small" x="42" y="244">fault, undelivered</text>
+  <text class="small" x="42" y="260">measured counts</text>
+  <rect class="box block" x="30" y="450" width="164" height="96" rx="6"/>
+  <text class="title" x="42" y="474">Host memory</text>
+  <text class="small" x="42" y="492">the picture, one cell</text>
+  <text class="small" x="42" y="508">of 32 points an index</text>
+  <text class="small" x="42" y="524">8,000,000 cells</text>
+
+  <rect class="box soft" x="232" y="14" width="754" height="562" rx="10"/>
+  <text class="title" x="246" y="38">Fabric</text>
+
+  <rect class="box accent" x="440" y="52" width="530" height="112" rx="8"/>
+  <text class="title" x="454" y="74">Farm: 104 ring lanes in 4 groups, every lane a node</text>
+  <rect class="box" x="454" y="86" width="118" height="64" rx="5"/>
+  <text class="title" x="466" y="108">group 0</text>
+  <text class="small" x="466" y="126">26 lanes, node 2</text>
+  <rect class="box" x="584" y="86" width="118" height="64" rx="5"/>
+  <text class="title" x="596" y="108">group 1</text>
+  <text class="small" x="596" y="126">26 lanes, node 3</text>
+  <rect class="box" x="714" y="86" width="118" height="64" rx="5"/>
+  <text class="title" x="726" y="108">group 2</text>
+  <text class="small" x="726" y="126">26 lanes, node 4</text>
+  <rect class="box" x="844" y="86" width="112" height="64" rx="5"/>
+  <text class="title" x="856" y="108">group 3</text>
+  <text class="small" x="856" y="126">26 lanes, node 5</text>
+
+  <rect class="box" x="250" y="214" width="140" height="58" rx="6"/>
+  <text class="title" x="262" y="238">Starter</text>
+  <text class="small" x="262" y="256">node 0</text>
+  <rect class="box" x="250" y="316" width="140" height="72" rx="6"/>
+  <text class="title" x="262" y="340">Placing unit</text>
+  <text class="small" x="262" y="358">node 1; counts threads</text>
+  <text class="small" x="262" y="374">alive on each core</text>
+
+  <rect class="box accent" x="440" y="214" width="200" height="174" rx="8"/>
+  <text class="title" x="454" y="238">Grid</text>
+  <text class="small" x="454" y="256">24 routers, 4 columns</text>
+  <text class="small" x="454" y="272">22 hold one node each</text>
+  <text class="small" x="454" y="296">a registered stage a hop,</text>
+  <text class="small" x="454" y="312">no queue; a message holds</text>
+  <text class="small" x="454" y="328">its way from first beat</text>
+  <text class="small" x="454" y="344">to last</text>
+
+  <rect class="box accent" x="700" y="214" width="270" height="174" rx="8"/>
+  <text class="title" x="714" y="238">16 Forth cores, nodes 6 to 21</text>
+  <rect class="box" x="714" y="252" width="242" height="52" rx="5"/>
+  <text class="title" x="724" y="274">7 storer threads a core</text>
+  <text class="small" x="724" y="292">each says ready, then stores a row</text>
+  <text class="small" x="714" y="330">32 thread slots a core</text>
+  <text class="small" x="714" y="346">a pool of 256 message cells</text>
+  <text class="small" x="714" y="362">one instruction a cycle while a thread stays</text>
+
+  <rect class="box" x="440" y="462" width="300" height="72" rx="6"/>
+  <text class="title" x="454" y="486">Picture writer</text>
+  <text class="small" x="454" y="504">sixteen cores' stores merged to one</text>
+  <text class="small" x="454" y="520">stream, four cells a memory write</text>
+
+  <path class="wire" d="M194 229 H243"/><polygon class="head" points="250,229 241,224.5 241,233.5"/>
+  <text class="small" x="214" y="222">1</text>
+  <path class="wire" d="M390 243 H433"/><polygon class="head" points="440,243 431,238.5 431,247.5"/>
+  <path class="wire" d="M397 352 H440"/><polygon class="head" points="390,352 399,347.5 399,356.5"/>
+  <polygon class="head" points="440,352 431,347.5 431,356.5"/>
+  <text class="small" x="410" y="344">2, 6</text>
+  <path class="wire" d="M540 171 V214"/><polygon class="head" points="540,164 535.5,173 544.5,173"/>
+  <polygon class="head" points="540,214 535.5,205 544.5,205"/>
+  <text class="small" x="550" y="194">3 rows down, 4 result cells up</text>
+  <path class="wire" d="M647 300 H693"/><polygon class="head" points="640,300 649,295.5 649,304.5"/>
+  <polygon class="head" points="700,300 691,295.5 691,304.5"/>
+  <text class="small" x="652" y="290">2, 3, 4</text>
+  <path class="wire" d="M835 388 V498 H747"/><polygon class="head" points="740,498 749,493.5 749,502.5"/>
+  <text class="small" x="845" y="440">5 index and bits</text>
+  <path class="wire" d="M440 498 H201"/><polygon class="head" points="194,498 203,493.5 203,502.5"/>
+  <text class="small" x="300" y="490">5 writes</text>
+  <path class="wire soft" d="M700 400 H415 V280 H201"/><polygon class="head" points="194,280 203,275.5 203,284.5"/>
+  <text class="small" x="425" y="414">7 answered; cycles, stored, finished</text>
+</svg>
+</div>
+<figcaption>The Mandelbrot design as built for the board. Numbers on the arrows are the steps below. Everything in the fabric that exchanges messages is a node on the grid; the picture leaves by a stream of its own.</figcaption>
+</figure>
+
+<ol>
+  <li>The host writes <code>start</code>. The starter node sends core 0 a two-beat message that makes a thread at the word <code>picture</code>.</li>
+  <li><code>picture</code> spawns 112 <code>storer</code> threads through the placing unit, which passes each to the core that holds the fewest threads: seven to a core. It stays on core 0 as the asker.</li>
+  <li>A storer tells the asker it is ready: its own name and its core's lane group. The asker answers each ready by sending that group one row: the row's imaginary part, the place of its first cell and the storer's name. The group gives the row to a lane that is free, or holds it in a short queue until one is.</li>
+  <li>The lane works the row out, three points in flight at once, and sends the storer one message for every 32 points: the place in the picture and the 32 bits.</li>
+  <li>The storer receives four such cells and stores them as one run: the place of the first and the four cells. The cores' runs merge into one stream, and each run is one 128-bit write to the host's memory. When the row is stored the storer says ready again.</li>
+  <li>Each core reports a thread starting and ending to the placing unit, which is how it knows who is least busy.</li>
+  <li><code>picture</code> answers once it has asked for every row. The design counts cycles until that answer has come and the last cell is stored, then raises <code>finished</code>.</li>
+</ol>
+
+<h2 id="pages">The pages</h2>
+<div class="cards">
+  <a class="card" href="program.html"><b>A run, end to end</b><span>The Forth program, every message it causes and its layout, and what was measured.</span></a>
+  <a class="card" href="core.html"><b>The core's turn</b><span>Three stages, instruction fetch, the arithmetic, what a turn writes, parking and waking.</span></a>
+  <a class="card" href="instructions.html"><b>Instructions</b><span>The 16-bit encodings, the operations, and how message words compile.</span></a>
+  <a class="card" href="threads.html"><b>Threads and scheduling</b><span>Names, the run queue, slices, creating and ending a thread, the placing unit, reports.</span></a>
+  <a class="card" href="sending.html"><b>Sending</b><span>From <code>with … send</code> to beats on the grid.</span></a>
+  <a class="card" href="mail.html"><b>Receiving and mailboxes</b><span>Landing cells in the pool, filing messages, <code>receive</code>, limits and drops.</span></a>
+  <a class="card" href="network.html"><b>The message network</b><span>Messages as beats, node numbers, the grid's routers, leaf groups, and what each costs.</span></a>
+  <a class="card" href="lanes.html"><b>Lanes and the farm</b><span>The ring lane, the Mandelbrot lap, a lane as a node, groups of lanes.</span></a>
+  <a class="card" href="memory.html"><b>Memories and registers</b><span>Every memory with its size and whether it is LUT memory, block RAM or registers.</span></a>
+  <a class="card" href="debug.html"><b>Host and debug port</b><span>The host's registers, the message bridge, and the debug commands of a REPL build.</span></a>
+</div>
+
+<h2 id="sizes">The board build's sizes</h2>
+<p>Every number on these pages is for this build unless the page says otherwise. They are stated in <code>Benchmarks.fs</code> (<code>boardBuild</code>, <code>boardCellWidth</code>, <code>boardCores</code>) and <code>Mandelbrot.fs</code> (<code>boardShape</code>, <code>kindOf</code>).</p>
+<div class="scroll">
+<table>
+<tr><th>What</th><th class="n">Value</th><th>Where it is stated</th></tr>
+<tr><td>Bits in a cell</td><td class="n">32</td><td><code>boardCellWidth</code></td></tr>
+<tr><td>Cores</td><td class="n">16</td><td><code>boardCores</code></td></tr>
+<tr><td>Thread slots a core</td><td class="n">32</td><td><code>boardSlots</code></td></tr>
+<tr><td>Data stack and return stack, cells a thread</td><td class="n">63 each</td><td><code>kindOf</code>: <code>data</code>, <code>returns</code></td></tr>
+<tr><td>Cells of messages one thread may hold</td><td class="n">7</td><td><code>Shape.mailbox</code></td></tr>
+<tr><td>Cells of messages a whole core may hold</td><td class="n">256</td><td><code>mailPool</code> = 8 × slots</td></tr>
+<tr><td>Whole messages waiting to be filed</td><td class="n">2</td><td><code>Shape.incoming</code></td></tr>
+<tr><td>Cells in a message a thread sends, destination not counted</td><td class="n">4</td><td><code>kindOf</code>: <code>message</code></td></tr>
+<tr><td>Beats waiting to leave a core</td><td class="n">128</td><td><code>kindOf</code>: <code>outgoing</code></td></tr>
+<tr><td>Bits of a name that say the node</td><td class="n">5</td><td><code>boardBuild.nodeBits</code></td></tr>
+<tr><td>Bits of a name that count reuse of a slot</td><td class="n">4</td><td><code>generationBits</code></td></tr>
+<tr><td>Cycles a thread may keep the core while another waits</td><td class="n">256</td><td><code>slice</code></td></tr>
+<tr><td>Reports that may wait a core</td><td class="n">8</td><td><code>boardBuild.reports</code></td></tr>
+<tr><td>Lanes, in groups</td><td class="n">104 in 4</td><td><code>boardShape</code></td></tr>
+<tr><td>Storer threads a core</td><td class="n">7</td><td><code>boardShape.storers</code></td></tr>
+<tr><td>Cells of the picture in one write</td><td class="n">4</td><td><code>cellsAWrite</code></td></tr>
+<tr><td>Rows that can wait at a lane group</td><td class="n">2</td><td>28 storers ask each group of 26 lanes (<code>ringFarm</code>'s <code>waiting</code>)</td></tr>
+<tr><td>Picture</td><td class="n">16,000 × 16,000, 50 iterations</td><td><code>gamePicture</code></td></tr>
+<tr><td>Fixed point: bits after the point</td><td class="n">28</td><td><code>boardFractionBits</code></td></tr>
+<tr><td>Clock asked of the board</td><td class="n">100 MHz</td><td>the KV260 board value</td></tr>
+</table>
+</div>
+
+<h2 id="state">Where things stand</h2>
+<div class="scroll">
+<table>
+<tr><th>What</th><th>State</th></tr>
+<tr><td>Cores, threads, messages, placing unit, reports</td><td>On silicon. The 16,000 square picture was stored bit-exact on the KV260 in 61,689,939 cycles, 0.617 s at 100 MHz, on 2026-12-12, with the fixed-rows program of that day; the lanes alone would take 61,562,696.</td></tr>
+<tr><td>Mailboxes as a shared pool, cells landing directly</td><td>Built and checked in the simulator. Two board builds passed timing on 2026-12-11 and have not been run.</td></tr>
+<tr><td>Lanes as nodes on leaf groups</td><td>Built and checked in the simulator on 2026-12-11. No board build yet.</td></tr>
+<tr><td>Four cells a write (<code>store</code>), the region writer taking a record a cycle</td><td>Built and checked in the simulator on 2026-12-12 (476 checks), and on the KV260 the same day with the fixed-rows program: lanes working 99.8% of the time, picture bit-exact.</td></tr>
+<tr><td>One asker, storers that say ready, a queue at each lane group for rows that wait</td><td>Built and checked in the simulator on 2026-12-12. The storer count no longer matters. The measurement picture, whose rows are short, takes 170,552 cycles where fixed rows took 150,434; with rows of 256 cells the two are within 0.5%. On the KV260 the same day: 61,621,908 to 61,690,259 cycles in three runs, 0.616 to 0.617 s, lanes working 99.8 to 99.9%, the picture bit-exact.</td></tr>
+<tr><td>Choosing among actors by how busy they are</td><td>Decided 2026-12-12: not on a message's path. Sharing work out is the application's. A monitor that is told how the cores are doing and repoints destinations may come later; nothing of it is designed.</td></tr>
+<tr><td>Possible later</td><td>Records smaller than a beat packed with byte strobes; arrays in Forth and a store from one; several memory ports, each for a part of the picture. None is built.</td></tr>
+<tr><td>Debug port and REPL</td><td>On silicon on the iCEBreaker and the KV260 in their own builds. The Mandelbrot build has no debug port.</td></tr>
+</table>
+</div>
+
+<h2 id="keeping">Keeping these pages true</h2>
+<p>The pages live in <code>docs/forth-architecture/</code>. A change to the source that alters what a page says changes that page in the same piece of work. Sequence diagrams, bit layouts and flows are written as a few lines of text inside the page and drawn by <code>docs.js</code>, so changing one is an edit to text. Measured numbers carry the date and the build they came from; a number that has not been measured again since the design changed says so.</p>
+<p class="stamp">Describes the source as of 2026-12-12.</p>
+</main>

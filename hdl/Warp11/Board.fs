@@ -537,6 +537,12 @@ type Board =
       /// is. `None` on a bare board; `withAudioClock` is how a harness adds
       /// one.
       audioClockHz: int option
+      /// Further clocks the processing system makes for the fabric, each the
+      /// clock of a domain a design names (`clockDomain`) and its rate in
+      /// hertz, in the order the processing system's fabric clocks are
+      /// taken after the first. Empty on a bare board; `withDomainClock` is
+      /// how a project adds one.
+      domainClocks: (string * int) list
       /// The bulk path to the host, where the part has one.
       hostMemory: HostMemoryFacts option
       /// A memory chip on the board itself — an SDRAM, its pins on the
@@ -584,6 +590,18 @@ let withAudioClock (hz: int) (pin: Pin) (board: Board) =
                       c ]
             @ [ { role = AudioClockIn; pins = [ "audio_clk_in", pin ] } ] }
 
+/// Fabric clocks a processing system makes: the board's own and three more.
+let psFabricClocks = 4
+
+/// The board with a further clock from its processing system for the clock
+/// domain called `domain`, at `hz`: what a design that puts part of itself in
+/// `clockDomain domain` is built for. The rate is one the processing system
+/// reaches, stated as it reaches it, as `fabricHz` is. The two clocks are
+/// taken as unrelated: whatever passes between the domains crosses through
+/// the crossing library, and the build tells the timer not to time it.
+let withDomainClock (domain: string) (hz: int) (board: Board) =
+    { board with domainClocks = board.domainClocks @ [ domain, hz ] }
+
 /// What the axes cannot combine into, refused by name.
 let checkBoard (board: Board) =
     let refuse (why: string) = failwith $"{board.name}: {why}"
@@ -613,6 +631,20 @@ let checkBoard (board: Board) =
     | Some _, None -> refuse "an audio clock rate with no AudioClockIn connector — say which pin the oscillator drives"
     | None, Some _ -> refuse "an AudioClockIn connector with no rate — say what the oscillator runs at"
     | _ -> ()
+
+    match board.domainClocks, board.clock with
+    | [], _ -> ()
+    | _, (Crystal _ | Oscillator _) -> refuse "a clock for a domain comes from a processing system, and this board's clock comes from a pin"
+    | clocks, PsClock _ ->
+        if clocks.Length > psFabricClocks - 1 then
+            refuse $"%d{clocks.Length} clocks for domains — a processing system makes %d{psFabricClocks - 1} beside the fabric's own"
+
+        for domain, hz in clocks do
+            if hz < 1 then refuse $"the clock for domain '{domain}' needs a rate"
+            if domain = "audio" then refuse "the audio domain's clock is the board's oscillator (`withAudioClock`), not the processing system's"
+
+            if clocks |> List.filter (fun (name, _) -> name = domain) |> List.length > 1 then
+                refuse $"domain '{domain}' is given a clock more than once"
 
     match board.hostMemory with
     | Some _ when not (hasPs board.part) -> refuse "host memory on a part with no processing system"
@@ -655,6 +687,7 @@ let kv260At (fabricHz: int) =
       clock = PsClock 71
       fabricHz = fabricHz
       audioClockHz = None
+      domainClocks = []
       hostMemory =
         Some
             { ports = [ "S_AXI_HPC0_FPD"; "S_AXI_HP0_FPD"; "S_AXI_HP1_FPD"; "S_AXI_HP2_FPD"; "S_AXI_HP3_FPD" ]
@@ -739,6 +772,7 @@ let iceBreakerAt (fabricHz: int) =
       clock = Crystal 12_000_000
       fabricHz = fabricHz
       audioClockHz = None
+      domainClocks = []
       hostMemory = None
       boardMemory = None
       host = UartAt iceBreakerBaud
@@ -799,6 +833,7 @@ let icepiAt (fabricHz: int) =
       clock = Crystal 50_000_000
       fabricHz = fabricHz
       audioClockHz = None
+      domainClocks = []
       hostMemory = None
       boardMemory = Some sdram256Mb16
       host = UartAt 1_000_000
@@ -865,6 +900,7 @@ let goBoard =
       clock = Oscillator 25_000_000
       fabricHz = 25_000_000
       audioClockHz = None
+      domainClocks = []
       hostMemory = None
       boardMemory = None
       host = UartAt 1_000_000
@@ -912,6 +948,7 @@ let de10Lite =
       clock = Oscillator 50_000_000
       fabricHz = 50_000_000
       audioClockHz = None
+      domainClocks = []
       hostMemory = None
       boardMemory = None
       host = UartAt 500_000

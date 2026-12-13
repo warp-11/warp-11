@@ -510,6 +510,75 @@ let private audioDomainTopTest =
             (fun () -> Build.write "/tmp/warp11-never-written" (BoardTop.boardTop iceBreaker viaPins gain) |> ignore)
             (fun ex -> Expect.stringContains ex.Message "iCE40 wrapper is not built" "The iCE40 flow should refuse the audio clock by name")
 
+let private domainClockTopTest =
+    testCase "a domain of a design is clocked from the processing system's next fabric clock" <| fun _ ->
+        let lanes = clockDomain "lanes"
+
+        let probe =
+            BoardTop.design "TwoClockProbe"
+                (fun n -> n.valueIn ("flag", unsignedInt 1), n.valueOut ("seen", unsignedInt 1))
+                (fun (flag, seen) ->
+                    let held = regBit "held"
+                    flag ==> held
+                    let toggled = ResizeArray<Expr>()
+
+                    withDomain lanes (fun () ->
+                        let toggle = regBit "lanes_toggle"
+                        toggle ^^^ synchronize lanes held ==> toggle
+                        toggled.Add toggle)
+
+                    seen (synchronize defaultDomain toggled[0]))
+
+        let plain = kv260At 100_000_000
+        let board = plain |> withDomainClock "lanes" 249_997_498
+        let dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"warp11-kv260-lanes-{System.Guid.NewGuid():N}")
+
+        try
+            Build.write dir (BoardTop.boardTop board viaHostMemory probe) |> ignore
+            let read (file: string) = System.IO.File.ReadAllText(System.IO.Path.Combine(dir, file))
+            let design = read "two_clock_probe_axi_bd.tcl"
+            Expect.stringContains design "CONFIG.PSU__FPGA_PL1_ENABLE {1}" "The second fabric clock should be switched on"
+            Expect.stringContains design "CONFIG.PSU__CRL_APB__PL1_REF_CTRL__FREQMHZ {249.997498}" "At the rate the board states"
+            Expect.stringContains design "[get_bd_pins TwoClockProbeAxi_0/lanes_clk]" "It should clock the domain's pin on the top"
+            Expect.stringContains design "[get_bd_pins rst_lanes/peripheral_reset] [get_bd_pins TwoClockProbeAxi_0/lanes_rst]" "The domain's reset should come from a reset block on its own clock"
+            Expect.stringContains design "[get_bd_pins rst_lanes/slowest_sync_clk]" "That reset block should run on the domain's clock"
+            Expect.equal (read "two_clock_probe_axi_clocks.xdc") "set_clock_groups -asynchronous -group [get_clocks clk_pl_1]\n" "The two clocks should be declared unrelated"
+            Expect.stringContains (read "build.tcl") "set_property used_in_synthesis false" "That constraint should be read for implementation only"
+            let overlay = read "two_clock_probe_axi.dts"
+            Expect.stringContains overlay "assigned-clocks = <&zynqmp_clk 71>, <&zynqmp_clk 72>;" "The overlay should pin both clocks"
+            Expect.stringContains overlay "assigned-clock-rates = <100000000>, <249997498>;" "Each at its rate"
+            Expect.stringContains (read "two_clock_probe_axi_layout.rs") "pub const LANES_HZ: u64 = 249997498;" "The seam should carry the domain's rate"
+        finally
+            System.IO.Directory.Delete(dir, true)
+
+        // A board that offers the clock to a design that never names the
+        // domain builds what it built without it.
+        let single = BoardTop.design "OneClockProbe" (fun n -> n.valueIn ("flag", unsignedInt 1), n.valueOut ("seen", unsignedInt 1)) (fun (flag, seen) -> seen flag)
+        let written (board: Board) =
+            let dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"warp11-kv260-one-{System.Guid.NewGuid():N}")
+
+            try
+                Build.write dir (BoardTop.boardTop board viaHostMemory single) |> ignore
+                [ for file in [ "one_clock_probe_axi_bd.tcl"; "one_clock_probe_axi.dts"; "one_clock_probe_axi_layout.rs" ] ->
+                      System.IO.File.ReadAllText(System.IO.Path.Combine(dir, file)) ]
+            finally
+                System.IO.Directory.Delete(dir, true)
+
+        Expect.equal (written board) (written plain) "A clock nobody's domain uses should change nothing"
+
+        // No clock for the domain: refused by name, not built with the pins floating.
+        Expect.throwsC
+            (fun () -> Build.write "/tmp/warp11-never-written" (BoardTop.boardTop plain viaHostMemory probe) |> ignore)
+            (fun ex -> Expect.stringContains ex.Message "uses clock domain 'lanes', which this board has no clock for" "The Vivado flow should refuse an undriven domain by name")
+
+        Expect.throwsC
+            (fun () -> checkBoard (icepiAt 25_000_000 |> withDomainClock "lanes" 100_000_000))
+            (fun ex -> Expect.stringContains ex.Message "comes from a processing system" "A board clocked from a pin has no such clock to give")
+
+        match Mapping.parseBoard (Mapping.writeBoard board) with
+        | Ok round -> Expect.equal round board "The board should round-trip through its JSON"
+        | Error e -> failtest $"board JSON round-trip failed: {e}"
+
 let tests =
     testList
         "FIRRTL and emitter"
@@ -604,4 +673,5 @@ let tests =
           schedulerTest
           regNoResetDelayTest
           flatBackstopTest
-          audioDomainTopTest ]
+          audioDomainTopTest
+          domainClockTopTest ]

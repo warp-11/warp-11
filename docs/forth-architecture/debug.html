@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forth Host and Debug Port</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<main data-page="debug">
+<h1>Host and debug port</h1>
+<p class="lead">How a program on the host reaches the design: plain registers for the Mandelbrot example, and for a REPL build a bridge that carries messages to a core's debug port, which can write code, start, stop, step and read threads.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Mandelbrot.fs</code> (<code>MandelbrotIo</code>), <code>OnBoard.fs</code>, <code>Repl.fs</code>, <code>Layer.fs</code> (the debug port, lines 547 to 753), <code>hdl/Warp11/Messages.fs</code> (<code>messageBridge</code>).</p>
+
+<h2 id="two">Two kinds of build</h2>
+<div class="scroll">
+<table>
+<tr><th></th><th>Mandelbrot example</th><th>REPL design</th></tr>
+<tr><td>Cores</td><td>16, each built holding the program</td><td>1, built holding <code>: main ;</code>; everything else is typed</td></tr>
+<tr><td>Debug port</td><td>None (<code>debug = false</code>). The code is a read-only memory.</td><td>Yes. The code memory can be written: 256 instructions on the iCEBreaker, 1,024 on the KV260.</td></tr>
+<tr><td>What the host has</td><td>A start pulse, counts to read, the picture in its own memory</td><td>Eight registers that send and take messages a cell at a time</td></tr>
+<tr><td>Cell</td><td>32 bits</td><td>16 bits</td></tr>
+</table>
+</div>
+<p>On the KV260 either design's registers are an AXI-Lite slave at base <code>0xB0000000</code>. On the iCEBreaker the same register map is reached over the UART. The host reads the map from the build directory's seam, so it has no numbers of its own.</p>
+
+<h2 id="registers">The Mandelbrot example's registers</h2>
+<div class="scroll">
+<table>
+<tr><th>Name</th><th>Direction</th><th>What it is</th></tr>
+<tr><td><code>start</code></td><td>host writes, a pulse</td><td>Clears the counts and starts the program's first thread.</td></tr>
+<tr><td><code>cycles</code>, <code>cycles_high</code></td><td>host reads</td><td>Cycles since <code>start</code>, 64 bits, stopped when the run finishes.</td></tr>
+<tr><td><code>stored</code></td><td>host reads</td><td>Cells of the picture that have reached memory.</td></tr>
+<tr><td><code>finished</code></td><td>host reads</td><td>The program has answered and every cell is stored.</td></tr>
+<tr><td><code>fault</code></td><td>host reads</td><td>A thread overran a stack and was stopped. Stays up.</td></tr>
+<tr><td><code>undelivered</code></td><td>host reads</td><td>A message was for a node, a lane or a thread that is not there. Stays up.</td></tr>
+<tr><td><code>lanes_working</code>, <code>lanes_no_row</code>, <code>lanes_blocked</code>, <code>lanes_row_end</code></td><td>host reads, measured build only</td><td>Lane-cycles spent each way, summed over the run, each with a <code>_high</code> half.</td></tr>
+<tr><td><code>farm_held</code>, <code>farm_sent</code></td><td>host reads, measured build only</td><td>Cycles a group had a beat leaving that was held, and that was taken, summed over groups.</td></tr>
+<tr><td><code>cores_refusing</code>, <code>cores_taking</code></td><td>host reads, measured build only</td><td>Core-cycles with a beat arriving that was not taken, and that was.</td></tr>
+</table>
+</div>
+<figure>
+<pre class="seq" data-label="The host starting a run and waiting for it">
+actors: h=Host program | r=Registers | d=The design | m=Host memory
+h -> r : write start
+r -> d : one cycle of start: counts cleared, picture_running up, the starter sends its two beats
+note d : the run
+d -> m : 8,000,000 cells written through the AXI master
+h -> r : read finished, until it is 1
+h -> r : read cycles, cycles_high, stored, fault, undelivered
+h -> m : read the picture
+</pre>
+<figcaption>All the host does for the Mandelbrot example. It takes no part in the run between the two.</figcaption>
+</figure>
+
+<h2 id="bridge">The message bridge</h2>
+<p><code>messageBridgeOver</code> is the host's end of a network of messages: it sends a cell for each register write and holds one arriving cell at a time for the host to read.</p>
+<div class="scroll">
+<table>
+<tr><th>Register</th><th>Direction</th><th>What it is</th></tr>
+<tr><td><code>send_cell</code></td><td>host writes</td><td>The cell to send next.</td></tr>
+<tr><td><code>send</code></td><td>host writes, a pulse</td><td>Send <code>send_cell</code>, with more of the message to come.</td></tr>
+<tr><td><code>send_last</code></td><td>host writes, a pulse</td><td>Send <code>send_cell</code> as the message's last.</td></tr>
+<tr><td><code>send_ready</code></td><td>host reads</td><td>The last cell sent has gone and another may be sent.</td></tr>
+<tr><td><code>arrived</code></td><td>host reads</td><td>A cell of an arriving message is waiting.</td></tr>
+<tr><td><code>arrived_cell</code>, <code>arrived_last</code></td><td>host reads</td><td>The waiting cell, and whether it is its message's last.</td></tr>
+<tr><td><code>take</code></td><td>host writes, a pulse</td><td>The waiting cell has been read; let the next come.</td></tr>
+</table>
+</div>
+<p>In the REPL design the bridge is wired straight to the core's debug port with no router: the host is node 0 among the debug ports and the core is node 1. The core's ordinary message ports are tied off, since there is no other node.</p>
+
+<h2 id="commands">The debug port's commands</h2>
+<p>A command is a message of up to five cells: <code>[the core's debug address; who to answer; operation; first; second]</code>. The port takes one command at a time (<code>debug_state</code>: 0 reading a command, 1 acting, 2 waiting for a borrowed turn, 3 sending an answer).</p>
+<div class="scroll">
+<table>
+<tr><th class="n">Operation</th><th>Name</th><th>First</th><th>Second</th><th>What the core does</th><th>Answer</th></tr>
+<tr><td class="n">1</td><td>write code</td><td>address</td><td>instruction</td><td>Writes the code memory.</td><td>none</td></tr>
+<tr><td class="n">2</td><td>start</td><td>address</td><td></td><td>Sends its own thread creator <code>[this core; address]</code> through <code>debug_start</code>, which joins the inbox merge like any message.</td><td>none; the new thread says where it is by running a break</td></tr>
+<tr><td class="n">3</td><td>resume at</td><td>slot</td><td>address</td><td>Borrows a turn for the slot, rewrites its record with the program counter at the address and the awaiting bit clear, and puts it in the run queue.</td><td>none</td></tr>
+<tr><td class="n">4</td><td>read</td><td>slot</td><td>index</td><td>Borrows a turn that reads the slot's record and the cells at <code>index</code> of its two stacks, and changes nothing.</td><td>eight cells: who to answer, program counter, top, data pointer, data cell, return pointer, return cell, state (alive and awaiting)</td></tr>
+<tr><td class="n">5</td><td>stop</td><td>slot</td><td></td><td>Sets the slot's bit in <code>debug_stops</code>. At its next turn the thread is held and drops out of the run queue, which <code>debug_dropped</code> records.</td><td>none</td></tr>
+<tr><td class="n">6</td><td>resume</td><td>slot</td><td></td><td>Clears the stop bit, waits out the turns already under way, and if the thread had dropped out borrows a turn to put it back in the run queue.</td><td>none</td></tr>
+<tr><td class="n">7</td><td>step</td><td>slot</td><td></td><td>Arms one turn for the slot past its stop bit (<code>debug_step_armed</code>), and rejoins it as resume does. The thread runs one instruction and is held again.</td><td>none</td></tr>
+<tr><td class="n">8</td><td>run in place of</td><td>slot</td><td>instruction</td><td>At the slot's next turn the given instruction runs in place of the one fetched (<code>debug_substitutes</code>). This is how a thread goes on past a break the host wrote over an instruction.</td><td>none</td></tr>
+<tr><td class="n">9</td><td>freeze setting</td><td>0 or 1</td><td></td><td>With it on, a cycle of the <code>freeze</code> input stops the run queue being popped. A parent wires every core's <code>breaking</code> to every core's <code>freeze</code>, so one break stops all cores that have the setting on.</td><td>none</td></tr>
+<tr><td class="n">10</td><td>unfreeze</td><td></td><td></td><td>Lets a frozen core's run queue go again.</td><td>none</td></tr>
+<tr><td class="n">0xB</td><td>broke</td><td colspan="3">Not a command. When a thread runs <code>break</code> the core sends, unasked, <code>[who to answer; 0xB; the thread's name; its program counter]</code> to whoever sent the last command.</td><td></td></tr>
+</table>
+</div>
+<p>A break parks the thread as any external instruction parks one (<a href="core.html">the core page</a>), with nothing to wake it but a resume. One break is remembered at a time (<code>debug_broke</code>); a second thread reaching a break before the first is told of retries until there is room.</p>
+
+<h2 id="line">A typed line</h2>
+<figure>
+<pre class="seq" data-label="A line typed at the REPL, from compiling to its stack being printed">
+actors: u=Person | h=Host session | b=Bridge registers | d=Debug port | t=The line's thread
+u -> h : 2 3 + .
+note h : the line is compiled on the host as a word that ends in break, after everything kept so far
+h -> b : write code, an instruction a command
+b -> d : [core; host; 1; address; instruction] for each
+d -> d : code memory written
+h -> b : resume at [core; host; 3; slot; address of the line's word]
+b -> d : five cells
+d -> t : a borrowed turn rewrites the record; the thread joins the run queue
+t -> t : runs the line, an instruction a cycle
+t -> d : break: the thread parks
+d --> b : [host; 0xB; name; program counter]
+b --> h : four cells, taken one at a time
+h -> b : read [core; host; 4; slot; index] for each cell of the stack
+d --> h : eight cells each
+h --> u : the stack
+</pre>
+<figcaption>One line at the REPL. The thread is kept from line to line with its stack; each line's code is written over the last. A line that begins with a colon is a definition and is kept.</figcaption>
+</figure>
+<p>The first line also makes the thread: the session lays a word that is only <code>break</code>, sends start at it, and waits for the break to learn the new thread's slot.</p>
+
+<h2 id="stopping">Stop, step and breakpoints</h2>
+<figure>
+<pre class="seq" data-label="Stopping a running thread, stepping it once, and letting it go">
+actors: h=Host session | d=Debug port | q=Run queue | t=Thread in slot n
+h -> d : stop n (5)
+d -> d : debug_stops[n] set
+q -> t : next turn for n
+note t : debug_stop_held: the turn does nothing and the thread is not put back; debug_dropped[n] set
+h -> d : read n (4)
+d --> h : where it stopped, its top, its pointers
+h -> d : step n (7)
+d -> d : debug_step_armed for n; waits four counts for turns under way to settle
+d -> q : borrowed turn puts n back
+q -> t : turn passes the stop bit once: one instruction runs
+note t : held again at the turn after
+h -> d : resume n (6)
+d -> d : stop bit cleared
+d -> q : borrowed turn puts n back
+note t : runs as before
+</pre>
+<figcaption>Stop, read, step, resume. A borrowed turn is a turn the debug port takes through the core's first stage, ahead of the run queue and behind a woken thread and one being made.</figcaption>
+</figure>
+<p>A breakpoint is set by the host alone: it remembers the instruction at an address and writes <code>break</code> over it (operation 1). When a thread stops there, continuing it is operation 8 with the remembered instruction, so the break stays in place for the next thread. Clearing the breakpoint writes the instruction back.</p>
+
+<h2 id="state">The debug port's own state</h2>
+<div class="scroll">
+<table>
+<tr><th>Name</th><th class="n">Size</th><th>Made of</th><th>Holds</th></tr>
+<tr><td><code>debug_stops</code></td><td class="n">slots × 1</td><td>as the build's <code>mailboxes</code> setting says</td><td>A stop bit a slot.</td></tr>
+<tr><td><code>debug_dropped</code></td><td class="n">slots × 2</td><td>the same</td><td>Whether the slot holds a thread, and whether it fell out of the run queue while stopped.</td></tr>
+<tr><td><code>debug_reply_to</code>, <code>debug_operation</code>, <code>debug_first</code>, <code>debug_second</code></td><td class="n">4 cells</td><td><span class="k regs">Registers</span></td><td>The command being acted on.</td></tr>
+<tr><td><code>debug_out_0</code> to <code>debug_out_7</code></td><td class="n">8 cells</td><td><span class="k regs">Registers</span></td><td>The answer being sent.</td></tr>
+<tr><td><code>debug_broke_name</code>, <code>debug_broke_pc</code></td><td class="n">2 cells</td><td><span class="k regs">Registers</span></td><td>The break waiting to be told of.</td></tr>
+<tr><td><code>debug_sub_word</code>, <code>debug_sub_slot</code>, <code>debug_step_slot</code></td><td class="n">16 + two slots</td><td><span class="k regs">Registers</span></td><td>The instruction to run in place of the next, and which slots are armed.</td></tr>
+</table>
+</div>
+<p>The debug port's cost was last measured on 2026-12-09, before the mailbox pool. The figure is not given here because it has not been measured since.</p>
+
+<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+</main>
+</body>
+</html>

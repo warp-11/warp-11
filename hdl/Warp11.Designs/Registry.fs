@@ -163,6 +163,8 @@ let catalog =
           |> poking [ "send_0_valid", 1UL; "send_0_cell", 0x5000UL; "send_0_last", 1UL; "receive_5_ready", 1UL ]
           entry "A unit as a message node (a sum)" (nameof messageSumNode) (fun () -> messageSumNode.def)
           |> poking [ "messages_node", 5UL; "messages_leaving_ready", 1UL ]
+          entry "Nodes as the leaves of one (five leaves)" (nameof messageLeavesToy) (fun () -> messageLeavesToy.def)
+          |> poking [ "node", 1UL; "down_valid", 1UL; "down_cell", 0x8000UL; "down_last", 1UL; "receive_2_ready", 1UL ]
           entry "Multiply, wrapping (low bits, either reading)" (nameof multiplyWrapping) (fun () -> multiplyWrapping.def)
           |> poking
               [ "unsigned_in_valid", 1UL; "unsigned_in_a", 0xFFFFFFUL; "unsigned_in_b", 3UL; "unsigned_out_ready", 1UL
