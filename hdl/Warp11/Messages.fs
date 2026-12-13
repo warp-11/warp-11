@@ -417,7 +417,7 @@ type MessageLeaves =
 /// `leaves` as one node. A leaf's number is the group's with its own
 /// beneath, counted from one, so a leaf's node numbers are that much longer
 /// than the group's. A message for the group itself, zero beneath its
-/// number, goes to whichever leaf is ready for one; a message that names
+/// number, goes to a leaf that was ready for one the cycle before; a message that names
 /// a leaf goes to that leaf. Every message a leaf sends goes out through
 /// the group, a message at a time, each leaf taking its turn.
 ///
@@ -464,16 +464,25 @@ let messageLeaves (name: string) (leaves: MessagePorts list) : MessageLeaves =
     let cell, last = down.payload[0], down.payload[1]
     let named = wire $"{name}_named" leafBits
     slice (cellWidth - nodeBits - 1) (cellWidth - nodeBits - leafBits) cell ==> named
-    let free = wire $"{name}_free" leafBits
-
-    let anyFree, firstFree =
-        priorityPick [ for leaf in leaves -> leaf.arriving.ready ] [ [ for index in 1..count -> lit (uint64 index) leafBits ] ]
-
-    mux anyFree firstFree[0] (lit 0UL leafBits) ==> free
+    // The leaf that is free is found a cycle ahead and held in a register,
+    // so that one leaf's readiness does not reach another leaf's beat in
+    // the same cycle. The leaf a message is going to is left out of the
+    // search: it is still ready, for the rest of that message.
+    let free = reg $"{name}_free" leafBits
     let inside = regBit $"{name}_inside"
     let held = reg $"{name}_held" leafBits
     let route = wire $"{name}_route" leafBits
     mux inside held (mux (eq named 0UL) free named) ==> route
+
+    let anyFree, firstFree =
+        priorityPick
+            [ for index, leaf in List.indexed leaves ->
+                  let taken = wireBit $"{name}_taken_%d{index}"
+                  (eq route (uint64 (index + 1)) &&& (inside ||| down.valid)) ==> taken
+                  leaf.arriving.ready &&& bnot taken ]
+            [ [ for index in 1..count -> lit (uint64 index) leafBits ] ]
+
+    mux anyFree firstFree[0] (lit 0UL leafBits) ==> free
     let takes = wireBit $"{name}_takes"
 
     selectIndexed
@@ -507,9 +516,22 @@ let messageLeaves (name: string) (leaves: MessagePorts list) : MessageLeaves =
     let leavingValid = wireBit $"{name}_leaving_valid"
     let leavingReady = wireBit $"{name}_leaving_ready"
 
+    // Many leaves take their turns in two steps, a registered stage
+    // between: a few leaves onto one, then those onto the group's.
+    let apiece = 8
+
+    let rec onto (label: string) (streams: Stream<Expr list> list) : Stream<Expr list> =
+        if streams.Length <= apiece then
+            messageMerge label streams
+        else
+            streams
+            |> List.chunkBySize apiece
+            |> List.mapi (fun part some -> messageMerge $"{label}_%d{part}" some |> connectAs Connection.Forward)
+            |> onto label
+
     let up =
         [ for leaf in leaves -> streamOfOutputPorts leaf.leaving |> connectAs Connection.Forward ]
-        |> messageMerge $"{name}_up"
+        |> onto $"{name}_up"
 
     up.payload[0] ==> leavingCell
     up.payload[1] ==> leavingLast

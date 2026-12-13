@@ -245,7 +245,13 @@ let private ringFarmIn (own: bool) (nodeBits: int) (depth: LaneDepth) (picture: 
                       (if waiting = 0 then asked else asked |> streamFifo $"waiting_%d{group}" (max 2 (1 <<< ceilLog2 beats)))
                       |> streamToInputPorts leaves.messages.arriving
                       let leaving = streamOfOutputPorts leaves.messages.leaving
-                      leaving |> streamSink ports.leaving
+
+                      // On a clock of its own the farm keeps that clock by
+                      // registering what leaves a group both ways, between
+                      // the leaves' turns and the queue to the other clock.
+                      (if own then leaving |> connectAs Connection.Backward |> connectAs Connection.Forward else leaving)
+                      |> streamSink ports.leaving
+
                       ports.node ==> leaves.messages.node
                       messageAddress cellWidth ports.node (lit 0UL (cellWidth - nodeBits)) ==> address
                       nodes, leaves.undelivered, leaving ]
@@ -270,6 +276,10 @@ let private ringFarmIn (own: bool) (nodeBits: int) (depth: LaneDepth) (picture: 
 /// The farm on the cores' clock.
 let ringFarm (nodeBits: int) (depth: LaneDepth) (picture: Picture) (lanes: int) (groups: int) (waiting: int) (measured: bool) : TypedModule<RingFarmPorts> =
     ringFarmIn false nodeBits depth picture lanes groups waiting measured
+
+/// The farm pinned on the lanes' own clock, as `ringFarmAcross` holds it.
+let ringFarmOwn (nodeBits: int) (depth: LaneDepth) (picture: Picture) (lanes: int) (groups: int) (waiting: int) (measured: bool) : TypedModule<RingFarmPorts> =
+    ringFarmIn true nodeBits depth picture lanes groups waiting measured
 
 /// Beats a queue between the two clocks holds, each way, for each group.
 let crossingBeats = 16
@@ -658,7 +668,11 @@ let runInSimulator (shape: Shape) (limit: int) : SimRun =
             host.cycle ()
 
             if shape.measured && sliceCycles > 0 && (limit - left + 1) % sliceCycles = 0 then
-                let now = [ for what in watched -> host.sim.Peek $"{what}_total" ]
+                let now =
+                    [ for what in watched ->
+                          match host.sim.TryWidth $"{what}_total" with
+                          | Some _ -> host.sim.Peek $"{what}_total"
+                          | None -> host.sim.Peek $"{what}_whole" ]
                 let shown = List.zip3 watched now last |> List.map (fun (what, now, before) -> $"{what} %.3f{float (now - before) / float sliceCycles}") |> String.concat ", "
                 let alive = [ for core in 0 .. shape.cores - 1 -> host.sim.Peek $"placing_alive_%d{core}" ]
                 let threads = alive |> List.map string |> String.concat " "

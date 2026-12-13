@@ -335,6 +335,15 @@ let main argv =
         System.IO.File.WriteAllText(file, emitDesign lane.def + "\n")
         printfn $"wrote {file}"
         0
+    | [ "mandel-farm"; directory; products; kept ] ->
+        System.IO.Directory.CreateDirectory directory |> ignore
+        let depth: Mandelbrot.LaneDepth = { products = int products; kept = kept = "1" }
+        let shape = Mandelbrot.boardShape
+        let farm = Mandelbrot.ringFarmOwn Benchmarks.boardBuild.nodeBits depth shape.picture shape.lanes shape.groups 2 false
+        let file = System.IO.Path.Combine(directory, "Farm.v")
+        System.IO.File.WriteAllText(file, emitDesign farm.def + "\n")
+        printfn $"wrote {file}: {farm.def.name}"
+        0
     | [ "mandel-predict" ] ->
         let shape = Mandelbrot.boardShape
         let atBest = Mandelbrot.lapsOf shape.picture / int64 shape.lanes
@@ -421,7 +430,12 @@ let main argv =
         printfn $"%d{run.cycles} cycles, %d{run.atBest} with the lanes never idle; %d{run.cells - run.wrong} of %d{run.cells} cells of the picture as software has them, %d{run.inside} points inside; fault %b{run.fault}; undelivered %b{run.undelivered}"
 
         if measured then
-            let lanes = uint64 shape.lanes * run.cycles
+            // Lanes on a clock of their own count their own cycles.
+            let lanes =
+                match shape.lanesClock with
+                | Some _ -> run.watch |> List.filter (fun (what, _) -> what.StartsWith "lanes_") |> List.sumBy snd
+                | None -> uint64 shape.lanes * run.cycles
+
             let share (count: uint64) (among: uint64) = 100.0 * float count / float among
             let shown = run.watch |> List.filter (fun (what, _) -> what.StartsWith "lanes_") |> List.map (fun (what, count) -> $"{what} %.1f{share count lanes}%%") |> String.concat ", "
             printfn $"of %d{lanes} lane-cycles: {shown}"
