@@ -52,7 +52,33 @@
 8:0 | zero | not read by the creator
 </pre>
 <p>The widths are checked when the core is built: generation, slot, creator bit and node together (4 + 5 + 1 + 5 = 15 bits) must fit a cell.</p>
-<p>A core that holds actors lays a name with two bits more, and its number is as wide as the wider of a slot and a row. See <a href="actors.html#names">Actors</a>.</p>
+
+<h2 id="table">A thread table</h2>
+<p>A build may state <code>threads</code> beside <code>slots</code> (<code>ForthBuild.threads</code>, a power of two, the slots at least). A thread is then known by its number in a table and not by the slot it is in, so its name does not change if it moves. A core can then hold more threads than it has slots: a thread that is not running is put away and brought back by a controller beside the core, which has a page of its own, <a href="away.html">Threads put away</a>. Built on 2026-12-14 and checked in the simulator. A core built without a table is the core these pages describe, and emits the same Verilog.</p>
+<p>What a table changes:</p>
+<div class="scroll"><table>
+<tr><th>What</th><th>Without a table</th><th>With one</th></tr>
+<tr><td>The slot field of a name</td><td>The thread's slot.</td><td>The thread's number, as wide as the table needs.</td></tr>
+<tr><td>A slot's record</td><td>As above.</td><td>The thread's number above the generation count (<code>thread_number</code>).</td></tr>
+<tr><td><code>mail_pointers</code>, <code>generations</code></td><td>A word a slot.</td><td>A word a number.</td></tr>
+<tr><td>Where a thread is</td><td>Its name says.</td><td><code>thread_place</code>, a word a number: whether the thread is in a slot, and which. Read when a message is filed, so the thread that waits for it is woken in the right slot.</td></tr>
+<tr><td>Free numbers</td><td>None: free slots only.</td><td><code>number_ring</code> and <code>number_fresh</code>. A number never used is given before one given back, and the ring gives back the longest gone first, each with the generation count its next thread has. So a name is as old as it can be before its number has a new thread.</td></tr>
+<tr><td>Making a thread</td><td>Needs a free slot.</td><td>Needs a free slot and a free number (<code>number_there</code>); the number and its count are kept in <code>build_number</code> and <code>build_generation</code>.</td></tr>
+<tr><td>A thread's mailbox given back</td><td>When its slot is next taken (the reset in <a href="#creation">Making a thread</a>).</td><td>When the thread ends: the end is also the mailbox machine's reset event, and waits for the machine to be idle (<code>end_waits</code>).</td></tr>
+<tr><td>The stacks</td><td>One memory for every slot's data stack, one for the return stacks.</td><td>Each slot's two stacks are memories of their own (<code>data_buffer_k</code>, <code>return_buffer_k</code>), all read at the place and the slot's taken. This is for the controller that will put stacks away beside the core.</td></tr>
+</table></div>
+<p>What a table costs, synthesised for the KV260's part on 2026-12-14, out of context: 32-bit cells, stacks 63 deep in LUT memory, the other memories block RAM.</p>
+<div class="scroll"><table>
+<tr><th>Core</th><th class="n">LUTs</th><th class="n">Flip-flops</th><th class="n">Block RAM tiles</th><th class="n">Slowest path</th></tr>
+<tr><td>2 slots, no table</td><td class="n">1,315</td><td class="n">916</td><td class="n">6</td><td class="n">4.49 ns</td></tr>
+<tr><td>2 slots, a table of 256 threads</td><td class="n">1,441</td><td class="n">1,066</td><td class="n">7</td><td class="n">4.25 ns</td></tr>
+<tr><td>4 slots, no table</td><td class="n">1,501</td><td class="n">934</td><td class="n">6</td><td class="n">4.49 ns</td></tr>
+<tr><td>4 slots, a table of 1,024 threads, a pool of 1,024 cells</td><td class="n">1,659</td><td class="n">1,266</td><td class="n">8</td><td class="n">4.27 ns</td></tr>
+<tr><td>8 slots, no table</td><td class="n">1,914</td><td class="n">952</td><td class="n">6</td><td class="n">4.58 ns</td></tr>
+<tr><td>8 slots, a table of 256 threads</td><td class="n">2,073</td><td class="n">1,482</td><td class="n">7</td><td class="n">4.24 ns</td></tr>
+</table></div>
+<p>A table is about 130 to 160 LUTs and one or two tiles, and the slowest path is no longer than without one. The flip-flops grow with the slots because each slot's stack in LUT memory has its own read register. For comparison, a core of 1,024 slots without a table was 40 tiles and 7.6 ns (measured 2026-12-13): the table's memories are not on the turn's path, and the stacks of 1,024 slots are.</p>
+<p>A core with a table refuses the debug port, by name.</p>
 
 <h2 id="generation">What the generation count is for</h2>
 <p>A slot is reused after its thread ends, so a name kept by another thread could reach whoever has the slot next. The generation count prevents that. When a thread ends, its slot's count goes up by one. A message is delivered only if the generation in its destination equals the slot's count and the slot's alive bit is set. Otherwise it is dropped when it is filed, <code>undelivered</code> goes up, and the core reports it. The check is described on <a href="mail.html#filing">Receiving and mailboxes</a>.</p>
@@ -119,7 +145,6 @@ Push at ring_tail :: ring_push writes slot_3 -> ring :: 32 slot numbers -> Read 
 Destination :: a core's address, creator bit set -> Word address :: where worker starts, in the low 13 bits -> 1 :: first cell handed over -> 2 :: last cell, marked last
 </pre>
 <p>The thread creator is part of the core's intake. A beat for this node whose destination has the creator bit set is a creator beat (<code>build_wanted</code>). Each such beat borrows one turn of the three stages for the new slot (<code>build_take</code>): the first sets the record, every later one pushes a cell on the new thread's data stack. After a beat is taken <code>build_wait</code> is set to 3 and counts down, so the next beat is taken four cycles after the one before. That gap lets the record written by one beat be read back by the next.</p>
-<p>In a core that holds actors the thread creator has a second source: the cells of a message a handler is started for, taken from the actor's mailbox. A message to the core goes first, and a message begun is finished before the other source is looked at. See <a href="actors.html#life">Actors</a>.</p>
 <figure>
 <pre class="seq" data-label="Making a thread from a message of an address and two cells">
 actors: a=Intake (accept_*) | c=Thread creator (build_*) | t=The turn, three stages | m=Mailbox machine | r=Reports
@@ -211,7 +236,6 @@ Reports address :: the placing unit's node, 1 beneath -> Code :: what happened -
 <tr><td>The thread is not pushed to the run queue and does not stay.</td><td><code>ring_push</code>, <code>stays</code>.</td></tr>
 </table></div>
 <p>If the reports queue is full the instruction does not run (<code>end_waits</code>) and the thread retries on its next turn.</p>
-<p>A handler's return frees its slot the same way, but the generation count stays, the slot was never marked alive, and no report is queued. See <a href="actors.html#life">Actors</a>.</p>
 <p>Cells still in the thread's mailbox are not given back when it ends. They are given back when the slot is next taken for a new thread (the reset in <a href="#creation">Making a thread</a>). A message that arrives for the ended thread is dropped when it is filed, because the slot's alive bit is clear and its count has moved on.</p>
 <h3>A fault</h3>
 <p>An instruction that would move a stack pointer past its depth or below zero does not complete (<code>overruns</code>). The record is not written, the slot's alive bit is cleared with the count unchanged, <code>fault</code> goes up and stays up, and a report of code 3 is queued if there is room. The slot is not freed, so whoever looks into the fault finds the thread as it was.</p>

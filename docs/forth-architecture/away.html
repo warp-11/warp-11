@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forth Threads Put Away</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<main data-page="away">
+<h1>Threads put away</h1>
+<p class="lead">A core can hold many more threads than it has slots. A thread that is not running has its record and its stacks put away in memory that is not on the core's turn, and a controller beside the core brings it back into a free slot when it has a reason to run. The turn itself is the one every core has.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code>: everything under <code>table</code>, and the block that begins "The controller beside the core". <code>LayerBench.fs</code> has the twin that follows a thread as it moves, and <code>LayerChecks.fs</code> the checks. The plan is <code>notes/SLEEPING_THREADS.md</code>. A core built without <code>threads</code> has none of this and emits the Verilog it did before.</p>
+
+<h2 id="state">Where this stands</h2>
+<p>Built and checked in the simulator on 2026-12-14. Not on a board. The board build has no thread table.</p>
+
+<h2 id="sizes">Two sizes, and what the build states</h2>
+<div class="scroll"><table>
+<tr><th>Setting of the build</th><th>What it is</th></tr>
+<tr><td><code>slots</code></td><td>Threads that can be at work at once. A slot is a record, a data stack and a return stack, as it always was; with a table each slot's two stacks are memories of their own (<code>data_buffer_k</code>, <code>return_buffer_k</code>).</td></tr>
+<tr><td><code>threads</code></td><td>Threads the core can hold, a power of two, the slots at least. A thread is known by its number, which is what its name carries, so its name does not change as it moves.</td></tr>
+<tr><td><code>store</code></td><td>Cells the core has for the stacks of threads that are put away.</td></tr>
+<tr><td><code>stay</code></td><td>Cycles a thread has had its slot before it may be put away while it still has work, for one that waits.</td></tr>
+</table></div>
+
+<h2 id="picture">A core, drawn</h2>
+<figure>
+<div class="frame">
+<svg class="diagram" role="img" viewBox="0 0 1000 596" width="1000" aria-label="One core with a thread table: the turn runs the thread in one of a few slots, taking the next from the run queue; a controller beside it copies threads between the slots and a store; the thread table, the pool of messages, the ring of threads ready to come back and the store are not on the turn's path.">
+<rect class="box soft" x="14" y="14" width="972" height="330" rx="10"/>
+<text class="title" x="28" y="38">On the turn's path: small and quick</text>
+<rect class="box accent" x="30" y="52" width="250" height="276" rx="8"/>
+<text class="title" x="44" y="76">The turn</text>
+<rect class="box" x="46" y="90" width="218" height="64" rx="6"/>
+<text class="title" x="58" y="112">1  Take a slot</text>
+<text class="small" x="58" y="130">a thread woken or being made first,</text>
+<text class="small" x="58" y="144">else the next in the run queue</text>
+<rect class="box" x="46" y="166" width="218" height="64" rx="6"/>
+<text class="title" x="58" y="188">2  Read its record</text>
+<rect class="box" x="46" y="242" width="218" height="64" rx="6"/>
+<text class="title" x="58" y="264">3  Run one instruction</text>
+<text class="small" x="58" y="282">a cycle each for as long as</text>
+<text class="small" x="58" y="296">the thread stays</text>
+<rect class="box" x="330" y="52" width="430" height="62" rx="8"/>
+<text class="title" x="344" y="76">Run queue</text>
+<text class="small" x="344" y="96">slots whose threads are ready to run, first in first out</text>
+<rect class="box" x="330" y="160" width="430" height="168" rx="8"/>
+<text class="title" x="344" y="184">Slots, four here: a record, two stacks and an answer each</text>
+<rect class="box accent" x="344" y="200" width="93" height="112" rx="6"/>
+<text class="title" x="354" y="222">slot 0</text>
+<text class="small" x="354" y="244">thread 7</text>
+<text class="small" x="354" y="262">running</text>
+<text class="small" x="354" y="290">record, stacks,</text>
+<text class="small" x="354" y="304">answer</text>
+<rect class="box" x="447" y="200" width="93" height="112" rx="6"/>
+<text class="title" x="457" y="222">slot 1</text>
+<text class="small" x="457" y="244">thread 12</text>
+<text class="small" x="457" y="262">in the queue</text>
+<text class="small" x="457" y="290">record, stacks,</text>
+<text class="small" x="457" y="304">answer</text>
+<rect class="box soft" x="550" y="200" width="93" height="112" rx="6"/>
+<text class="title" x="560" y="222">slot 2</text>
+<text class="small" x="560" y="244">thread 3</text>
+<text class="small" x="560" y="262">asleep</text>
+<text class="small" x="560" y="290">record, stacks,</text>
+<text class="small" x="560" y="304">answer</text>
+<rect class="box soft" x="653" y="200" width="93" height="112" rx="6"/>
+<text class="title" x="663" y="222">slot 3</text>
+<text class="small" x="663" y="244">no thread</text>
+<text class="small" x="663" y="262">free</text>
+<text class="small" x="663" y="290">record, stacks,</text>
+<text class="small" x="663" y="304">answer</text>
+<rect class="box accent" x="790" y="52" width="180" height="276" rx="8"/>
+<text class="title" x="804" y="76">Controller</text>
+<text class="small" x="804" y="98">beside the turn</text>
+<text class="small" x="804" y="128">puts a thread away</text>
+<text class="small" x="804" y="146">when a slot is needed</text>
+<text class="small" x="804" y="176">brings one back</text>
+<text class="small" x="804" y="194">when a slot is free</text>
+<text class="small" x="804" y="224">copies a slot the turn</text>
+<text class="small" x="804" y="242">is not using, a cell</text>
+<text class="small" x="804" y="260">every two cycles</text>
+<rect class="box soft" x="14" y="360" width="972" height="222" rx="10"/>
+<text class="title" x="28" y="384">Not on the turn's path: block RAM, as large as the build says</text>
+<rect class="box block" x="30" y="398" width="250" height="168" rx="8"/>
+<text class="title" x="44" y="422">Thread table</text>
+<text class="small" x="44" y="444">a row a thread, 1,024 here</text>
+<text class="small" x="44" y="466">its mailbox: where its messages are</text>
+<text class="small" x="44" y="484">whether it is in a slot, away,</text>
+<text class="small" x="44" y="498">or waiting to come back</text>
+<text class="small" x="44" y="516">its generation count</text>
+<text class="small" x="44" y="534">its record while it is away</text>
+<rect class="box block" x="330" y="398" width="200" height="72" rx="8"/>
+<text class="title" x="344" y="422">Pool</text>
+<text class="small" x="344" y="442">cells of messages waiting</text>
+<rect class="box block" x="330" y="494" width="200" height="72" rx="8"/>
+<text class="title" x="344" y="518">Ready ring</text>
+<text class="small" x="344" y="538">threads away that have</text>
+<text class="small" x="344" y="552">a reason to run</text>
+<rect class="box block" x="790" y="398" width="180" height="168" rx="8"/>
+<text class="title" x="804" y="422">Store</text>
+<text class="small" x="804" y="444">the cells of the stacks</text>
+<text class="small" x="804" y="458">of threads put away</text>
+<path class="wire" d="M330 83 H287"/>
+<polygon class="head" points="280,83 289,78.5 289,87.5"/>
+<text class="small" x="305" y="74" text-anchor="middle">next</text>
+<path class="wire" d="M287 290 H323"/>
+<polygon class="head" points="280,290 289,285.5 289,294.5"/>
+<polygon class="head" points="330,290 321,285.5 321,294.5"/>
+<text class="small" x="305" y="281" text-anchor="middle">works in</text>
+<path class="wire" d="M545 160 V121"/>
+<polygon class="head" points="545,114 540.5,123 549.5,123"/>
+<text class="small" x="553" y="142">gives way: to the back of the queue</text>
+<path class="wire" d="M767 244 H783"/>
+<polygon class="head" points="760,244 769,239.5 769,248.5"/>
+<polygon class="head" points="790,244 781,239.5 781,248.5"/>
+<path class="wire" d="M930 328 V391"/>
+<polygon class="head" points="930,398 925.5,389 934.5,389"/>
+<polygon class="head" points="930,328 925.5,337 934.5,337"/>
+<text class="small" x="922" y="366" text-anchor="end">stack cells</text>
+<path class="wire" d="M530 530 H560 V352 H830 V335"/>
+<polygon class="head" points="830,328 825.5,337 834.5,337"/>
+<text class="small" x="566" y="372">who to bring back</text>
+<path class="wire" d="M330 434 H287"/>
+<polygon class="head" points="280,434 289,429.5 289,438.5"/>
+<text class="small" x="305" y="425" text-anchor="middle">filed</text>
+<path class="wire" d="M280 530 H323"/>
+<polygon class="head" points="330,530 321,525.5 321,534.5"/>
+<text class="small" x="305" y="521" text-anchor="middle">mail</text>
+</svg>
+</div>
+<figcaption>One core with a thread table. The turn and the slots are what every core has; the controller and everything in the lower band come with the table. A core without one keeps each thread's mailbox by its slot and has no controller, ready ring or store.</figcaption>
+</figure>
+
+<h2 id="scheduling">Who runs</h2>
+<p>There are two questions, answered by two different parts.</p>
+<h3>Which thread runs this cycle</h3>
+<p>This is among the threads that are in slots, and it is the turn's own answer. It has not changed.</p>
+<ul>
+<li><b>The turn runs one thread at a time, an instruction a cycle.</b> The thread in the third stage keeps the core for as long as nothing else wants it.</li>
+<li><b>A thread that is ready and waiting is in the run queue</b>, a ring of slot numbers taken first in first out. When one waits there, the thread that is running gives way once it has had its slice (<code>slice</code>, 256 cycles by default) and goes to the back of the queue.</li>
+<li><b>Two things go ahead of the queue</b>, and the running thread gives way to them at once: a thread a port has just woken with its answer, and a thread being made. A thread that waited for a multiply or a memory read is therefore back at work a few cycles after the answer comes.</li>
+<li><b>A thread that must wait leaves the core by itself.</b> Waiting on a port, it is in no queue until the port wakes it. Waiting in <code>receive</code> with no mail, it is asleep until a message is filed for it, which wakes it the same way.</li>
+</ul>
+<h3>Which threads have a slot</h3>
+<p>This is the controller's answer, and it is only asked when there are more threads than slots.</p>
+<ul>
+<li><b>A thread keeps its slot until another needs one.</b> Nothing is put away while a slot is free.</li>
+<li><b>Threads that are away and have a reason to run wait in the ready ring</b>, first in first out. A thread gets there when a message is filed for it while it is away, or when it is put away with work still to do.</li>
+<li><b>When a slot is free</b> the controller brings back the first thread of the ready ring. A thread being made takes a free slot ahead of it.</li>
+<li><b>When no slot is free</b> and a thread is waiting for one, the controller puts a thread away: one that is asleep if there is one, since it has nothing to do; failing that, one that has had its slot for the build's <code>stay</code> and is not in the middle of anything.</li>
+</ul>
+<p>So a thread that only ever waits for messages costs a slot only while it handles one, and a thread that computes without end shares the slots with the others in turns of <code>stay</code> cycles. The two times are different sizes on purpose: giving way in the run queue costs nothing, so <code>slice</code> is short; being put away costs a copy out and a copy back, so <code>stay</code> is long.</p>
+
+<h2 id="memories">What a core with a table has</h2>
+<p>Nothing in this table is read or written by the turn's three stages. The sizes are for 1,024 threads, a pool of 1,024 cells, a store of 16,384 cells and 32-bit cells with stacks 63 deep.</p>
+<div class="scroll"><table>
+<tr><th>Memory</th><th class="n">Words × bits</th><th>Addressed by</th><th>Holds</th></tr>
+<tr><td><code>mail_pointers</code></td><td class="n">1,024 × 34</td><td>thread</td><td>A thread's mailbox, as a core without a table keeps a slot's, and two marks above it: the thread is away, and it is in the ring of those ready.</td></tr>
+<tr><td><code>generations</code></td><td class="n">1,024 × 5</td><td>thread</td><td>Whether the number has a thread, and its generation count.</td></tr>
+<tr><td><code>thread_place</code></td><td class="n">1,024 × 3</td><td>thread</td><td>Which slot the thread is in. Read when a message is handed to a thread asleep in its slot, to wake the right one.</td></tr>
+<tr><td><code>number_ring</code></td><td class="n">1,024 × 14</td><td>its own head and tail</td><td>Numbers given back, each with the generation count its next thread has. A number never used is given before one given back.</td></tr>
+<tr><td><code>thread_saved</code></td><td class="n">1,024 × 84</td><td>thread</td><td>The record of a thread that is away, and where its stacks' last cell is in the store.</td></tr>
+<tr><td><code>ready_ring</code></td><td class="n">1,024 × 10</td><td>its own head and tail</td><td>Threads that are away and have a reason to run.</td></tr>
+<tr><td><code>stack_store</code></td><td class="n">16,384 × 46</td><td>a cell's place</td><td>A cell of a stack that is put away, and the place of the cell saved before it. Free cells are a list threaded through the same places.</td></tr>
+</table></div>
+<p>Beside the memories the controller keeps a few registers for each slot: whether a thread is in it and which (<code>slot_k_occupied</code>, <code>slot_k_number</code>), whether that thread is asleep (<code>slot_k_asleep</code>), whether it has had its stay (<code>slot_k_ripe</code>), and whether a fault has stopped it there (<code>slot_k_stuck</code>).</p>
+<pre class="bits" data-title="A word of mail_pointers with a table, for a pool of 1,024 cells">
+33 | queued | the thread is away and in ready_ring
+32 | away | the thread is in no slot
+31 | waiting | the thread is asleep in its slot, in receive with no mail
+30:20 | count | cells of messages waiting
+19:10 | tail | the last of them in the pool
+9:0 | head | the first
+</pre>
+<p>Only the mailbox machine writes this word, one event at a time, so whether a thread is in a slot, away, or on its way back is settled in one place and a message can never be handed to a slot its thread has left.</p>
+
+<h2 id="away">Putting a thread away</h2>
+<p>The controller puts a thread away only when a slot is needed and none is free: a thread in <code>ready_ring</code> has no slot, or a thread is being made. It chooses a thread that is asleep if there is one, and failing that one that has had its stay.</p>
+<pre class="flow">
+A slot is needed :: ready_ring holds a thread or a thread is being made, and no slot is free -> Asleep? :: the lowest slot whose thread is in receive with no mail -> Mailbox machine :: marks it away, if it is still asleep with no mail -> A borrowed turn :: the slot's record is read through the turn's stages -> Copy :: its stacks' cells into the store -> Done :: its record into thread_saved; the slot is free
+No thread asleep :: the lowest slot whose thread has had its stay -> Stopped :: as it next comes to its turn, with no instruction half done -> Mailbox machine :: marks it away and ready -> Copy :: as above -> Done :: as above
+</pre>
+<ul>
+<li><b>A thread asleep</b> is in <code>receive</code> with its mailbox empty. The mailbox machine is asked to mark it away, and does so only if that is still true (<code>mail_leaves</code>); a message that came first leaves it where it is (<code>away_stayed</code>). Once marked, a message for it joins its mailbox and puts it in <code>ready_ring</code>.</li>
+<li><b>A thread that has had its stay</b> has work to do, so it is stopped (<code>away_stopped</code>) as it arrives at the third stage and goes into <code>ready_ring</code> at once. It is not stopped while it waits for an answer from a socket, a window or a stream, nor while it holds a claim: a message it has begun, or a stream out whose fields it has put. Those are kept by slot, and the thread may come back in another.</li>
+<li><b>The copy</b> is two cycles a cell: the cell is read from the slot's stack memory, which is the controller's for as long as it copies, and written to the store with the place of the cell before it. The data stack goes first and the return stack after, so the cells come back last first.</li>
+<li><b>A thread that never sleeps</b> still gets its turns: with more such threads than slots, each has the slot for <code>stay</code> cycles and is put away for the next.</li>
+</ul>
+<p>Nothing is put away while a slot is free, so two threads on two slots never move.</p>
+
+<h2 id="back">Bringing a thread back</h2>
+<pre class="flow">
+ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: marks it back -> thread_saved :: its record and where its cells are -> Copy :: the cells into the slot's stacks, each given back to the store -> A borrowed turn :: the record written to the slot, the slot into the run queue
+</pre>
+<p>The thread carries on from the instruction it was at. One that was asleep runs its <code>receive</code> again and finds the message that woke it. The borrowed turn is the one the debug port would take; a core with a table has no debug port, and the controller uses its path (<code>debug_take</code>, <code>debug_resumed</code>).</p>
+<p>A thread being made needs a slot as before, and goes ahead of a thread being brought back.</p>
+
+<h2 id="cost">What it costs</h2>
+<p>Synthesised for the KV260's part on 2026-12-14, out of context: 32-bit cells, stacks 63 deep in LUT memory, the other memories block RAM.</p>
+<div class="scroll"><table>
+<tr><th>Core</th><th class="n">LUTs</th><th class="n">Flip-flops</th><th class="n">Block RAM tiles</th><th class="n">Slowest path</th></tr>
+<tr><td>2 slots, no table</td><td class="n">1,315</td><td class="n">916</td><td class="n">6</td><td class="n">4.49 ns</td></tr>
+<tr><td>2 slots, 256 threads, a store of 4,096 cells</td><td class="n">1,961</td><td class="n">1,290</td><td class="n">14</td><td class="n">5.12 ns</td></tr>
+<tr><td>4 slots, no table</td><td class="n">1,501</td><td class="n">934</td><td class="n">6</td><td class="n">4.49 ns</td></tr>
+<tr><td>4 slots, 1,024 threads, a pool of 1,024 cells, a store of 16,384</td><td class="n">2,604</td><td class="n">1,548</td><td class="n">31.5</td><td class="n">4.85 ns</td></tr>
+<tr><td>8 slots, no table</td><td class="n">1,914</td><td class="n">952</td><td class="n">6</td><td class="n">4.58 ns</td></tr>
+<tr><td>8 slots, 256 threads, a store of 4,096 cells</td><td class="n">3,211</td><td class="n">1,780</td><td class="n">14</td><td class="n">4.64 ns</td></tr>
+</table></div>
+<ul>
+<li><b>LUTs:</b> 650 to 1,300 more than the same slots without a table, growing with the slots. About 150 of that is the table. Much of the rest is each slot's stacks being steered between the core and the controller, which is about 64 LUTs a slot for the cells alone. Nothing has been done to bring it down.</li>
+<li><b>Clock:</b> the slowest path is 4.6 to 5.1 ns where it was 4.5: the borrowed turn and the stop are now logic on the way into the turn. It is not the stacks or the table.</li>
+<li><b>Tiles</b> are the store and the tables, which are sized by the build. For comparison, 1,024 slots with no table and stacks a quarter as deep were 40 tiles and 7.6 ns (2026-12-13).</li>
+<li><b>Where it pays:</b> a core of 32 plain slots is 1,097 LUTs and 7.5 tiles, so for a few tens of threads a core plain slots are cheaper. The table is for hundreds or thousands of threads a core, which plain slots cannot hold at this clock.</li>
+</ul>
+<p>The rings of the benchmarks, one core, 16-bit cells, in the simulator on 2026-12-14. A hop is the difference between two runs, so setup is not in it.</p>
+<div class="scroll"><table>
+<tr><th>Ring of sixteen threads</th><th class="n">No table</th><th class="n">Table, 2 slots</th><th class="n">4 slots</th><th class="n">8 slots</th><th class="n">16 slots</th></tr>
+<tr><td>One token: cycles a hop</td><td class="n">22.0</td><td class="n">49.2</td><td class="n">45.5</td><td class="n">38.2</td><td class="n">22.0</td></tr>
+<tr><td>Sixteen tokens at once: cycles a hop</td><td class="n">16.4</td><td class="n">20.2</td><td class="n">15.5</td><td class="n">15.6</td><td class="n">16.1</td></tr>
+</table></div>
+<ul>
+<li><b>With one token</b> a thread is put away and another brought back at nearly every hop, about ten cycles each for threads that hold two or three cells, and the core waits for it. On as many slots as threads nothing moves and the hop is what it was.</li>
+<li><b>With sixteen tokens</b> the copying is done beside threads that are running, and a hop on 4 slots costs what it does on 32 slots with no table. That is the case this is built for.</li>
+<li>For comparison, the rows of actors that this replaces were 34.0 cycles a hop with one token and 14.1 under load on 8 slots.</li>
+</ul>
+
+<h2 id="checks">How it is checked</h2>
+<p>The bench's twin follows each thread by its number. When the core puts a thread away, the record it has taken must be the twin's. When it brings one back, the record and every cell of both stacks in the slot must be the twin's (<code>sameThread</code> in <code>LayerBench.fs</code>). Every instruction is compared as before. Every layer check runs on two builds with a table: 16 threads on 16 slots, where nothing need move, and 64 threads on 4 slots. Beside those:</p>
+<ul>
+<li>Twelve threads keep a count of their visits on their own stacks while a token goes round them; on 4 slots they are put away and brought back all the way round.</li>
+<li>Six tokens at once round the same twelve, so that threads with work are stopped and put away; no thread misses a visit and no message is left half made.</li>
+<li>Six threads that never sleep on 4 slots all get their turns.</li>
+<li>A thread is made while three sit asleep and a fourth runs: a sitter is put away to make room, and each sitter is still reached by its name.</li>
+<li>Two threads on two slots are never put away.</li>
+<li>Seventy threads come and go through a table of sixty-four numbers, and a child made after them is reached by its name.</li>
+</ul>
+<p>Four breaks made on purpose were each caught: the return stack not brought back, a thread that is away not put in the ring when a message comes, a thread stopped while it holds a claim, and a mailbox written by slot where it is kept by number.</p>
+
+<h2 id="not">Not built</h2>
+<ul>
+<li><b>Making a thread straight from its message</b>, as a stack already put away. A thread is still made a beat a turn in a slot.</li>
+<li><b>The store in UltraRAM.</b> It is block RAM or LUT memory, by the build.</li>
+<li><b>A quicker copy.</b> Two cycles a cell each way, one thread at a time.</li>
+<li><b>A better choice of whom to put away.</b> The lowest slot that qualifies is taken, not the one longest idle.</li>
+<li><b>A sign that the store is full.</b> A thread is not put away unless the store has room for the deepest stacks, so a full store makes threads wait, and nothing says so yet.</li>
+<li><b>The debug port</b> in a core with a table.</li>
+</ul>
+
+<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
+</main>
+</body>
+</html>

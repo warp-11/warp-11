@@ -65,10 +65,7 @@ type private Definition =
       declared: (int * int) option
       body: Token list
       /// Marked `handler`: a word an actor runs for a message.
-      handler: bool
-      /// Marked `default` after `handler`: what an actor runs for a plain
-      /// message until it becomes another.
-      isDefault: bool }
+      handler: bool }
 
 type private Parsed =
     { definitions: Definition list
@@ -148,19 +145,17 @@ let private parse (source: string) : Parsed =
             if body |> List.exists (fun token -> not token.comment && token.text = ":") then
                 refuse colon.line $"`: {name.text}` has no `;` before the next definition"
 
-            let handler, isDefault, after =
+            let handler, after =
                 match List.skip (body.Length + 1) rest with
-                | mark :: second :: after when not mark.comment && mark.text = "handler" && not second.comment && second.text = "default" -> true, true, after
-                | mark :: after when not mark.comment && mark.text = "handler" -> true, false, after
-                | after -> false, false, after
+                | mark :: after when not mark.comment && mark.text = "handler" -> true, after
+                | after -> false, after
 
             let definition =
                 { name = name.text
                   line = colon.line
                   declared = declared
                   body = receiveCounts body
-                  handler = handler
-                  isDefault = isDefault }
+                  handler = handler }
 
             top after { parsed with definitions = parsed.definitions @ [ definition ] } None
         | { text = "variable" } as word :: name :: rest ->
@@ -179,7 +174,6 @@ let private parse (source: string) : Parsed =
 
             top rest { parsed with owned = parsed.owned @ [ name.text, cells ] } None
         | { text = "handler" } as word :: _ -> refuse word.line "`handler` follows the `;` of the word it marks"
-        | { text = "default" } as word :: _ -> refuse word.line "`default` follows the `handler` of the word it marks"
         | token :: rest ->
             settled token
 
@@ -941,17 +935,6 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         | None ->
             refuse definition.line $"handler '{definition.name}' has no stack comment to say what cells a message for it carries"
 
-    let defaultHandler =
-        match handlers, handlers |> List.filter (fun definition -> definition.isDefault) with
-        | [], _ -> None
-        | [ only ], _ -> Some only.name
-        | _, [ marked ] -> Some marked.name
-        | _, [] ->
-            let names = handlers |> List.map (fun definition -> definition.name) |> String.concat ", "
-            raise (ForthError $"the program has the handlers {names} and marks none `default`: write `default` after the `handler` of the one an actor runs for a plain message")
-        | _, first :: second :: _ ->
-            refuse second.line $"'{first.name}' and '{second.name}' are both marked `default`; an actor starts with one"
-
     // What one thread or one handler runs, from where it starts: the words
     // it calls, and not those it starts elsewhere.
     let runs (start: string) =
@@ -1011,11 +994,6 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
     if instructions.Length > (1 <<< addressWidth) then
         raise (ForthError $"the program is %d{instructions.Length} instructions and a core holds %d{1 <<< addressWidth}")
 
-    let handlerOf (definition: Definition) : Handler =
-        { word = definition.name
-          address = starts[definition.name]
-          cells = definition.declared |> Option.map fst |> Option.defaultValue 0 }
-
     { instructions = instructions
       dataDepth = spawnedDepths |> Seq.map fst |> Seq.fold max (max 1 entry.effect.peak)
       returnDepth = spawnedDepths |> Seq.map snd |> Seq.fold max (max 1 entry.effect.returnPeak)
@@ -1023,10 +1001,11 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
       messageCells = longestMessage.Value
       recursive = recursive.Value
       kernels = kernels
-      handlers = [ for definition in handlers -> handlerOf definition ]
-      defaultHandler =
-        defaultHandler
-        |> Option.map (fun name -> handlers |> List.find (fun definition -> definition.name = name) |> handlerOf)
+      handlers =
+        [ for definition in handlers ->
+              { word = definition.name
+                address = starts[definition.name]
+                cells = definition.declared |> Option.map fst |> Option.defaultValue 0 } ]
       owned = [ for name, _ in user.owned -> name, int owned[name] ] }
 
 /// Compile `source` for `kind`.

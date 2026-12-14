@@ -36,6 +36,12 @@ of 2,000 and 1,000 hops, so the setup is not in it.
 The thread ring is as it was (22,718 on the source before actors too; the
 board design's `ring` word 22,721, the figure of 2026-12-11).
 
+*The rows of actors were taken out of the core the same day (commit
+`aed0a03` has them, with `actorRing` and `actorRingLoaded`), so the actor
+rows of these two tables cannot be run again from the present source.
+They stand as the figures that threads which sleep off the core are to be
+set against (`notes/SLEEPING_THREADS.md`).*
+
 Where an actor's 34 cycles go, from a trace: 4 for the message to be sent
 and land, 16 from its filing to the handler's first instruction, 11
 instructions, and 3 waiting on the read of its own cell. A thread's 22
@@ -72,6 +78,24 @@ of them for handlers, no slot is free 56% of the time and the third
 stage is empty 11%. The threads' relay loop here is a little shorter
 than the benchmark's above, which is why one token is 19 cycles and not
 22.
+
+### The rings on a thread table (2026-12-14)
+
+Threads that are put away when not running (`notes/SLEEPING_THREADS.md`):
+the same two rings on a core with a table of 64 threads and fewer slots
+(`tabled slots benchmark`; `-- bench ring` runs the 4-slot ones). Stacks
+in LUT memory, a `stay` of 1,024 cycles. One core, 16-bit cells, the
+simulator; a hop is the difference between two runs.
+
+| cycles a hop | no table | table, 2 slots | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| one token round 16 threads | 22.0 | 49.2 | 45.5 | 38.2 | 22.0 | 22.0 |
+| 16 tokens round 16 threads | 16.4 (32 slots) | 20.2 | 15.5 | 15.6 | 16.1 | 16.4 |
+
+With as many slots as threads nothing is put away and the figures are
+the plain core's. With one token nearly every hop puts one thread away
+and brings another back, about ten cycles each. Under load the copying
+is done beside running threads and 4 slots do what 32 did.
 
 ## Cells land in the pool, messages are filed after (2026-12-11)
 

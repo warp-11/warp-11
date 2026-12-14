@@ -295,20 +295,14 @@ message to the core's `address` whose one cell is where the thread begins,
 is the smallest parent that does it; `BENCHMARKS.md` is the log of what
 the benchmarks there measured.
 
-**Actors.** An actor is a row of cells with a mailbox; a message for it
-borrows a thread slot and runs a handler to its end (`notes/ACTORS.md` is
-the plan, `docs/forth-architecture/actors.html` how the core does it). A
-kind states the cells an actor owns, and memory each actor owns that the
-parent serves; the build states how many actors a core holds beside its
-slots, and the parent wires how many of those rows hold one:
+**Actors, in the compiler and the twin so far.** An actor is a row of
+cells with a mailbox; a message for it borrows a thread slot and runs a
+handler to its end (`notes/ACTORS.md` is the plan). A kind states the
+cells an actor owns, and memory each actor owns that the parent serves:
 
 ```fsharp
 OwnCells(16, unsignedInt 32)
-OwnWindow("says", 512, unsignedInt 1, ReadOnly)   // compiler and twin only so far
-
-let build = { ForthBuild.allBlock 8 with rows = 32 }   // 32 actors on 8 slots
-let core = forthCore build kind program |> instance
-core.actors |> Option.iter (fun actors -> 32UL ==> actors)
+OwnWindow("says", 512, unsignedInt 1, ReadOnly)
 ```
 
 ```forth
@@ -318,9 +312,7 @@ own score                 \ one cell every actor owns
 : turn ( history minority -- )
   score own@ 1+ score own!
   with score own@ tally send ;
-handler                   \ marks the word before it; `handler default`
-                          \ where a program has several, for the one an
-                          \ actor starts with
+handler                   \ marks the word before it
 
 with 3 1 someone tell turn    \ a message that names its handler
 with 3 1 someone send         \ a plain one: the actor's default handler runs
@@ -329,14 +321,28 @@ become turn                   \ in a handler: the default from now on
 
 The compiler refuses `receive` in a word a handler calls, `spawn` of a
 handler, a `tell` whose cells are not the handler's count, and an own
-cell reached from a thread. In the core an actor takes one message at a
-time in the order they were filed, and as many handlers run together as
-there are slots. `forthCore` refuses, by name, memory an actor owns
-(`OwnWindow`), the debug port with actors, and rows for a kind that
-states no own cells. Not built: a message to every actor of a core, and
-making or ending an actor while a design runs. `dotnet run --project
-Warp11.Forth -- minority` prints what a trader's turn costs on the twin,
-and `-- checks actors:` runs the checks whose name has that phrase.
+cell reached from a thread. `forthCore` refuses a kind that states own
+cells. Rows of actors were built in the core on 2026-12-14 and taken out
+the same day for one kind of thing, a thread that is put away when it
+sleeps (`notes/SLEEPING_THREADS.md`); these words change with that plan's
+third increment. `dotnet run --project Warp11.Forth -- minority` prints
+what a trader's turn costs on the twin, and `-- checks <phrase>` runs the
+checks whose name has the phrase.
+
+**More threads than slots.** A build may state `threads` beside `slots`,
+with a store for the stacks put away and how long a thread keeps a slot:
+
+```fsharp
+let build = { ForthBuild.allBlock 4 with threads = 1024; store = 16384; stay = 1024 }
+```
+
+A thread is then known by its number in a table, which is what its name
+carries. A thread that is not running has its record and its stacks put
+away, and a controller beside the core brings it back into a free slot
+when a message comes for it. A thread that never sleeps is put away when
+it has had its `stay` and another waits. Programs do not change. A build
+without `threads` is the core as it was.
+`docs/forth-architecture/away.html` has how it works and what it costs.
 
 ## What is not here yet
 

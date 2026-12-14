@@ -43,7 +43,7 @@
 <p>A core is 11 block RAM primitives and 14 LUT memory primitives, 1,618 LUTs and 1,073 flip-flops in that build. The four primitives of the stacks are whole 36 kilobit blocks; the other seven fit half blocks. Sixteen cores are 120 of the chip's 144 block RAM tiles: 64 for stacks, 56 for the rest.</p>
 <div class="note open"><p><b>Worth a look.</b> Block RAM is the tightest resource on the chip at 83%. <code>mail_pointers</code> (832 bits) and <code>generations</code> (160 bits) each take half a block because the whole <code>mailboxes</code> family is one setting. Moving those two to LUT memory would free 16 tiles across the cores. Nothing has been decided or measured.</p></div>
 
-<p>A core that holds actors has six memories more, a wider <code>records</code> and one bit more in each cell of <code>mailbox</code>. They are listed on the <a href="actors.html#what">Actors</a> page; the board build has none.</p>
+<p>A core built with a thread table has three things more: <code>thread_place</code> and <code>number_ring</code>, each as many words as the table has threads, and each slot's two stacks as memories of their own. The board build has no table. See <a href="threads.html#table">the thread table</a>.</p>
 
 <h2 id="words">What a word of each memory holds</h2>
 <pre class="bits" data-title="records: one thread's record, 62 bits">

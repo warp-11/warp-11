@@ -102,7 +102,7 @@ own total
 own last
 
 : add ( a b -- ) + dup last own!  total own@ + total own! ;
-handler default
+handler
 
 : pass ( a b -- ) with over over self tell add 2drop ;
 handler
@@ -157,9 +157,6 @@ let private refusals =
       "a handler with no stack comment", actors, ": h drop ; handler : main ;", "stack comment"
       "a handler that leaves a cell", actors, ": h ( a -- a ) ; handler : main ;", "empty stack"
       "the entry word as a handler", actors, ": main ( -- ) ; handler", "cannot be a handler"
-      "several handlers and none marked `default`", actors, ": a ( -- ) ; handler : b ( -- ) ; handler : main ;", "marks none"
-      "two handlers marked `default`", actors, ": a ( -- ) ; handler default : b ( -- ) ; handler default : main ;", "both marked"
-      "`default` with no `handler` before it", actors, ": a ( -- ) ; default : main ;", "follows the `handler`"
       "`tell` of a word that is not a handler", actors, ": w ( a -- ) drop ; : main with 1 self tell w ;", "not marked"
       "`tell` with the wrong number of cells", actors, ": h ( a b -- ) 2drop ; handler : main with 1 self tell h ;", "says it takes"
       "`tell` in a kind whose cores hold no actors", plain, ": h ( -- ) ; handler : main with self tell h ;", "states no own cells"

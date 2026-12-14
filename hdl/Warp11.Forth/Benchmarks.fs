@@ -50,8 +50,9 @@ type Benchmark =
       notes: string
       threads: int
       slots: int
-      /// Actors the core holds; none when the program has no handlers.
-      rows: int
+      /// Threads the core's table holds, when it has more than slots; zero
+      /// for a core with no table.
+      table: int
       depths: StackDepths
       fixedPoint: bool
       source: string
@@ -100,7 +101,7 @@ let fibonacci (n: int) : Benchmark =
       slots = 4
       depths = depthsOf 31
       fixedPoint = false
-      rows = 0
+      table = 0
       source =
         $"""
 : fib ( n -- f ) dup 2 < if exit then dup 1 - fib swap 2 - fib + ;
@@ -119,7 +120,7 @@ let fibonacciThreads (threads: int) (n: int) : Benchmark =
       slots = 16
       depths = depthsOf 31
       fixedPoint = false
-      rows = 0
+      table = 0
       source =
         $"""
 : fib ( n -- f ) dup 2 < if exit then dup 1 - fib swap 2 - fib + ;
@@ -139,64 +140,8 @@ let threadRing (threads: int) (hops: int) : Benchmark =
       slots = (if threads <= 16 then 16 else 64)
       depths = depthsOf 15
       fixedPoint = false
-      rows = 0
+      table = 0
       source = ringWords + ": main" + ringBody threads hops
-      expected = 1UL }
-
-/// Where an actor's next in the ring comes from.
-type RingNext =
-    /// A cell of the actor's own, told to it before the token starts.
-    | Kept
-    /// Worked out from the actor's own name each time.
-    | FromName
-
-/// A token passed round `actors` actors `hops` times: each handler takes
-/// one off the count and sends it on, and the one in whose hands it runs
-/// out says so. The actors run on four slots.
-let actorRing (actors: int) (hops: int) (next: RingNext) : Benchmark =
-    let slots = 4
-    let names = { ForthBuild.allBlock slots with rows = actors }.names cellWidth
-    let named (row: int) = actorCell names { node = 0; row = row; generation = 0 }
-
-    let source =
-        match next with
-        | Kept ->
-            let links = String.concat "\n" [ for row in 0 .. actors - 1 -> $"  with %d{named ((row + 1) % actors)} %d{named row} tell link" ]
-
-            $"""
-own next
-
-: pass ( n -- ) 1 - ?dup 0= if 1 answer out exit then with dup next own@ send drop ;
-handler default
-
-: link ( to -- ) next own! ;
-handler
-
-: main
-{links}
-  with %d{hops} %d{named 0} send ;
-"""
-        | FromName ->
-            $"""
-: pass ( n -- )
-  1 - ?dup 0= if 1 answer out exit then
-  with dup self %d{named 1 - named 0} + dup %d{named (actors - 1)} > if drop %d{named 0} then send drop ;
-handler
-
-: main with %d{hops} %d{named 0} send ;
-"""
-
-    { name =
-        match next with
-        | Kept -> $"actor ring, %d{actors} actors, %d{hops} hops"
-        | FromName -> $"actor ring, %d{actors} actors, %d{hops} hops, the next from its own name"
-      notes = "one core of four slots, one-cell messages"
-      threads = actors
-      slots = slots
-      rows = actors
-      depths = depthsOf 15
-      fixedPoint = false
-      source = source
       expected = 1UL }
 
 /// `tokens` tokens at once round a ring of sixteen threads, `hops` hops
@@ -211,9 +156,9 @@ let threadRingLoaded (tokens: int) (hops: int) : Benchmark =
       notes = "one core, one-cell messages, every token in flight at once"
       threads = 17
       slots = slots
-      rows = 0
       depths = { depthsOf 15 with mailbox = 31 }
       fixedPoint = false
+      table = 0
       source =
         $"""
 : relay ( next -- )
@@ -231,41 +176,13 @@ let threadRingLoaded (tokens: int) (hops: int) : Benchmark =
 """
       expected = 1UL }
 
-/// The same load on sixteen actors that share `slots` slots: the first
-/// thread tells each actor its next, starts the tokens and counts those
-/// that have run out.
-let actorRingLoaded (slots: int) (tokens: int) (hops: int) : Benchmark =
-    let actors = 16
-    let names = { ForthBuild.allBlock slots with rows = actors }.names cellWidth
-    let named (row: int) = actorCell names { node = 0; row = row; generation = 0 }
-    let first = nameCell names { node = 0; creator = false; slot = 0; generation = 0 }
-    let links = String.concat "\n" [ for row in 0 .. actors - 1 -> $"  with %d{named ((row + 1) % actors)} %d{named row} tell link" ]
-    let injected = String.concat "\n" [ for token in 0 .. tokens - 1 -> $"  with %d{hops} %d{named (token % actors)} send" ]
-
-    { name = $"actor ring, 16 actors on %d{slots} slots, %d{tokens} tokens of %d{hops} hops"
-      notes = "one core, one-cell messages, every token in flight at once"
-      threads = actors
-      slots = slots
-      rows = actors
-      depths = depthsOf 15
-      fixedPoint = false
-      source =
-        $"""
-own next
-
-: pass ( n -- ) 1 - ?dup 0= if with 1 %d{first} send exit then with dup next own@ send drop ;
-handler default
-
-: link ( to -- ) next own! ;
-handler
-
-: main
-{links}
-{injected}
-  %d{tokens} begin receive drop 1 - dup 0= until drop
-  1 answer out ;
-"""
-      expected = 1UL }
+/// A benchmark on a core of `slots` slots with a table of 64 threads, so
+/// that the threads that wait are put away.
+let tabled (slots: int) (benchmark: Benchmark) : Benchmark =
+    { benchmark with
+        name = $"{benchmark.name}, a table of 64 threads on %d{slots} slots"
+        slots = slots
+        table = 64 }
 
 let private mandelbrotColumns = 32
 let private mandelbrotRows = 24
@@ -331,7 +248,7 @@ let mandelbrot () : Benchmark =
       slots = 4
       depths = depthsOf 15
       fixedPoint = true
-      rows = 0
+      table = 0
       source =
         mandelbrotWords
         + """
@@ -349,7 +266,7 @@ let mandelbrotThreads () : Benchmark =
       slots = 32
       depths = depthsOf 15
       fixedPoint = true
-      rows = 0
+      table = 0
       source =
         mandelbrotWords
         + $"""
@@ -367,10 +284,17 @@ let mutable benchSlice = (ForthBuild.allBlock 4).slice
 
 let inParent (benchmark: Benchmark) =
     let build =
-        { ForthBuild.allBlock benchmark.slots with
-            slice = benchSlice
-            rows = benchmark.rows
-            mailPool = if benchmark.rows > 0 then max (8 * benchmark.slots) 64 else 8 * benchmark.slots }
+        if benchmark.table = 0 then
+            { ForthBuild.allBlock benchmark.slots with slice = benchSlice }
+        else
+            { ForthBuild.allBlock benchmark.slots with
+                slice = benchSlice
+                threads = benchmark.table
+                store = 16 * benchmark.table
+                stay = 1024
+                mailPool = 8 * benchmark.table
+                dataStack = InLutMemory
+                returnStack = InLutMemory }
     let answer = layoutOfList answerFields
 
     let tieOff (core: ForthCore<'ports>) =
@@ -391,18 +315,7 @@ let inParent (benchmark: Benchmark) =
         "ForthBenchmark"
         (fun p -> (streamOutputPortsAs p "answer" answer, p.outPort "fault" 1))
         (fun (answers, fault) ->
-            if benchmark.rows > 0 then
-                let kind =
-                    forthKind "ForthBenchActors" cellWidth benchmark.depths (fun k ->
-                        k.ownCells 2 (unsignedInt cellWidth)
-                        { PlainPorts.answer = k.streamOut "answer" answerFields })
-
-                let core = forthCore build kind (compile kind.kind benchmark.source) |> instanceNamed "core"
-                tieOff core
-                core.actors |> Option.iter (fun actors -> uint64 benchmark.rows ==> actors)
-                core.fault ==> fault
-                streamOfOutputPorts core.ports.answer |> streamSink answers
-            elif benchmark.fixedPoint then
+            if benchmark.fixedPoint then
                 let kind =
                     forthKind "ForthBenchFixed" cellWidth benchmark.depths (fun k ->
                         { answer = k.streamOut "answer" answerFields
@@ -447,7 +360,7 @@ let smallest () : Benchmark =
       slots = 4
       depths = depthsOf 15
       fixedPoint = false
-      rows = 0
+      table = 0
       source = ": main 7 answer out ;"
       expected = 7UL }
 
@@ -543,10 +456,9 @@ let all () : Benchmark list =
     [ fibonacci 24
       fibonacciThreads 4 21
       threadRing 16 1000
-      actorRing 16 1000 Kept
-      actorRing 16 1000 FromName
       threadRingLoaded 16 400
-      actorRingLoaded 8 16 400
+      tabled 4 (threadRing 16 1000)
+      tabled 4 (threadRingLoaded 16 400)
       mandelbrot ()
       mandelbrotThreads () ]
 

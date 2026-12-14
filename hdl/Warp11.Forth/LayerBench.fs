@@ -52,27 +52,6 @@ type Outside(kind: ForthKind, feeds: (string * uint64 list list) list, served: (
 
     let arriving = ResizeArray<uint64 * uint64 list>()
     let mutable bindings: (string * uint64) list = []
-    let mutable holding: int option = None
-    let own = System.Collections.Generic.Dictionary<int, uint64[]>()
-
-    let ownWords =
-        kind.ports
-        |> List.tryPick (function
-            | OwnCells(words, _) -> Some(1 <<< indexWidthOf words)
-            | _ -> None)
-        |> Option.defaultValue 0
-
-    /// How many of the core's rows hold an actor: every row unless said.
-    member _.Hold(rows: int) = holding <- Some rows
-
-    member _.Held: int option = holding
-
-    /// The own cells of the actor in `row`, as the twin has left them.
-    member _.Own(row: int) : uint64[] =
-        if not (own.ContainsKey row) then
-            own[row] <- Array.zeroCreate ownWords
-
-        own[row]
 
     /// A message for the bench to send into the core after the threads it
     /// starts: a destination and the cells.
@@ -113,8 +92,8 @@ type LayerRun =
       undelivered: bool
       /// Threads that ended.
       ended: int
-      /// Handlers that ran to their end.
-      handled: int
+      /// Times a thread was put away to give its slot to another.
+      putAway: int
       /// Threads alive at the end.
       alive: int
       /// Cells of the mailboxes' pool in use at the end.
@@ -181,8 +160,51 @@ let runLayer
 
     let layout = build.names kind.kind.cellWidth
     let coreName = nameCell layout { node = benchNode; creator = true; slot = 0; generation = 0 }
-    let generations: int[] = Array.zeroCreate build.slots
-    let mail = Array.init build.slots (fun _ -> System.Collections.Generic.Queue<uint64 * bool>())
+    // A thread is known by its number: its slot, or with a thread table
+    // the number the layer gives it, which the twin follows from slot to
+    // slot.
+    let tabled = build.threads > 0
+    let numbers = max build.slots build.threads
+    let generations: int[] = Array.zeroCreate numbers
+    let mail = Array.init numbers (fun _ -> System.Collections.Generic.Queue<uint64 * bool>())
+    let numberIn = System.Collections.Generic.Dictionary<int, int>()
+    let slotOf = System.Collections.Generic.Dictionary<int, int>()
+    // Threads that are there, in a slot or put away, and the twins of
+    // those put away, by number.
+    let there = System.Collections.Generic.HashSet<int>()
+    let away = System.Collections.Generic.Dictionary<int, TwinState>()
+    let mutable putAwayCount = 0
+    let dataBits = bitsToHold (kind.depths.data + 1)
+    let returnBits = bitsToHold (kind.depths.returns + 1)
+
+    /// Whether what the layer holds for a thread it moves is the twin's
+    /// thread: its record, and with `cells` its stacks in the slot.
+    let sameThread (what: string) (number: int) (state: TwinState) (cells: int option) : string option =
+        let record = sim.PeekWide "away_record"
+        let field (low: int) (bits: int) = uint64 ((record >>> low) &&& ((System.Numerics.BigInteger.One <<< bits) - System.Numerics.BigInteger.One))
+        let cellWidth = kind.kind.cellWidth
+        let pc = field 0 addressWidth
+        let top = field addressWidth cellWidth
+        let data = int (field (addressWidth + cellWidth) dataBits)
+        let returns = int (field (addressWidth + cellWidth + dataBits) returnBits)
+
+        let stacks (slot: int) =
+            [ for index in 1 .. state.dataPointer do
+                  let cell = sim.PeekMem($"data_buffer_%d{slot}", index)
+                  if cell <> state.dataStack[index] then yield $"cell %d{index} of its data stack is 0x%x{cell} in the slot and 0x%x{state.dataStack[index]} on the twin"
+              for index in 1 .. state.returnPointer do
+                  let cell = sim.PeekMem($"return_buffer_%d{slot}", index)
+                  if cell <> state.returnStack[index] then yield $"cell %d{index} of its return stack is 0x%x{cell} in the slot and 0x%x{state.returnStack[index]} on the twin" ]
+
+        [ if pc <> uint64 state.pc then yield $"its pc is %d{pc} and the twin's %d{state.pc}"
+          if top <> state.top then yield $"its top is 0x%x{top} and the twin's 0x%x{state.top}"
+          if data <> state.dataPointer then yield $"it has %d{data} data cells and the twin %d{state.dataPointer}"
+          if returns <> state.returnPointer then yield $"it has %d{returns} return cells and the twin %d{state.returnPointer}"
+          match cells with
+          | Some slot when data = state.dataPointer && returns = state.returnPointer -> yield! stacks slot
+          | _ -> () ]
+        |> List.tryHead
+        |> Option.map (fun difference -> $"thread %d{number} {what}: {difference}")
     let fromPort = System.Collections.Generic.Queue<uint64 * bool>()
     let atPort = System.Collections.Generic.Queue<uint64 * bool>()
     let fromThreads = System.Collections.Generic.Queue<uint64 * bool>()
@@ -193,18 +215,6 @@ let runLayer
     let enqueue (queue: System.Collections.Generic.Queue<uint64 * bool>) (message: uint64 list) =
         for position, cell in List.indexed message do
             queue.Enqueue((cell, (position = message.Length - 1)))
-
-    // The twin of a core's actors: the messages filed for each row and not
-    // yet started, in order; which row each slot runs a handler for; each
-    // row's handler; the rows a fault has stopped.
-    let holdsActors = holdsActors kind.kind
-    let rowsHeld = outside.Held |> Option.defaultValue build.rows
-    let waitingFor = Array.init (max 1 build.rows) (fun _ -> System.Collections.Generic.Queue<bool * uint64 list>())
-    let assembling = ResizeArray<uint64>()
-    let runningFor = System.Collections.Generic.Dictionary<int, int>()
-    let stopped = System.Collections.Generic.HashSet<int>()
-    let defaults = Array.create (max 1 build.rows) (program.defaultHandler |> Option.map (fun handler -> handler.address) |> Option.defaultValue 0)
-    let mutable handledCount = 0
     let mutable startingAt: uint64 option = None
     let mutable building: int option = None
     let mutable startsWhole = false
@@ -216,12 +226,7 @@ let runLayer
         enqueue atPort [ coreName; uint64 address ]
 
     let mutable started = 0
-    let mutable arrivingSent = starts.IsEmpty
-
-    if starts.IsEmpty then
-        for destination, cells in outside.Arriving do
-            enqueue fromPort (destination :: cells)
-            enqueue atPort (destination :: cells)
+    let mutable arrivingSent = false
 
     let threads = System.Collections.Generic.Dictionary<int, TwinState>()
     let answered = System.Collections.Generic.Dictionary<int, uint64>()
@@ -252,14 +257,10 @@ let runLayer
                     match program.instructions[state.pc] with
                     | External e ->
                         match twin.operations[e.index] with
-                        | Exchange(port, _) when port = ownCells ->
-                            match drive twin state with
-                            | Asking(_, [ index ], _) -> { quietAnswer with accepted = true; result = (outside.Own runningFor[slot])[int index] }
-                            | _ -> quietAnswer
                         | Exchange _ -> { quietAnswer with accepted = true; result = answered[slot] }
                         | TakeField(port, field, _) -> { quietAnswer with result = beats[(slot, port)][field] }
-                        | Receive when mail[slot].Count > 0 ->
-                            let cell, last = mail[slot].Dequeue()
+                        | Receive when mail[numberIn[slot]].Count > 0 ->
+                            let cell, last = mail[numberIn[slot]].Dequeue()
                             { quietAnswer with result = cell; more = not last }
                         | Receive -> { quietAnswer with complete = false }
                         | PushDestination port -> { quietAnswer with result = outside.Bound port }
@@ -272,26 +273,10 @@ let runLayer
                     with StackFault message ->
                         Error message
 
-                // What the instruction did to its actor: a cell written, or
-                // the handler replaced.
-                let toActor (after: TwinState) =
-                    match program.instructions[state.pc] with
-                    | External e ->
-                        match twin.operations[e.index], drive twin state with
-                        | WriteWord port, Writing(_, index, word) when port = ownCells -> (outside.Own runningFor[slot])[int index] <- word
-                        | _ -> ()
-                    | _ -> ()
-
-                    after.became |> Option.iter (fun (address, _) -> defaults[runningFor[slot]] <- int address)
-
                 match before, stepped with
                 | Some difference, _ -> Some $"slot %d{slot}, pc %d{state.pc}: {difference}"
                 | None, Error message ->
                     if up "overruns" then
-                        match runningFor.TryGetValue slot with
-                        | true, row -> stopped.Add row |> ignore
-                        | _ -> ()
-
                         None
                     else
                         Some $"slot %d{slot}, pc %d{state.pc}: the twin faults ({message}) and the layer completes"
@@ -304,24 +289,20 @@ let runLayer
                     for message in after.sent do
                         enqueue (if (nameOfCell layout message.Head).node = benchNode then fromThreads else toOthers) message
 
+                    let number = numberIn[slot]
                     threads.Remove slot |> ignore
-                    mail[slot].Clear()
-
-                    if runningFor.ContainsKey slot then
-                        toActor after
-                        runningFor.Remove slot |> ignore
-                        handledCount <- handledCount + 1
-                    else
-                        generations[slot] <- (generations[slot] + 1) % (1 <<< layout.generationBits)
-                        endedCount <- endedCount + 1
-
+                    numberIn.Remove slot |> ignore
+                    slotOf.Remove number |> ignore
+                    there.Remove number |> ignore
+                    generations[number] <- (generations[number] + 1) % (1 <<< layout.generationBits)
+                    mail[number].Clear()
+                    endedCount <- endedCount + 1
                     None
                 | None, Ok after ->
                     for message in after.sent do
                         enqueue (if (nameOfCell layout message.Head).node = benchNode then fromThreads else toOthers) message
 
-                    if runningFor.ContainsKey slot then toActor after
-                    let after = { after with sent = []; became = None }
+                    let after = { after with sent = [] }
                     threads[slot] <- after
 
                     [ differs "next pc" (uint64 after.pc) (sim.Peek "next_pc")
@@ -370,8 +351,8 @@ let runLayer
               faulted = up "fault"
               undelivered = up "undelivered"
               ended = endedCount
-              handled = handledCount
-              alive = threads.Count
+              putAway = putAwayCount
+              alive = threads.Count + away.Count
               mailCellsHeld =
                 match sim.TryWidth "mail_pool_fresh" with
                 | Some _ -> int (sim.Peek "mail_pool_fresh") - int (sim.Peek "mail_pool_free_count")
@@ -499,56 +480,56 @@ let runLayer
                           outside.Deliver(messagesOut, List.ofSeq leavingNow)
                           leavingNow.Clear()
 
-                  // A plain message fits when its cells are as many as
-                  // the handler its actor has takes.
-                  let fits (row: int) (named: bool, cells: uint64 list) =
-                      named
-                      || program.handlers |> List.exists (fun handler -> handler.address = defaults[row] && handler.cells = cells.Length)
+                  // A thread put away: its slot's twin goes with its number,
+                  // and must be the thread the layer has taken. A thread
+                  // brought back must be that thread still, cell for cell.
+                  if tabled && up "away_commits" then
+                      let slot = int (sim.Peek "away_slot")
+                      let number = int (sim.Peek "away_thread")
 
-                  if holdsActors && up "start_drops" then
-                      let row = int (sim.Peek "start_row")
+                      match threads.TryGetValue slot with
+                      | true, state when numberIn[slot] = number ->
+                          yield! sameThread "as it is put away" number state None |> Option.toList
+                          away[number] <- state
+                          threads.Remove slot |> ignore
+                          numberIn.Remove slot |> ignore
+                          slotOf.Remove number |> ignore
+                          putAwayCount <- putAwayCount + 1
+                      | _ -> yield $"the layer puts away thread %d{number} from slot %d{slot}, which does not hold it"
 
-                      if waitingFor[row].Count = 0 then
-                          yield $"the layer throws away a message for the actor in row %d{row} and none waits for it"
-                      elif fits row (waitingFor[row].Peek()) then
-                          yield $"the layer throws away a message for the actor in row %d{row} whose cells are as many as its handler takes"
-                      else
-                          waitingFor[row].Dequeue() |> ignore
-                          lost <- true
-
-                  if holdsActors && up "starts_handler" then
+                  if tabled && up "debug_resumed" then
                       let slot = int (sim.Peek "slot_3")
-                      let row = int (sim.Peek "start_row")
+                      let number = int (sim.Peek "away_thread")
 
-                      if runningFor.Values |> Seq.contains row then
-                          yield $"the layer starts a handler for the actor in row %d{row} while another runs for it"
-                      elif waitingFor[row].Count = 0 then
-                          yield $"the layer starts a handler for the actor in row %d{row} and no message waits for it"
-                      elif not (fits row (waitingFor[row].Peek())) then
-                          yield $"the layer starts a handler for the actor in row %d{row} with a message whose cells are not as many as it takes"
-                      else
-                          let named, cells = waitingFor[row].Dequeue()
-                          let address, handed = if named then int cells.Head, cells.Tail else defaults[row], cells
+                      match away.TryGetValue number with
+                      | true, state when not (threads.ContainsKey slot) ->
+                          yield! sameThread "as it is brought back" number state (Some slot) |> Option.toList
+                          threads[slot] <- state
+                          numberIn[slot] <- number
+                          slotOf[number] <- slot
+                          away.Remove number |> ignore
+                      | true, _ -> yield $"the layer brings thread %d{number} back into slot %d{slot}, which holds another"
+                      | _ -> yield $"the layer brings back thread %d{number}, which is not away"
 
-                          threads[slot] <-
-                              { startAt twin address handed with
-                                  core = coreName
-                                  name = actorCell layout { node = benchNode; row = row; generation = 0 }
-                                  named = namedBit layout }
-
-                          runningFor[slot] <- row
-                  elif up "starts" then
+                  if up "starts" then
                       match startingAt with
                       | None -> yield "the layer starts a thread and no message asked for one"
                       | Some address ->
                           let slot = int (sim.Peek "slot_3")
+                          let number = if tabled then int (sim.Peek "build_number") else slot
+
+                          if there.Contains number then
+                              yield $"the layer gives a new thread the number %d{number}, which a thread that is there has"
+
+                          there.Add number |> ignore
+                          numberIn[slot] <- number
+                          slotOf[number] <- slot
 
                           threads[slot] <-
                               { start twin with
                                   pc = int address
                                   core = coreName
-                                  name = nameCell layout { node = benchNode; creator = false; slot = slot; generation = generations[slot] }
-                                  named = if holdsActors then namedBit layout else 0UL }
+                                  name = nameCell layout { node = benchNode; creator = false; slot = number; generation = generations[number] } }
 
                           startingAt <- None
                           building <- if startsWhole then None else Some slot
@@ -582,18 +563,6 @@ let runLayer
 
                           if name.node <> benchNode then
                               lost <- true
-                          elif isActorCell layout destination then
-                              assembling.Add cell
-
-                              if last then
-                                  let actor = actorOfCell layout destination
-
-                                  if actor.row < rowsHeld && actor.generation = 0 && not (stopped.Contains actor.row) then
-                                      waitingFor[actor.row].Enqueue(isNamedCell layout destination, List.ofSeq assembling)
-                                  else
-                                      lost <- true
-
-                                  assembling.Clear()
                           elif name.creator then
                               match building with
                               | Some slot ->
@@ -602,7 +571,7 @@ let runLayer
                               | None ->
                                   startingAt <- Some cell
                                   startsWhole <- last
-                          elif threads.ContainsKey name.slot && generations[name.slot] = name.generation then
+                          elif there.Contains name.slot && generations[name.slot] = name.generation then
                               mail[name.slot].Enqueue(cell, last)
                           else
                               lost <- true ]
@@ -636,7 +605,6 @@ let runLayer
     pokeFlag "messages_arriving_valid" false
     pokeFlag "messages_leaving_ready" false
     poke "messages_node" (uint64 benchNode)
-    if holdsActors then poke "actors" (uint64 rowsHeld)
 
     for port in kind.kind.ports do
         match port with
