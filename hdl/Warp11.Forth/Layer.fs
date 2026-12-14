@@ -178,7 +178,9 @@ let forthKindOf (kind: Warp11.Forth.Ports.ForthKind) (depths: StackDepths) : For
             | StreamOut(portName, fields) -> k.streamOut portName fields |> ignore
             | Window(portName, words, word, access) -> k.window portName words word access |> ignore
             | Runs(portName, words, word, most) -> k.runs portName words word most |> ignore
-            | Destination portName -> k.destination portName |> ignore)
+            | Destination portName -> k.destination portName |> ignore
+            | OwnCells _
+            | OwnWindow _ -> failwith $"core kind '{kind.name}' holds actors, which the core does not build yet")
 
 /// Where one of the layer's memories lives. Either is read in the cycle
 /// after it is addressed, so a program and the turn cannot tell.

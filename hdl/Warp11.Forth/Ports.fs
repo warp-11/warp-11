@@ -29,10 +29,21 @@ type ForthPort =
     /// Somewhere messages can be sent that the parent decides: a word that
     /// pushes the address wired there.
     | Destination of name: string
+    /// The cells every actor of this kind owns, `own@` and `own!` in a
+    /// program: the index is a cell of the running actor's. A kind that
+    /// states them is a kind whose cores hold actors.
+    | OwnCells of words: int * word: NumberFormat
+    /// Memory each actor of this kind owns `words` words of, `{name}@` and
+    /// `{name}!` in a program: the index is a place among the running
+    /// actor's words, and which actor is the core's to say.
+    | OwnWindow of name: string * words: int * word: NumberFormat * access: WindowAccess
 
 /// The window a program's `variable`s live in, and what plain `@` and `!`
 /// reach.
 let dataWindow = "data"
+
+/// What a program calls the running actor's own cells.
+let ownCells = "own"
 
 let portName (port: ForthPort) =
     match port with
@@ -41,7 +52,9 @@ let portName (port: ForthPort) =
     | Socket(name, _, _)
     | Window(name, _, _, _)
     | Runs(name, _, _, _)
+    | OwnWindow(name, _, _, _)
     | Destination name -> name
+    | OwnCells _ -> ownCells
 
 /// A core kind: its cell, and what it can reach. With a program, a core.
 type ForthKind =
@@ -84,6 +97,12 @@ type ExternalOperation =
     | EndThread
     /// The thread stops where it is and whoever is debugging is told.
     | Break
+    /// As `SendTo`, with the destination marked as naming its handler: the
+    /// message's first cell is then the word the actor runs.
+    | TellTo
+    /// The running actor's default handler replaced: the word's address
+    /// from the top, and from under it the cells a message for it carries.
+    | Become
 
 /// How wide an index over `words` entries is.
 let indexWidthOf (words: int) = bitsToHold words
@@ -95,6 +114,10 @@ let runFields (words: int) (word: NumberFormat) (most: int) : (string * NumberFo
     [ yield "place", unsignedInt (indexWidthOf words)
       yield "count", unsignedInt (bitsToHold most)
       for position in 0 .. most - 1 -> $"word%d{position}", word ]
+
+/// Whether a kind's cores hold actors: it states the cells an actor owns.
+let holdsActors (kind: ForthKind) =
+    kind.ports |> List.exists (function OwnCells _ -> true | _ -> false)
 
 let private checkKind (kind: ForthKind) =
     if kind.cellWidth < instructionWidth || kind.cellWidth > 64 then
@@ -136,6 +159,18 @@ let private checkKind (kind: ForthKind) =
             if most < 1 then failwith $"core kind '{kind.name}': the longest run '{name}' takes is %d{most} words"
             runFields words word most |> List.iter (checkField name)
         | Destination _ -> ()
+        | OwnCells(words, word) ->
+            if words < 1 then failwith $"core kind '{kind.name}': an actor owns no cells"
+            checkField ownCells ("word", word)
+        | OwnWindow(name, words, word, _) ->
+            if words < 1 then failwith $"core kind '{kind.name}': window '{name}' has no words"
+            checkField name ("word", word)
+
+            if indexWidthOf words > kind.cellWidth then
+                failwith $"core kind '{kind.name}': window '{name}' has more words than a cell can index"
+
+            if not (holdsActors kind) then
+                failwith $"core kind '{kind.name}': '{name}' is memory an actor owns, and the kind states no own cells"
 
 /// The external operations of a core kind, in the order their index counts.
 let externalOperations (kind: ForthKind) : ExternalOperation list =
@@ -165,8 +200,20 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
 
                   yield Offer name
               | Destination name -> yield PushDestination name
+              | OwnCells _ ->
+                  yield Exchange(ownCells, 1)
+                  yield WriteWord ownCells
+              | OwnWindow(name, _, _, access) ->
+                  if access <> WriteOnly then
+                      yield Exchange(name, 1)
 
-          yield! [ OwnName; OwnCore; SendTo; SendCell false; SendCell true; Receive; EndThread; Break ] ]
+                  if access <> ReadOnly then
+                      yield WriteWord name
+
+          yield! [ OwnName; OwnCore; SendTo; SendCell false; SendCell true; Receive; EndThread; Break ]
+
+          if holdsActors kind then
+              yield! [ TellTo; Become ] ]
 
     if operations.Length > (1 <<< externalIndexWidth) then
         failwith
@@ -192,6 +239,8 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
     | PutField _
     | Offer _
     | SendTo
+    | TellTo
+    | Become
     | SendCell _
     | WriteWord _ -> shaped false -1
     | EndThread
@@ -218,7 +267,9 @@ let fieldOfCell (format: NumberFormat) (cell: uint64) = cell &&& cellMask format
 let exchangeFormats (kind: ForthKind) (port: string) : NumberFormat list * NumberFormat =
     match findPort kind port with
     | Some(Socket(_, operands, result)) -> List.map snd operands, snd result
-    | Some(Window(_, words, word, _)) -> [ unsignedInt (indexWidthOf words) ], word
+    | Some(Window(_, words, word, _))
+    | Some(OwnWindow(_, words, word, _))
+    | Some(OwnCells(words, word)) -> [ unsignedInt (indexWidthOf words) ], word
     | _ -> failwith $"core kind '{kind.name}' has no socket or window called '{port}'"
 
 let streamFields (kind: ForthKind) (port: string) : (string * NumberFormat) list =
@@ -260,6 +311,13 @@ let nameOfCell (layout: NameLayout) (cell: uint64) : Name =
       creator = field (layout.generationBits + layout.slotBits) 1 = 1
       node = field (layout.cellWidth - layout.nodeBits) layout.nodeBits }
 
+/// A word an actor runs for a message.
+type Handler =
+    { word: string
+      address: int
+      /// The cells a message for it carries.
+      cells: int }
+
 /// A compiled program for one core kind, and what the compiler derived
 /// from it.
 type ForthProgram =
@@ -279,4 +337,9 @@ type ForthProgram =
       /// core's fault.
       recursive: bool
       /// The kernels written in the program, for the arrays that run them.
-      kernels: Kernels.Kernel list }
+      kernels: Kernels.Kernel list
+      /// The words marked `handler`, each where it starts.
+      handlers: Handler list
+      /// Where each named own cell is among an actor's cells: what a host
+      /// that writes an actor's cells goes by.
+      owned: (string * int) list }

@@ -29,6 +29,7 @@ dotnet run --project Warp11.Forth -- emit-parent out/ 64    # a core in a parent
 | `LayerBench.fs` | what stands on a core's ports in the Sim, and the twin beside every completed instruction |
 | `Programs.fs`, `Cases.fs` | the check programs — gcd, a running sum of squares, every operation — with their inputs and what must come out |
 | `LayerChecks.fs`, `Main.fs` | the checks |
+| `Minority.fs` | the Minority Game, the first model on actors: the game in plain F#, a trader's handler in Forth, the handler on the twin held to the game |
 
 ## A core
 
@@ -293,6 +294,36 @@ message to the core's `address` whose one cell is where the thread begins,
 0 for `main`. A parent that sends none runs nothing. `Benchmarks.inParent`
 is the smallest parent that does it; `BENCHMARKS.md` is the log of what
 the benchmarks there measured.
+
+**Actors, in the compiler and the twin so far.** An actor is a row of
+cells with a mailbox; a message for it borrows a thread slot and runs a
+handler to its end (`notes/ACTORS.md` is the plan). A kind states the
+cells an actor owns, and memory each actor owns that the parent serves:
+
+```fsharp
+OwnCells(16, unsignedInt 32)
+OwnWindow("says", 512, unsignedInt 1, ReadOnly)
+```
+
+```forth
+own score                 \ one cell every actor owns
+5 own scores              \ a run of five
+
+: turn ( history minority -- )
+  score own@ 1+ score own!
+  with score own@ tally send ;
+handler                   \ marks the word before it
+
+with 3 1 someone tell turn    \ a message that names its handler
+with 3 1 someone send         \ a plain one: the actor's default handler runs
+become turn                   \ in a handler: the default from now on
+```
+
+The compiler refuses `receive` in a word a handler calls, `spawn` of a
+handler, a `tell` whose cells are not the handler's count, and an own
+cell reached from a thread. `forthCore` refuses a kind that states own
+cells until the core builds actors. `dotnet run --project Warp11.Forth --
+minority` prints what a trader's turn costs on the twin.
 
 ## What is not here yet
 

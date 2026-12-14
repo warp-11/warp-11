@@ -29,6 +29,12 @@ type TwinState =
       /// Messages let go and not yet collected by whoever runs the twin:
       /// each its destination and then its cells as written.
       sent: uint64 list list
+      /// The bit a destination carries when its message names its handler,
+      /// which whoever starts the thread states.
+      named: uint64
+      /// The default handler the thread last gave its actor, for whoever
+      /// runs the twin to keep: the word's address and the cells it takes.
+      became: (uint64 * uint64) option
       /// The thread has ended and runs nothing more.
       ended: bool }
 
@@ -89,7 +95,23 @@ let start (twin: Twin) : TwinState =
       destination = 0UL
       making = []
       sent = []
+      named = 0UL
+      became = None
       ended = false }
+
+/// A thread about to run the word at `address` with `cells` on its stack,
+/// the last of them on top: how a thread that a message starts begins.
+let startAt (twin: Twin) (address: int) (cells: uint64 list) : TwinState =
+    let push (state: TwinState) (cell: uint64) =
+        let stack = Array.copy state.dataStack
+        stack[state.dataPointer + 1] <- state.top
+
+        { state with
+            dataStack = stack
+            dataPointer = state.dataPointer + 1
+            top = cell }
+
+    cells |> List.fold push { start twin with pc = address }
 
 let private instructionAt (twin: Twin) (state: TwinState) =
     if state.pc >= twin.program.instructions.Length then
@@ -128,7 +150,9 @@ let drive (twin: Twin) (state: TwinState) : Drive =
             Asking(port, List.map2 fieldOfCell formats cells, not state.issued)
         | WriteWord port ->
             match findPort twin.kind port with
-            | Some(Window(_, words, word, _)) ->
+            | Some(Window(_, words, word, _))
+            | Some(OwnWindow(_, words, word, _))
+            | Some(OwnCells(words, word)) ->
                 Writing(port, state.top &&& cellMask (indexWidthOf words), fieldOfCell word next)
             | _ -> failwith $"'{port}' is not a window"
         | Receive -> Receiving
@@ -137,6 +161,8 @@ let drive (twin: Twin) (state: TwinState) : Drive =
         | OwnName
         | OwnCore
         | SendTo
+        | TellTo
+        | Become
         | Break
         | EndThread -> Quiet
     | _ -> Quiet
@@ -232,6 +258,8 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
         | OwnCore -> finish state.core
         | PushDestination _ -> finish answer.result
         | SendTo -> { finish next with destination = state.top; making = [] }
+        | TellTo -> { finish next with destination = state.top ||| state.named; making = [] }
+        | Become -> { finish next with became = Some(state.top, next) }
         | SendCell false -> { finish next with making = state.top :: state.making }
         | SendCell true ->
             { finish next with

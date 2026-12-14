@@ -42,7 +42,9 @@ type Bench(kind: ForthKind, manner: Manner, feeds: (string * uint64 list list) l
             | StreamIn(name, _) -> queues[name] <- feeds |> List.tryFind (fst >> (=) name) |> Option.map snd |> Option.defaultValue []
             | StreamOut(name, _)
             | Runs(name, _, _, _) -> collected[name] <- ResizeArray()
-            | Window(name, words, _, _) -> memories[name] <- Array.zeroCreate words
+            | Window(name, words, _, _)
+            | OwnWindow(name, words, _, _) -> memories[name] <- Array.zeroCreate words
+            | OwnCells(words, _) -> memories[ownCells] <- Array.zeroCreate words
             | Destination _ -> ()
             | Socket _ -> ()
 

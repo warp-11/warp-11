@@ -46,7 +46,9 @@ type Outside(kind: ForthKind, feeds: (string * uint64 list list) list, served: (
             | Runs(name, _, _, _) -> collected[name] <- ResizeArray()
             | Window(name, words, _, _) -> memories[name] <- Array.zeroCreate words
             | Socket _
-            | Destination _ -> ()
+            | Destination _
+            | OwnCells _
+            | OwnWindow _ -> ()
 
     let arriving = ResizeArray<uint64 * uint64 list>()
     let mutable bindings: (string * uint64) list = []

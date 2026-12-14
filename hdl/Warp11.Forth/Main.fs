@@ -71,9 +71,72 @@ let private encodingRoundTrips () =
         elif decode word <> Some instruction then Some $"%A{instruction} encodes to 0x%04x{word}, which decodes to %A{decode word}"
         else None)
 
+/// A kind whose cores hold actors, each owning two cells.
+let private actorsKind =
+    { name = "ForthActors"
+      cellWidth = 16
+      ports = [ OwnCells(2, unsignedInt 16) ] }
+
+/// A handler started on the twin with `cells` and run to its end: how
+/// the thread was left, and its actor's own cells.
+let private handled (program: ForthProgram) (word: string) (cells: uint64 list) : TwinState * uint64[] =
+    let twin = twinOf actorsKind program
+    let bench = Bench(actorsKind, Prompt, [], [])
+    let handler = program.handlers |> List.find (fun handler -> handler.word = word)
+
+    let rec run (state: TwinState) (left: int) =
+        if state.ended || left = 0 then
+            state
+        else
+            bench.Prepare()
+            let drive = Twin.drive twin state
+            let answer = bench.Answer drive
+            bench.Commit(drive, answer)
+            run (step twin state answer) (left - 1)
+
+    run { startAt twin handler.address cells with name = 0x4000UL; named = 0x0800UL } 1000, bench.Memory ownCells
+
+let private actorSource =
+    """
+own total
+own last
+
+: add ( a b -- ) + dup last own!  total own@ + total own! ;
+handler
+
+: pass ( a b -- ) with over over self tell add 2drop ;
+handler
+
+: plain ( n -- ) with dup self send drop ;
+handler
+
+: change ( -- ) become add ;
+handler
+
+: main ( -- ) ;
+"""
+
+/// What handlers do on the twin: keep their actor's cells, send a message
+/// that names its handler or one that does not, and replace the default.
+let private handlersOnTheTwin () =
+    let program = compile actorsKind actorSource
+    let address (word: string) = program.handlers |> List.find (fun handler -> handler.word = word) |> fun handler -> uint64 handler.address
+    let added, cells = handled program "add" [ 3UL; 4UL ]
+    let passed, _ = handled program "pass" [ 3UL; 4UL ]
+    let sentPlain, _ = handled program "plain" [ 9UL ]
+    let changed, _ = handled program "change" []
+
+    if program.owned <> [ "total", 0; "last", 1 ] then Some $"own cells are placed %A{program.owned}"
+    elif not added.ended || cells <> [| 7UL; 7UL |] then Some $"`add` of 3 and 4 ended %b{added.ended} and left its actor's cells %A{cells}"
+    elif passed.sent <> [ [ 0x4800UL; address "add"; 3UL; 4UL ] ] then Some $"`pass` sent %A{passed.sent}; a named message is its marked destination, the word and then its cells"
+    elif sentPlain.sent <> [ [ 0x4000UL; 9UL ] ] then Some $"`plain` sent %A{sentPlain.sent}; a plain message is its destination and its cells"
+    elif changed.became <> Some(address "add", 2UL) then Some $"`change` left %A{changed.became}; `become add` gives the word's address and the two cells it takes"
+    else None
+
 /// A program the compiler must refuse, and a phrase its refusal must carry.
 let private refusals =
     let plain = operationsKind 16
+    let actors = actorsKind
 
     [ "a stack comment whose counts are wrong", plain, ": twice ( n -- n n n ) dup ; : main begin 1 twice 2drop again ;", "says"
       "an `if` whose sides leave different depths", plain, ": main begin 1 if 2 then again ;", "two sides"
@@ -86,7 +149,21 @@ let private refusals =
       "a word that calls itself with no stack comment", plain, ": down 1- dup if down then ; : main begin 3 down drop again ;", "stack comment"
       "an entry word that takes cells", plain, ": main drop ;", "empty stack"
       "a word that returns with its own cells on the return stack", plain, ": keep ( n -- ) >r ; : main begin 1 keep again ;", "return stack"
-      "a program with no entry word", plain, ": other ( -- ) ;", "main" ]
+      "a program with no entry word", plain, ": other ( -- ) ;", "main"
+      "own cells in a kind whose cores hold no actors", plain, "own x : main ;", "states none"
+      "more own cells than an actor owns", actors, "3 own x : main ;", "owns 2"
+      "an own cell with a word's name", actors, "own x : x ; : main ;", "another name"
+      "`handler` with no word before it", actors, "handler : main ;", "follows"
+      "a handler with no stack comment", actors, ": h drop ; handler : main ;", "stack comment"
+      "a handler that leaves a cell", actors, ": h ( a -- a ) ; handler : main ;", "empty stack"
+      "the entry word as a handler", actors, ": main ( -- ) ; handler", "cannot be a handler"
+      "`tell` of a word that is not a handler", actors, ": w ( a -- ) drop ; : main with 1 self tell w ;", "not marked"
+      "`tell` with the wrong number of cells", actors, ": h ( a b -- ) 2drop ; handler : main with 1 self tell h ;", "says it takes"
+      "`tell` in a kind whose cores hold no actors", plain, ": h ( -- ) ; handler : main with self tell h ;", "states no own cells"
+      "`spawn` of a handler", actors, ": h ( a -- ) drop ; handler : main with 1 this-core spawn h ;", "is a handler"
+      "`receive` in a word a handler runs", actors, ": wait ( -- n ) receive ; : h ( -- ) wait drop ; handler : main ;", "does not wait"
+      "an own cell reached from a thread", actors, "own x : peek ( -- n ) x own@ ; : main peek drop ;", "as a thread"
+      "`become` from a thread", actors, ": h ( -- ) ; handler : main become h ;", "as a thread" ]
 
 let private refuses (kind: ForthKind) (source: string) (phrase: string) () =
     try
@@ -145,6 +222,8 @@ let private checks () =
       for label, kind, source, phrase in refusals do
           yield check $"refused: {label}" (refuses kind source phrase)
 
+      yield check "handlers on the twin: own cells, a named message, a plain one, `become`" handlersOnTheTwin
+
       for case in cases do
           yield check $"{case.label}: the twin computes it" (twinComputes case Prompt)
           yield check $"{case.label}: the twin computes it through stalls" (twinComputes case (Stalling 3))
@@ -157,6 +236,9 @@ let private checks () =
           yield check label run
 
       for label, run in Mandelbrot.checks do
+          yield check label run
+
+      for label, run in Minority.checks do
           yield check label run
 
       for label, run in KernelChecks.checks do
@@ -175,6 +257,9 @@ let private report () =
 [<EntryPoint>]
 let main argv =
     match List.ofArray argv with
+    | [ "minority" ] ->
+        Minority.report ()
+        0
     | [ "emit"; directory ] ->
         System.IO.Directory.CreateDirectory directory |> ignore
 

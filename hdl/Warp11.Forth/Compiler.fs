@@ -63,12 +63,16 @@ type private Definition =
       line: int
       /// Cells in and out, where the word says.
       declared: (int * int) option
-      body: Token list }
+      body: Token list
+      /// Marked `handler`: a word an actor runs for a message.
+      handler: bool }
 
 type private Parsed =
     { definitions: Definition list
       variables: string list
-      constants: (string * int64) list }
+      constants: (string * int64) list
+      /// The running actor's own cells by name, each with how many it is.
+      owned: (string * int) list }
 
 let private parseNumber (text: string) : int64 option =
     let digits (radix: int) (body: string) =
@@ -141,13 +145,19 @@ let private parse (source: string) : Parsed =
             if body |> List.exists (fun token -> not token.comment && token.text = ":") then
                 refuse colon.line $"`: {name.text}` has no `;` before the next definition"
 
+            let handler, after =
+                match List.skip (body.Length + 1) rest with
+                | mark :: after when not mark.comment && mark.text = "handler" -> true, after
+                | after -> false, after
+
             let definition =
                 { name = name.text
                   line = colon.line
                   declared = declared
-                  body = receiveCounts body }
+                  body = receiveCounts body
+                  handler = handler }
 
-            top (List.skip (body.Length + 1) rest) { parsed with definitions = parsed.definitions @ [ definition ] } None
+            top after { parsed with definitions = parsed.definitions @ [ definition ] } None
         | { text = "variable" } as word :: name :: rest ->
             settled word
             top rest { parsed with variables = parsed.variables @ [ name.text ] } None
@@ -155,6 +165,15 @@ let private parse (source: string) : Parsed =
             match pending with
             | Some(value, _) -> top rest { parsed with constants = parsed.constants @ [ name.text, value ] } None
             | None -> refuse word.line "`constant` needs a number before it"
+        | { text = "own" } :: name :: rest ->
+            let cells =
+                match pending with
+                | Some(value, line) when value < 1L -> refuse line $"`own {name.text}` is %d{value} cells; an actor owns one at least"
+                | Some(value, _) -> int value
+                | None -> 1
+
+            top rest { parsed with owned = parsed.owned @ [ name.text, cells ] } None
+        | { text = "handler" } as word :: _ -> refuse word.line "`handler` follows the `;` of the word it marks"
         | token :: rest ->
             settled token
 
@@ -162,7 +181,7 @@ let private parse (source: string) : Parsed =
             | Some value -> top rest parsed (Some(value, token.line))
             | None -> refuse token.line $"'{token.text}' outside a definition; a program is definitions, `variable` and `constant`"
 
-    top (tokenize source) { definitions = []; variables = []; constants = [] } None
+    top (tokenize source) { definitions = []; variables = []; constants = []; owned = [] } None
 
 /// What using a word does to the stacks, as the caller sees it.
 type private Effect =
@@ -205,12 +224,21 @@ type private Building =
       control: Control list
       labels: int
       exits: Depths list
-      calls: string list }
+      calls: string list
+      /// The words it calls, as distinct from those it starts elsewhere.
+      direct: string list
+      /// Where it waits for a message, if it does.
+      receivesAt: int option
+      /// Where it reaches for the running actor and with what, if it does.
+      actorAt: (int * string) option }
 
 type private Compiled =
     { emitted: Emitted list
       effect: Effect
-      calls: string list }
+      calls: string list
+      direct: string list
+      receivesAt: int option
+      actorAt: (int * string) option }
 
 let private computeWith operation writeNext writeReturn dataMove returnMove =
     Compute
@@ -310,7 +338,8 @@ let private fuse (kind: ForthKind) (body: Token list) : Token list =
             refuse
                 first.line
                 "`?dup` leaves one cell or two, so it must be followed by the test that says which: `?dup if`, `?dup while`, `?dup until` or `?dup 0= if`"
-        | first :: second :: rest when first.text = "spawn" -> { first with text = $"spawn {second.text}" } :: go rest
+        | first :: second :: rest when first.text = "spawn" || first.text = "tell" || first.text = "become" ->
+            { first with text = $"{first.text} {second.text}" } :: go rest
         | first :: second :: rest ->
             match findPort kind first.text, second.text with
             | Some(StreamIn _), "in" -> { first with text = $"{first.text} in" } :: go rest
@@ -369,12 +398,35 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         | _ ->
             raise (ForthError $"the program has variables, and core kind '{kind.name}' has no read-write window called '{dataWindow}' to keep them in")
 
+    let owned =
+        (([], 0), user.owned)
+        ||> List.fold (fun (placed, next) (name, cells) -> placed @ [ name, int64 next ], next + cells)
+        |> fst
+        |> Map.ofList
+
+    let ownedCells = user.owned |> List.sumBy snd
+
+    for name, _ in user.owned do
+        if (user.owned |> List.filter (fst >> (=) name)).Length > 1 then
+            raise (ForthError $"`own {name}` is written more than once")
+
+        if Map.containsKey name definitions || Map.containsKey name constants || Map.containsKey name variables then
+            raise (ForthError $"'{name}' is an own cell and also a word, a constant or a variable; one of them needs another name")
+
+    if ownedCells > 0 then
+        match findPort kind ownCells with
+        | Some(OwnCells(words, _)) when words >= ownedCells -> ()
+        | Some(OwnCells(words, _)) ->
+            raise (ForthError $"the program has %d{ownedCells} own cells and an actor of core kind '{kind.name}' owns %d{words}")
+        | _ -> raise (ForthError $"the program has own cells, and core kind '{kind.name}' states none: its cores hold no actors")
+
     let operationIndex (line: int) (what: string) (pick: ExternalOperation -> bool) =
         match operations |> List.tryFind (snd >> pick) with
         | Some(index, operation) -> Fixed(External(externalInstruction index operation))
         | None -> refuse line what
 
     let compiledWords = System.Collections.Generic.Dictionary<string, Compiled>()
+    let spawnedWords = ResizeArray<string>()
     let spawnedDepths = ResizeArray<int * int>()
     let longestMessage = ref 0
     let compiling = System.Collections.Generic.HashSet<string>()
@@ -389,7 +441,13 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                 // inside itself. What it takes and leaves is then what its
                 // stack comment says, and how deep it goes is not derived.
                 match definitions[name].declared with
-                | Some(takes, leaves) -> { emitted = []; effect = { consumes = takes; produces = leaves; peak = 0; returnPeak = 0 }; calls = [] }
+                | Some(takes, leaves) ->
+                    { emitted = []
+                      effect = { consumes = takes; produces = leaves; peak = 0; returnPeak = 0 }
+                      calls = []
+                      direct = []
+                      receivesAt = None
+                      actorAt = None }
                 | None ->
                     refuse
                         line
@@ -451,6 +509,13 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
 
         let builtIn (line: int) (operation: ExternalOperation) =
             operationIndex line "this operation is every kind's" ((=) operation)
+
+        let handlerCells (line: int) (what: string) (name: string) =
+            match Map.tryFind name definitions with
+            | Some { handler = true; declared = Some(takes, _) } -> takes
+            | Some { handler = true } -> refuse line $"handler '{name}' has no stack comment to say what cells a message for it carries"
+            | Some _ -> refuse line $"`{what} {name}`: '{name}' is not marked `handler`"
+            | None -> refuse line $"`{what} {name}`: '{name}' is not a word of this program"
 
         let token (b: Building) (item: Token) : Building =
             let line = item.line
@@ -591,8 +656,11 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                 let name = text.Substring 6
 
                 match closeControl line "spawn" b, Map.tryFind name definitions with
+                | (WithOpen _, _), Some definition when definition.handler ->
+                    refuse line $"`spawn {name}`: '{name}' is a handler, which runs for an actor; write `tell {name}` to an actor"
                 | (WithOpen(depth, _), b), Some definition ->
                     let cells = b.depth - depth - 1
+                    spawnedWords.Add name
 
                     if cells < 0 then
                         refuse line $"`spawn` needs `with`, the thread's cells and then where to start it: `with 1 2 this-core spawn {name}`"
@@ -620,13 +688,57 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                     { b with calls = name :: b.calls }
                 | (WithOpen _, _), None -> refuse line $"`spawn {name}`: '{name}' is not a word of this program"
                 | _ -> mismatch "spawn" "with"
+            | text when text.StartsWith "tell " ->
+                let name = text.Substring 5
+                let needsActors = $"`tell` sends to an actor of this kind, and core kind '{kind.name}' states no own cells"
+
+                match closeControl line "tell" b, handlerCells line "tell" name with
+                | (WithOpen(depth, _), b), takes ->
+                    let cells = b.depth - depth - 1
+
+                    if cells < 0 then
+                        refuse line $"`tell` needs `with`, the message's cells and then the actor: `with 1 2 someone tell {name}`"
+
+                    if cells <> takes then
+                        refuse line $"`tell {name}` hands over %d{cells} cells and '{name}' says it takes %d{takes}"
+
+                    compiled line name |> ignore
+                    longestMessage.Value <- max longestMessage.Value (cells + 1)
+                    let b = b |> emit [ operationIndex line needsActors ((=) TellTo) ] |> apply line "tell" (simple 1 0) 0
+
+                    let b =
+                        (b, [ 1..cells ])
+                        ||> List.fold (fun b _ -> b |> emit [ builtIn line (SendCell false) ] |> apply line "tell" (simple 1 0) 0)
+
+                    let b = b |> emit [ AddressOf name ] |> apply line "tell" (simple 0 1) 0
+                    let b = b |> emit [ builtIn line (SendCell true) ] |> apply line "tell" (simple 1 0) 0
+                    { b with calls = name :: b.calls }
+                | _ -> mismatch "tell" "with"
+            | text when text.StartsWith "become " ->
+                let name = text.Substring 7
+                let takes = handlerCells line "become" name
+                compiled line name |> ignore
+
+                let b =
+                    b
+                    |> literalWord line text (int64 takes)
+                    |> emit [ AddressOf name ]
+                    |> apply line text (simple 0 1) 0
+                    |> emit [ operationIndex line $"`become` changes the running actor's handler, and core kind '{kind.name}' states no own cells" ((=) Become); Fixed dropInstruction ]
+                    |> apply line text (simple 2 0) 0
+
+                { b with
+                    calls = name :: b.calls
+                    actorAt = b.actorAt |> Option.orElse (Some(line, "become")) }
             | "self" -> b |> emit [ builtIn line OwnName ] |> apply line "self" (simple 0 1) 0
             | "this-core" -> b |> emit [ builtIn line OwnCore ] |> apply line "this-core" (simple 0 1) 0
             | "break" -> b |> emit [ builtIn line Break ]
             | "end-thread" -> { (b |> emit [ builtIn line EndThread ]) with alive = false }
             | text when text.StartsWith "receive" && (text = "receive" || text.StartsWith "receive ") ->
                 let cells = if text = "receive" then 1 else int (text.Substring 8)
-                b |> emit [ builtIn line Receive ] |> apply line "receive" (simple 0 cells) 0
+
+                { (b |> emit [ builtIn line Receive ] |> apply line "receive" (simple 0 cells) 0) with
+                    receivesAt = b.receivesAt |> Option.orElse (Some line) }
             | "@" -> b |> emit [ operationIndex line $"`@` reads the '{dataWindow}' window, which core kind '{kind.name}' does not have" ((=) (Exchange(dataWindow, 1))) ] |> apply line "@" (simple 1 1) 0
             | "!" ->
                 b
@@ -659,12 +771,18 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                     if text.EndsWith suffix then
                         let name = text.Substring(0, text.Length - 1)
 
-                        match findPort kind name with
-                        | Some(Window(_, _, _, has)) ->
+                        let reads (has: WindowAccess) (ofActor: bool) =
                             if has = access then
                                 refuse line $"`{text}`: window '{name}' is declared without that side"
 
-                            Some(emit (operationIndex line text ((=) (pick name)) :: after) >> apply line text (simple consumes produces) 0)
+                            Some(fun (b: Building) ->
+                                { (b |> emit (operationIndex line text ((=) (pick name)) :: after) |> apply line text (simple consumes produces) 0) with
+                                    actorAt = if ofActor then b.actorAt |> Option.orElse (Some(line, text)) else b.actorAt })
+
+                        match findPort kind name with
+                        | Some(Window(_, _, _, has)) -> reads has false
+                        | Some(OwnWindow(_, _, _, has)) -> reads has true
+                        | Some(OwnCells _) -> reads ReadWrite true
                         | _ -> None
                     else
                         None
@@ -678,13 +796,19 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                                   if compiling.Contains text then recursive.Value <- true
                                   let word = compiled line text
                                   let called = { word.effect with returnPeak = word.effect.returnPeak + 1 }
-                                  { (b |> emit [ CallWord text ] |> apply line text called 0) with calls = text :: b.calls })
+                                  { (b |> emit [ CallWord text ] |> apply line text called 0) with
+                                      calls = text :: b.calls
+                                      direct = text :: b.direct })
                       fun () ->
                           primitives
                           |> Map.tryFind text
                           |> Option.map (fun (instruction, consumes, produces, returnMove) ->
                               emit [ Fixed instruction ] >> apply line text (simple consumes produces) returnMove)
-                      fun () -> Map.tryFind text constants |> Option.orElse (Map.tryFind text variables) |> Option.map (fun value -> literalWord line text value)
+                      fun () ->
+                          Map.tryFind text constants
+                          |> Option.orElse (Map.tryFind text variables)
+                          |> Option.orElse (Map.tryFind text owned)
+                          |> Option.map (fun value -> literalWord line text value)
                       fun () ->
                           match findPort kind text with
                           | Some(Destination _) -> Some(emit [ operationIndex line text ((=) (PushDestination text)) ] >> apply line text (simple 0 1) 0)
@@ -717,12 +841,15 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                   control = []
                   labels = 0
                   exits = []
-                  calls = [] }
+                  calls = []
+                  direct = []
+                  receivesAt = None
+                  actorAt = None }
 
         match built.control with
         | (IfOpen(_, _, _, line) | ElseOpen(_, _, line)) :: _ -> refuse line $"an `if` in '{definition.name}' has no `then`"
         | (BeginOpen(_, _, line) | WhileOpen(_, _, _, _, _, line)) :: _ -> refuse line $"a `begin` in '{definition.name}' is not closed"
-        | WithOpen(_, line) :: _ -> refuse line $"a `with` in '{definition.name}' has no `send` or `spawn`"
+        | WithOpen(_, line) :: _ -> refuse line $"a `with` in '{definition.name}' has no `send`, `spawn` or `tell`"
         | [] -> ()
 
         let final =
@@ -776,7 +903,10 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
               produces = produces
               peak = built.peak
               returnPeak = built.returnPeak }
-          calls = List.rev built.calls |> List.distinct }
+          calls = List.rev built.calls |> List.distinct
+          direct = List.rev built.direct |> List.distinct
+          receivesAt = built.receivesAt
+          actorAt = built.actorAt }
 
     if not (Map.containsKey entryWord definitions) then
         raise (ForthError $"a program needs a word called '{entryWord}', where a core starts")
@@ -790,11 +920,48 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         let word = compiled 0 root
         spawnedDepths.Add(word.effect.consumes + word.effect.peak, word.effect.returnPeak)
 
+    let handlers = user.definitions |> List.filter (fun definition -> definition.handler)
+
+    for definition in handlers do
+        if definition.name = entryWord then
+            refuse definition.line $"'{entryWord}' is where a core's first thread starts; it cannot be a handler"
+
+        match definition.declared with
+        | Some(takes, 0) ->
+            let word = compiled definition.line definition.name
+            spawnedDepths.Add(takes + word.effect.peak, word.effect.returnPeak)
+        | Some(_, leaves) ->
+            refuse definition.line $"handler '{definition.name}' says it leaves %d{leaves} cells; a handler ends with an empty stack"
+        | None ->
+            refuse definition.line $"handler '{definition.name}' has no stack comment to say what cells a message for it carries"
+
+    // What one thread or one handler runs, from where it starts: the words
+    // it calls, and not those it starts elsewhere.
+    let runs (start: string) =
+        let rec reach (seen: string list) (name: string) =
+            if List.contains name seen then seen else compiledWords[name].direct |> List.fold reach (seen @ [ name ])
+
+        reach [] start
+
+    for start in entryWord :: roots @ List.ofSeq spawnedWords |> List.distinct do
+        for name in runs start do
+            match compiledWords[name].actorAt with
+            | Some(line, what) ->
+                refuse line $"`{what}` in '{name}' reaches for the running actor, and '{start}' runs '{name}' as a thread, which has none"
+            | None -> ()
+
+    for definition in handlers do
+        for name in runs definition.name do
+            match compiledWords[name].receivesAt with
+            | Some line ->
+                refuse line $"`receive` in '{name}', which handler '{definition.name}' runs: a handler runs to its end for one message and does not wait for another"
+            | None -> ()
+
     let order =
         let rec reach (seen: string list) (name: string) =
             if List.contains name seen then seen else compiledWords[name].calls |> List.fold reach (seen @ [ name ])
 
-        roots |> List.fold reach (reach [] entryWord)
+        handlers |> List.map (fun definition -> definition.name) |> List.fold reach (roots |> List.fold reach (reach [] entryWord))
 
     let sizeOf (word: Compiled) = word.emitted |> List.sumBy (function Label _ -> 0 | _ -> 1)
 
@@ -833,7 +1000,13 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
       words = [ for name in order -> name, starts[name] ]
       messageCells = longestMessage.Value
       recursive = recursive.Value
-      kernels = kernels }
+      kernels = kernels
+      handlers =
+        [ for definition in handlers ->
+              { word = definition.name
+                address = starts[definition.name]
+                cells = definition.declared |> Option.map fst |> Option.defaultValue 0 } ]
+      owned = [ for name, _ in user.owned -> name, int owned[name] ] }
 
 /// Compile `source` for `kind`.
 let compile (kind: ForthKind) (source: string) : ForthProgram = compileWith kind source []
