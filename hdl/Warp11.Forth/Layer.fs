@@ -120,6 +120,10 @@ type KindPorts(p: Ports, cellWidth: int, noted: ForthPort -> LayerPort list -> u
         noted (Destination portName) [ Bound address ]
         address
 
+    /// The cells every actor of this kind owns, `own@` and `own!` in a
+    /// program. The core keeps them itself, so nothing is on its boundary.
+    member _.ownCells (words: int) (word: NumberFormat) : unit = noted (OwnCells(words, word)) []
+
     /// Memory the parent connects, addressed by index.
     member _.window (portName: string) (words: int) (word: NumberFormat) (access: WindowAccess) : ForthWindow =
         let index = unsignedInt (indexWidthOf words)
@@ -179,8 +183,8 @@ let forthKindOf (kind: Warp11.Forth.Ports.ForthKind) (depths: StackDepths) : For
             | Window(portName, words, word, access) -> k.window portName words word access |> ignore
             | Runs(portName, words, word, most) -> k.runs portName words word most |> ignore
             | Destination portName -> k.destination portName |> ignore
-            | OwnCells _
-            | OwnWindow _ -> failwith $"core kind '{kind.name}' holds actors, which the core does not build yet")
+            | OwnCells(words, word) -> k.ownCells words word
+            | OwnWindow(portName, _, _, _) -> failwith $"core kind '{kind.name}': '{portName}' is memory an actor owns, which the core does not build yet")
 
 /// Where one of the layer's memories lives. Either is read in the cycle
 /// after it is addressed, so a program and the turn cannot tell.
@@ -190,8 +194,14 @@ type MemoryStorage =
 
 /// How a core and its layer are built. The application states it.
 type ForthBuild =
-    { /// Threads the layer can hold at once.
+    { /// Threads the layer can hold at once. A handler takes one while it
+      /// runs, so with actors this is how many can be at work together.
       slots: int
+      /// Actors the layer can hold, when its kind states the cells an actor
+      /// owns: a power of two. Zero for a kind that states none.
+      rows: int
+      /// The cells the actors own.
+      ownCells: MemoryStorage
       records: MemoryStorage
       dataStack: MemoryStorage
       returnStack: MemoryStorage
@@ -199,7 +209,8 @@ type ForthBuild =
       code: MemoryStorage
       /// The ring of runnable slots and the ring of free ones.
       ring: MemoryStorage
-      /// The mailboxes, their pointers and the slots' generation counts.
+      /// The mailboxes, their pointers and the slots' generation counts;
+      /// with actors, theirs as well, and each actor's handler.
       mailboxes: MemoryStorage
       /// Cells of messages that wait on the whole core, for all its
       /// threads together: the pool every mailbox is drawn from. A kind's
@@ -231,6 +242,8 @@ type ForthBuild =
     /// `slots` threads, every memory in block RAM, among sixteen nodes.
     static member allBlock(slots: int) : ForthBuild =
         { slots = slots
+          rows = 0
+          ownCells = InBlock
           records = InBlock
           dataStack = InBlock
           returnStack = InBlock
@@ -246,12 +259,13 @@ type ForthBuild =
           codeWords = 0
           slice = 256 }
 
-    /// How this build lays a thread's name in a cell of `cellWidth` bits.
+    /// How this build lays a name in a cell of `cellWidth` bits.
     member this.names(cellWidth: int) : NameLayout =
         { cellWidth = cellWidth
           generationBits = this.generationBits
           slotBits = bitsToHold this.slots
-          nodeBits = this.nodeBits }
+          nodeBits = this.nodeBits
+          rowBits = if this.rows > 0 then bitsToHold this.rows else 0 }
 
 /// A core's boundary: the kind's own ports, its messages, its address,
 /// and the two signs that something went wrong.
@@ -277,7 +291,75 @@ type ForthCore<'ports> =
       /// With the debug port: a cycle of this, while the core's freeze
       /// setting is on, stops its ring being popped until the host lets
       /// it go. A parent wires every core's `breaking` to every `freeze`.
-      freeze: Input option }
+      freeze: Input option
+      /// In a core that holds actors: how many of its rows hold one, from
+      /// the first row. A message to a row past them is undelivered.
+      actors: Input option }
+
+/// What a core that holds actors is given by its kind, its build and its
+/// program.
+type private ActorShape =
+    { rows: int
+      rowBits: int
+      /// Bits that say which of an actor's own cells.
+      ownBits: int
+      ownWord: NumberFormat
+      /// Where the handler an actor starts with is, and how many cells a
+      /// message for it carries.
+      defaultAddress: int
+      defaultCells: int }
+
+/// What a core's mailbox machine is told of its actors.
+type private ActorMail =
+    { /// The message waiting to be filed is for an actor, in this row.
+      recordActor: Expr
+      recordRow: Expr
+      /// The event the machine is on is about an actor's row, this one.
+      mailActor: Expr
+      mailRow: Expr
+      /// The next cell of a row's mailbox is asked for, to start a handler.
+      fetchAsks: Expr
+      /// The row's mailbox, the mark that a fault stopped its actor with
+      /// its generation count, and its handler, each read as the machine
+      /// looks.
+      pointers: Expr
+      generation: Expr
+      handler: Expr }
+
+/// What passes between a core's turn and what starts its handlers, each
+/// written ahead of the other.
+type private ActorWires =
+    { shape: ActorShape
+      /// The thread in the third stage runs a handler, for the actor in
+      /// this row whose generation count is this.
+      handling: Expr
+      row: Expr
+      generation: Expr
+      /// A cell of the message a handler is to be started for, offered to
+      /// the thread creator; `last` on the last.
+      offers: Expr
+      cell: Expr
+      last: Expr
+      /// The thread creator takes it.
+      taken: Expr
+      /// The message the thread creator is on is an actor's.
+      building: Expr
+      /// The actor a handler is being started for.
+      startRow: Expr
+      startGeneration: Expr
+      /// A handler has returned.
+      ended: Expr
+      /// The destination of the beat arriving is an actor whose message
+      /// names its handler.
+      named: Expr
+      state: Mem
+      pointers: Mem
+      handlers: Mem
+      generations: Mem
+      ready: Mem
+      /// How many cells each message filed for an actor has, kept at its
+      /// first cell's place in the pool.
+      lengths: Mem }
 
 let private memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) (wordBits: int) =
     match storage with
@@ -307,9 +389,34 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
     let dataBits = bitsToHold (kind.depths.data + 1)
     let returnBits = bitsToHold (kind.depths.returns + 1)
     let generationBits = build.generationBits
-    let recordWidth = addressWidth + cellWidth + dataBits + returnBits + 1 + generationBits
+    let baseWidth = addressWidth + cellWidth + dataBits + returnBits + 1 + generationBits
     let operations = externalOperations kind.kind
     let names = build.names cellWidth
+
+    let shape =
+        match kind.kind.ports |> List.tryPick (function OwnCells(words, word) -> Some(words, word) | _ -> None), program.defaultHandler with
+        | None, _ when build.rows <> 0 ->
+            failwith $"core kind '{name}' states no own cells, so its cores hold no actors, and the build states %d{build.rows} rows of them"
+        | None, _ -> None
+        | Some _, _ when build.rows < 2 || build.rows <> (1 <<< bitsToHold build.rows) ->
+            failwith $"core kind '{name}' holds actors and the build states %d{build.rows} rows; the ring of actors ready to run wraps by overflow, so the count is a power of two, two at least"
+        | Some _, _ when build.debug -> failwith $"core kind '{name}' holds actors, and a core with the debug port does not hold them yet"
+        | Some _, None -> failwith $"core kind '{name}' holds actors and the program marks no word `handler`: an actor would have nothing to run"
+        | Some(words, word), Some handler ->
+            Some
+                { rows = build.rows
+                  rowBits = bitsToHold build.rows
+                  ownBits = indexWidthOf words
+                  ownWord = word
+                  defaultAddress = handler.address
+                  defaultCells = handler.cells }
+
+    // With actors a slot's record says above the rest which actor, if any,
+    // it runs a handler for: a bit, the row, the row's generation count.
+    let recordWidth =
+        match shape with
+        | Some actors -> baseWidth + 1 + actors.rowBits + generationBits
+        | None -> baseWidth
 
     if build.mailPool < kind.depths.mailbox then
         failwith $"core kind '{name}': a thread may hold %d{kind.depths.mailbox} cells of messages and the core's pool is %d{build.mailPool}"
@@ -372,7 +479,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
               reports = if build.reports > 0 then Some(p.inPort "reports" cellWidth) else None
               debug = if build.debug then Some(messagePorts p "debug" cellWidth build.nodeBits) else None
               breaking = if build.debug then Some(p.outPort "breaking" 1) else None
-              freeze = if build.debug then Some(p.inPort "freeze" 1) else None })
+              freeze = if build.debug then Some(p.inPort "freeze" 1) else None
+              actors = shape |> Option.map (fun actors -> p.inPort "actors" (bitsToHold (actors.rows + 1))) })
         (fun io ->
             let pack (pc: Expr) (top: Expr) (dataPointer: Expr) (returnPointer: Expr) (awaiting: Expr) (generation: Expr) =
                 cat generation (cat awaiting (cat returnPointer (cat dataPointer (cat top pc))))
@@ -385,7 +493,9 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let freeRing = memoryOf build.ring "free_ring" slotBits slotBits
             let poolBits = bitsToHold build.mailPool
             let poolCountBits = bitsToHold (build.mailPool + 1)
-            let mailbox = memoryOf build.mailboxes "mailbox" poolBits (cellWidth + 1)
+            // A cell of the pool, the mark of its message's last above it;
+            // with actors, above that whether the message names its handler.
+            let mailbox = memoryOf build.mailboxes "mailbox" poolBits (cellWidth + 1 + (if shape.IsSome then 1 else 0))
             let mailLinks = memoryOf build.mailboxes "mail_links" poolBits poolBits
             let mailFree = memoryOf build.mailboxes "mail_free" poolBits poolBits
             let pointersWidth = 2 * poolBits + poolCountBits + 1
@@ -399,6 +509,29 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 | false, InBlock -> blockRom "code" instructionWidth words
                 | false, InLutMemory -> distributedRom "code" instructionWidth words
 
+            let acting =
+                shape
+                |> Option.map (fun actors ->
+                    { shape = actors
+                      handling = wireBit "handling"
+                      row = wire "actor_row" actors.rowBits
+                      generation = wire "actor_generation" generationBits
+                      offers = wireBit "start_offers"
+                      cell = wire "start_cell" cellWidth
+                      last = wireBit "start_last"
+                      taken = wireBit "start_taken"
+                      building = regBit "build_for_actor_held"
+                      startRow = reg "start_row" actors.rowBits
+                      startGeneration = reg "start_generation" generationBits
+                      ended = wireBit "handler_ends"
+                      named = wireBit "accept_named"
+                      state = memoryOf build.ownCells "actor_state" (actors.rowBits + actors.ownBits) actors.ownWord.totalWidth
+                      pointers = memoryOf build.mailboxes "actor_pointers" actors.rowBits pointersWidth
+                      handlers = memoryOf build.mailboxes "actor_handlers" actors.rowBits (addressWidth + dataBits + 1)
+                      generations = memoryOf build.mailboxes "actor_generations" actors.rowBits (generationBits + 1)
+                      ready = memoryOf build.ring "actor_ready" actors.rowBits actors.rowBits
+                      lengths = memoryOf build.mailboxes "actor_message_cells" poolBits poolCountBits })
+
             let wakeValid = wireBit "wake_valid"
             let wakeSlot = wire "wake_slot" slotBits
             let wakeAnswer = wire "wake_answer" answerWidth
@@ -409,6 +542,17 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let debugWants = wireBit "debug_wants"
             let starts = wireBit "starts"
             let ends = wireBit "ends"
+
+            // A thread's end, which a handler's is not: the slot's generation
+            // count stays as it is, and nobody is told.
+            let threadEnds =
+                match acting with
+                | None -> ends
+                | Some actors ->
+                    let only = wireBit "thread_ends"
+                    (ends &&& bnot actors.handling) ==> only
+                    only
+
             let slot3 = reg "slot_3" slotBits
 
             // Free slots: those never used, counted, and those threads have
@@ -489,7 +633,14 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let toSlot = wire "accept_slot" slotBits
             slice (generationBits + slotBits - 1) generationBits beatDestination ==> toSlot
             let toCreator = wireBit "accept_creator"
-            slice (generationBits + slotBits) (generationBits + slotBits) beatDestination ==> toCreator
+            let creatorAt = generationBits + names.numberBits
+
+            match acting with
+            | None -> slice creatorAt creatorAt beatDestination ==> toCreator
+            | Some actors ->
+                let toActor = slice (creatorAt + 1) (creatorAt + 1) beatDestination
+                (slice creatorAt creatorAt beatDestination &&& bnot toActor) ==> toCreator
+                (toActor &&& slice (cellWidth - build.nodeBits - 1) (cellWidth - build.nodeBits - 1) beatDestination) ==> actors.named
             let toNode = wire "accept_node" build.nodeBits
             slice (cellWidth - 1) (cellWidth - build.nodeBits) beatDestination ==> toNode
             let elsewhere = wireBit "accept_elsewhere"
@@ -534,8 +685,34 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let buildWants = wireBit "build_wants"
 
-            (buildWanted &&& eq buildWait 0UL &&& (buildActive ||| (freeThere &&& mailIdle)) &&& (bnot beatLast ||| reportsRoomy))
-            ==> buildWants
+            // What the thread creator is given: a beat of a message to this
+            // core or, in a core that holds actors, a cell of the message a
+            // handler is to be started for. A message to the core goes
+            // first, and a message begun is finished.
+            let buildCell, buildLast, buildOfActor =
+                match acting with
+                | None ->
+                    (buildWanted &&& eq buildWait 0UL &&& (buildActive ||| (freeThere &&& mailIdle)) &&& (bnot beatLast ||| reportsRoomy))
+                    ==> buildWants
+
+                    beatCell, beatLast, None
+                | Some actors ->
+                    let ofActor = wireBit "build_for_actor"
+                    mux buildActive actors.building (actors.offers &&& bnot buildWanted) ==> ofActor
+                    let cell = wire "build_cell" cellWidth
+                    mux ofActor actors.cell beatCell ==> cell
+                    let last = wireBit "build_last"
+                    mux ofActor actors.last beatLast ==> last
+
+                    (mux ofActor actors.offers buildWanted
+                     &&& eq buildWait 0UL
+                     &&& (buildActive ||| (freeThere &&& mailIdle))
+                     &&& (ofActor ||| bnot beatLast ||| reportsRoomy))
+                    ==> buildWants
+
+                    (buildTake &&& ofActor) ==> actors.taken
+                    If buildTake (fun () -> ofActor ==> actors.building)
+                    cell, last, Some ofActor
 
             (buildWants &&& bnot wakeValid &&& canTake) ==> buildTake
 
@@ -549,7 +726,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   bnot (eq buildWait 0UL), (fun () -> (buildWait - 1UL) ==> buildWait) ]
 
             If buildTake (fun () ->
-                bnot beatLast ==> buildActive
+                bnot buildLast ==> buildActive
                 buildInto ==> buildSlot)
 
             (buildFirst &&& freeNextValid) ==> freeUsed
@@ -818,8 +995,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 slot1 ==> slot2
                 buildTake ==> building2
                 buildFirst ==> first2
-                beatLast ==> last2
-                beatCell ==> cell2
+                buildLast ==> last2
+                buildCell ==> cell2
                 debugTake ==> debugging2
                 (debugTake &&& eq debugKind 3UL) ==> debugRead2
                 wakeValid ==> woke2)
@@ -836,7 +1013,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let dataPointerOf (source: Expr) = field source (addressWidth + cellWidth) dataBits
             let returnPointerOf (source: Expr) = field source (addressWidth + cellWidth + dataBits) returnBits
             let awaitingOf (source: Expr) = field source (addressWidth + cellWidth + dataBits + returnBits) 1
-            let generationOf (source: Expr) = field source (recordWidth - generationBits) generationBits
+            let generationOf (source: Expr) = field source (baseWidth - generationBits) generationBits
 
             let valid3 = regBit "valid_3"
             let building3 = regBit "building_3"
@@ -894,6 +1071,14 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let generation = wire "generation" generationBits
             generationOf held ==> generation
 
+            // Which actor the thread's slot runs a handler for: from its
+            // record, and while it is being made from what makes it.
+            acting
+            |> Option.iter (fun actors ->
+                mux building3 actors.building (field held baseWidth 1) ==> actors.handling
+                field held (baseWidth + 1) actors.shape.rowBits ==> actors.row
+                field held (baseWidth + 1 + actors.shape.rowBits) generationBits ==> actors.generation)
+
             let flag position = slice position position instruction
             let group = slice 14 13 instruction
             let isLiteral = flag 15
@@ -936,6 +1121,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                       match operation with
                       | PutField _
                       | SendTo
+                      | TellTo
                       | SendCell _ -> yield index
                       | _ -> () ]
 
@@ -957,7 +1143,22 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let isBound = wireBit "is_destination"
             bound |> List.fold (fun any (is, _) -> any ||| is) (lit 0UL 1) ==> isBound
             let isImmediate = wireBit "is_immediate"
-            (isOwnName ||| isOwnCore ||| isEnd ||| isBound) ==> isImmediate
+
+            // With actors: writing one of the running actor's own cells and
+            // replacing its handler, each done within the turn.
+            let within =
+                acting
+                |> Option.map (fun _ ->
+                    let writes = wireBit "is_own_write"
+                    named (indexOf (WriteWord ownCells)) ==> writes
+                    let becomes = wireBit "is_become"
+                    named (indexOf Become) ==> becomes
+                    writes, becomes)
+
+            (match within with
+             | None -> isOwnName ||| isOwnCore ||| isEnd ||| isBound
+             | Some(writes, becomes) -> isOwnName ||| isOwnCore ||| isEnd ||| isBound ||| writes ||| becomes)
+            ==> isImmediate
             let sendSpills = wireBit "send_spills"
 
             let isPut = wireBit "is_put"
@@ -975,7 +1176,10 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let leavesThread = wireBit "leaves_thread"
             let endWaits = wireBit "end_waits"
-            (would &&& leavesThread &&& reportsFull) ==> endWaits
+            (match acting with
+             | None -> would &&& leavesThread &&& reportsFull
+             | Some actors -> would &&& leavesThread &&& reportsFull &&& bnot actors.handling)
+            ==> endWaits
             (would &&& bnot endWaits) ==> runs
             let acceptDrops = wireBit "accept_dropped"
             let droppedFor = wire "accept_dropped_for" cellWidth
@@ -998,10 +1202,10 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                     let depth = uint64 build.reports
                     let held = reg "reports_held" (bitsToHold (build.reports + 1))
                     let event = wireBit "report_event"
-                    (reportStarted ||| ends ||| reportFaulted) ==> event
+                    (reportStarted ||| threadEnds ||| reportFaulted) ==> event
                     let code = wire "report_code" cellWidth
 
-                    mux reportStarted (lit 1UL cellWidth) (mux ends (lit 2UL cellWidth) (mux reportFaulted (lit 3UL cellWidth) (lit 4UL cellWidth)))
+                    mux reportStarted (lit 1UL cellWidth) (mux threadEnds (lit 2UL cellWidth) (mux reportFaulted (lit 3UL cellWidth) (lit 4UL cellWidth)))
                     ==> code
 
                     let about = wire "report_about" cellWidth
@@ -1062,11 +1266,50 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let noAnswer = lit 0UL answerWidth
             let asAnswer (cells: Expr) = cat (lit 0UL (answerWidth - width cells)) cells
 
+            // With actors a name has two bits above its number, the upper
+            // one for an actor's, and a handler's own name is its actor's.
+            let numbered (kind: uint64) (number: Expr) (count: Expr) =
+                messageAddress cellWidth node (cat (lit kind 2) (cat (pad names.numberBits number) count))
+
             // Each port hands back: its park, whether it is ready to wake
             // its thread, the wire that says it may, the thread, the
             // answer, and (a stream out) whether a put may go ahead.
             let devices =
-                [ for port, pins in reached do
+                [ // With actors: one of the running actor's own cells, read.
+                  // The thread parks while the memory answers and is woken
+                  // with the cell, one read at a time; a write is done
+                  // within the turn.
+                  match acting, within with
+                  | Some actors, Some(writes, _) ->
+                      let ownBits = actors.shape.ownBits
+                      let word = actors.shape.ownWord
+                      let busy = regBit "own_busy"
+                      let asker = reg "own_asker" slotBits
+                      let parks = wireBit "own_parks"
+                      (asks &&& named (indexOf (Exchange(ownCells, 1))) &&& bnot busy) ==> parks
+                      let landed = wireBit "own_landed"
+                      let place = wire "own_place" (actors.shape.rowBits + ownBits)
+                      cat actors.row (slice (ownBits - 1) 0 top) ==> place
+                      let placeHeld = reg "own_place_held" (actors.shape.rowBits + ownBits)
+                      let readAt = wire "own_read_at" (actors.shape.rowBits + ownBits)
+                      mux parks place placeHeld ==> readAt
+                      let read = readOf build.ownCells actors.state "own_read" word.totalWidth readAt
+                      let result = wire "own_result" cellWidth
+                      widened (if word.signed then asSInt read else read) ==> result
+
+                      ifElse
+                          [ parks,
+                            (fun () ->
+                                1UL ==> busy
+                                slot3 ==> asker
+                                place ==> placeHeld)
+                            landed, (fun () -> 0UL ==> busy) ]
+
+                      memWrite actors.state place (if word.totalWidth = cellWidth then next else slice (word.totalWidth - 1) 0 next) (completes &&& isExternal &&& writes)
+                      yield parks, busy, landed, asker, asAnswer result, None
+                  | _ -> ()
+
+                  for port, pins in reached do
                       for pin in pins do
                           let portName = portName port
 
@@ -1255,12 +1498,21 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let moves = wireBit "send_moves"
                   (leaving &&& outReady) ==> moves
 
+                  // With actors `tell` begins a message as `send` does, its
+                  // destination marked as naming its handler.
+                  let begins, toward =
+                      match acting with
+                      | None -> named (indexOf SendTo), top
+                      | Some _ ->
+                          let tells = named (indexOf TellTo)
+                          named (indexOf SendTo) ||| tells, mux tells (top ||| lit (namedBit names) cellWidth) top
+
                   ifElse
-                      [ completes &&& isExternal &&& named (indexOf SendTo),
+                      [ completes &&& isExternal &&& begins,
                         (fun () ->
                             1UL ==> claimed
                             slot3 ==> claimant
-                            top ==> destination
+                            toward ==> destination
                             0UL ==> count)
                         adds &&& bnot sendSpills,
                         (fun () ->
@@ -1306,7 +1558,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   | _ -> ()
 
                   let landed = wireBit "send_landed"
-                  yield lit 0UL 1, lit 0UL 1, landed, claimant, noAnswer, Some((named (indexOf SendTo) &&& bnot claimed) ||| (isCell &&& mine))
+                  yield lit 0UL 1, lit 0UL 1, landed, claimant, noAnswer, Some((begins &&& bnot claimed) ||| (isCell &&& mine))
 
                   // Receiving. A core's mailboxes are chains of cells in one
                   // pool. A cell that arrives for a thread is written to a
@@ -1373,7 +1625,13 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   (landTakes &&& bnot landsFirst) ==> landLinks
                   (landTakes &&& bnot freshLeft) ==> pops
                   If (landTakes &&& freshLeft) (fun () -> (poolFresh + 1UL) ==> poolFresh)
-                  memWrite mailbox taken (cat beatLast beatCell) landTakes
+                  memWrite
+                      mailbox
+                      taken
+                      (match acting with
+                       | None -> cat beatLast beatCell
+                       | Some actors -> cat actors.named (cat beatLast beatCell))
+                      landTakes
 
                   If landTakes (fun () ->
                       taken ==> landTail
@@ -1413,16 +1671,88 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let aliveBit = wireBit "accept_alive"
                   slice generationBits generationBits alive ==> aliveBit
                   let known = wireBit "accept_known"
-                  (aliveBit &&& eq aliveGeneration recordGeneration) ==> known
+
+                  // With actors: a row's mailbox, its marks and its handler
+                  // are read where a slot's mailbox is, for the row of the
+                  // message to be filed or the row a handler is started for.
+                  let rows =
+                      acting
+                      |> Option.map (fun actors ->
+                          let rowBits = actors.shape.rowBits
+                          let recordRow = wire "file_row" rowBits
+                          slice (generationBits + rowBits - 1) generationBits recordFor ==> recordRow
+                          let recordActor = wireBit "file_actor"
+                          slice (creatorAt + 1) (creatorAt + 1) recordFor ==> recordActor
+                          let mailRow = reg "mail_row" rowBits
+                          let fetchAsks = wireBit "fetch_asks"
+                          let rowAt = wire "actor_at" rowBits
+                          mux mailLooks mailRow (mux fetchAsks actors.startRow recordRow) ==> rowAt
+
+                          { recordActor = recordActor
+                            recordRow = recordRow
+                            mailActor = regBit "mail_actor"
+                            mailRow = mailRow
+                            fetchAsks = fetchAsks
+                            pointers = readOf build.mailboxes actors.pointers "actor_pointers_read" pointersWidth rowAt
+                            generation = readOf build.mailboxes actors.generations "actor_generation_read" (generationBits + 1) rowAt
+                            handler = readOf build.mailboxes actors.handlers "actor_handler_read" (addressWidth + dataBits + 1) rowAt })
+
+                  match rows, io.actors with
+                  | Some rows, Some held ->
+                      // An actor is there when its row is one of those that
+                      // hold one, no fault has stopped it, and the name's
+                      // generation count is the row's. A thread's name has
+                      // nothing above its slot.
+                      let number = slice (generationBits + names.numberBits - 1) generationBits recordFor
+                      let compared = 1 + max names.numberBits (width held)
+                      let there = wireBit "accept_actor_there"
+
+                      (bnot (slice generationBits generationBits rows.generation)
+                       &&& eq (slice (generationBits - 1) 0 rows.generation) recordGeneration
+                       &&& lt (pad compared number) (pad compared held))
+                      ==> there
+
+                      let thread = wireBit "accept_thread_there"
+
+                      (if names.numberBits > slotBits then
+                           aliveBit &&& eq aliveGeneration recordGeneration &&& eq (slice (generationBits + names.numberBits - 1) (generationBits + slotBits) recordFor) 0UL
+                       else
+                           aliveBit &&& eq aliveGeneration recordGeneration)
+                      ==> thread
+
+                      mux rows.recordActor there thread ==> known
+                  | _ -> (aliveBit &&& eq aliveGeneration recordGeneration) ==> known
 
                   // The mailbox machine's events: a slot made new, a thread
                   // asking, a message to file.
                   (receiveAsks &&& mailIdle &&& bnot resetting) ==> parks
                   let filing = wireBit "mail_files"
-                  (unfiled.valid &&& mailIdle &&& bnot resetting &&& bnot receiveAsks &&& bnot mailStalled) ==> filing
+
+                  // With actors: the next cell of a row's mailbox is fetched
+                  // for the handler being started, ahead of filing.
+                  let fetches =
+                      match rows with
+                      | None ->
+                          (unfiled.valid &&& mailIdle &&& bnot resetting &&& bnot receiveAsks &&& bnot mailStalled) ==> filing
+                          None
+                      | Some rows ->
+                          let fetches = wireBit "mail_fetches"
+                          (rows.fetchAsks &&& mailIdle &&& bnot resetting &&& bnot receiveAsks) ==> fetches
+                          (unfiled.valid &&& mailIdle &&& bnot resetting &&& bnot receiveAsks &&& bnot mailStalled &&& bnot rows.fetchAsks) ==> filing
+                          Some fetches
+
                   let pointersAt = wire "mail_pointers_at" slotBits
                   mux mailLooks mailSlot (mux resetting buildInto (mux parks slot3 recordSlot)) ==> pointersAt
                   let pointers = readOf build.mailboxes mailPointers "mail_pointers_read" pointersWidth pointersAt
+
+                  let pointers =
+                      match rows with
+                      | None -> pointers
+                      | Some rows ->
+                          let now = wire "mail_pointers_now" pointersWidth
+                          mux rows.mailActor rows.pointers pointers ==> now
+                          now
+
                   let mailHead = wire "mail_head" poolBits
                   slice (poolBits - 1) 0 pointers ==> mailHead
                   let mailTail = wire "mail_tail" poolBits
@@ -1436,13 +1766,23 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let after = wire "mail_count_after" (poolCountBits + 1)
                   (pad (poolCountBits + 1) mailCount + pad (poolCountBits + 1) recordCount) ==> after
                   let fits = wireBit "mail_fits"
-                  (bnot holds ||| bnot (lt (lit (uint64 kind.depths.mailbox) (poolCountBits + 1)) after)) ==> fits
+
+                  // An actor's mailbox has no limit of its own.
+                  (match rows with
+                   | None -> bnot holds ||| bnot (lt (lit (uint64 kind.depths.mailbox) (poolCountBits + 1)) after)
+                   | Some rows -> rows.mailActor ||| bnot holds ||| bnot (lt (lit (uint64 kind.depths.mailbox) (poolCountBits + 1)) after))
+                  ==> fits
 
                   let isReceiveKind = eq mailKind 0UL
                   let isFileKind = eq mailKind 1UL
                   let isResetKind = eq mailKind 2UL
+                  let isFetchKind = eq mailKind 3UL
                   let gives = wireBit "mail_gives"
-                  (mailLooks &&& isReceiveKind &&& holds) ==> gives
+
+                  (match rows with
+                   | None -> mailLooks &&& isReceiveKind &&& holds
+                   | Some _ -> mailLooks &&& (isReceiveKind ||| isFetchKind) &&& holds)
+                  ==> gives
                   let waits = wireBit "mail_waits"
                   (mailLooks &&& isReceiveKind &&& bnot holds) ==> waits
                   let resets = wireBit "mail_resets"
@@ -1451,17 +1791,47 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   (mailLooks &&& isFileKind &&& bnot known) ==> dropsDead
                   let refuses = wireBit "mail_refuses"
                   (mailLooks &&& isFileKind &&& known &&& bnot fits) ==> refuses
+                  // For an actor the bit above its mailbox's count says it
+                  // is busy: a handler runs for it, or it is in the ring of
+                  // those ready to run. Nothing is handed straight to an
+                  // actor: a message for one always joins its mailbox.
+                  let waiting, idle =
+                      match rows with
+                      | None -> mailWaiting, None
+                      | Some rows -> mailWaiting &&& bnot rows.mailActor, Some(rows.mailActor &&& bnot mailWaiting)
+
                   // A message for a thread that is waiting: its first cell
                   // is handed straight over and given back, and the rest
                   // are the thread's mailbox.
                   let hands = wireBit "mail_hands"
-                  (mailLooks &&& isFileKind &&& known &&& mailWaiting) ==> hands
+                  (mailLooks &&& isFileKind &&& known &&& waiting) ==> hands
                   // A link is written a cycle: a cell landing goes first,
-                  // and a message joining a chain waits its turn.
+                  // and a message joining a chain waits its turn. With
+                  // actors, so does one that would put its actor in the ring
+                  // of those ready to run in the cycle a handler's end does.
                   let joinWaits = wireBit "mail_join_waits"
-                  (mailLooks &&& isFileKind &&& known &&& bnot mailWaiting &&& fits &&& holds &&& landLinks) ==> joinWaits
+
+                  (match idle, acting with
+                   | Some idle, Some actors ->
+                       mailLooks &&& isFileKind &&& known &&& bnot waiting &&& fits &&& ((holds &&& landLinks) ||| (idle &&& actors.ended))
+                   | _ -> mailLooks &&& isFileKind &&& known &&& bnot waiting &&& fits &&& holds &&& landLinks)
+                  ==> joinWaits
+
                   let joins = wireBit "mail_joins"
-                  (mailLooks &&& isFileKind &&& known &&& bnot mailWaiting &&& fits &&& bnot joinWaits) ==> joins
+                  (mailLooks &&& isFileKind &&& known &&& bnot waiting &&& fits &&& bnot joinWaits) ==> joins
+
+                  // A message that joins the mailbox of an actor that is not
+                  // busy makes it ready; a row looked at for a cell and
+                  // found empty is busy no longer.
+                  let readies, rowEmpty =
+                      match idle with
+                      | Some idle ->
+                          let readies = wireBit "mail_readies"
+                          (joins &&& idle) ==> readies
+                          let rowEmpty = wireBit "fetch_empty"
+                          (mailLooks &&& isFetchKind &&& bnot holds) ==> rowEmpty
+                          Some readies, Some rowEmpty
+                      | None -> None, None
                   let frees = wireBit "mail_frees"
                   eq mailState 2UL ==> frees
                   (joins ||| dropsDead ||| hands) ==> unfiled.ready
@@ -1491,7 +1861,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let linkAt = wire "mail_link_at" poolBits
                   mux mailReclaiming reclaimAt firstAt ==> linkAt
                   let link = readOf build.mailboxes mailLinks "mail_link_read" poolBits linkAt
-                  let stored = readOf build.mailboxes mailbox "mail_stored" (cellWidth + 1) firstAt
+                  let stored = readOf build.mailboxes mailbox "mail_stored" (cellWidth + 1 + (if acting.IsSome then 1 else 0)) firstAt
 
                   ifElse
                       [ dropsDead,
@@ -1529,55 +1899,234 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                                       joins
                                       (cat none (cat (slice (poolCountBits - 1) 0 after) (cat recordTail (mux holds mailHead recordHead))))
                                       (cat (mux waits one mailWaiting) (cat mailCount (cat mailTail mailHead)))))))
-                      (frees ||| (mailLooks &&& bnot gives))
+                      (match rows with
+                       | None -> frees ||| (mailLooks &&& bnot gives)
+                       | Some rows -> (frees ||| (mailLooks &&& bnot gives)) &&& bnot rows.mailActor)
+
+                  // An actor's mailbox: busy stays up while a cell is taken
+                  // and when a message joins, and comes down when the row is
+                  // looked at for a cell and has none.
+                  match rows, acting, rowEmpty with
+                  | Some rows, Some actors, Some rowEmpty ->
+                      memWrite
+                          actors.pointers
+                          rows.mailRow
+                          (mux
+                              frees
+                              (cat one (cat (heldCount - 1UL) (cat heldTail link)))
+                              (mux
+                                  joins
+                                  (cat one (cat (slice (poolCountBits - 1) 0 after) (cat recordTail (mux holds mailHead recordHead))))
+                                  (cat (mux rowEmpty none mailWaiting) (cat mailCount (cat mailTail mailHead)))))
+                          ((frees ||| (mailLooks &&& bnot gives)) &&& rows.mailActor)
+                  | _ -> ()
 
                   If mailLooks (fun () ->
                       mailHead ==> heldHead
                       mailTail ==> heldTail
                       mailCount ==> heldCount)
 
+                  let aboutAThread () = rows |> Option.iter (fun rows -> 0UL ==> rows.mailActor)
+
+                  let storedCell =
+                      match acting with
+                      | None -> stored
+                      | Some _ -> slice cellWidth 0 stored
+
                   ifElse
-                      [ resetting,
-                        (fun () ->
-                            1UL ==> mailState
-                            2UL ==> mailKind
-                            buildInto ==> mailSlot)
-                        parks,
-                        (fun () ->
-                            1UL ==> mailState
-                            0UL ==> mailKind
-                            slot3 ==> mailSlot
-                            0UL ==> mailStalled)
-                        filing,
-                        (fun () ->
-                            1UL ==> mailState
-                            1UL ==> mailKind
-                            recordSlot ==> mailSlot)
-                        mailStalled &&& mailIdle &&& unfiled.valid &&& bnot known, (fun () -> 0UL ==> mailStalled)
-                        gives, (fun () -> 2UL ==> mailState)
-                        hands,
-                        (fun () ->
-                            stored ==> mailCell
-                            3UL ==> mailState)
-                        mailLooks,
-                        (fun () ->
-                            If (bnot joinWaits) (fun () -> 0UL ==> mailState)
-                            If refuses (fun () -> 1UL ==> mailStalled))
-                        eq mailState 2UL,
-                        (fun () ->
-                            stored ==> mailCell
-                            3UL ==> mailState)
-                        landed, (fun () -> 0UL ==> mailState) ]
+                      [ yield
+                            resetting,
+                            (fun () ->
+                                1UL ==> mailState
+                                2UL ==> mailKind
+                                buildInto ==> mailSlot
+                                aboutAThread ())
+                        yield
+                            parks,
+                            (fun () ->
+                                1UL ==> mailState
+                                0UL ==> mailKind
+                                slot3 ==> mailSlot
+                                0UL ==> mailStalled
+                                aboutAThread ())
+                        match rows, acting, fetches with
+                        | Some rows, Some actors, Some fetches ->
+                            yield
+                                fetches,
+                                (fun () ->
+                                    1UL ==> mailState
+                                    3UL ==> mailKind
+                                    actors.startRow ==> rows.mailRow
+                                    lit 1UL 1 ==> rows.mailActor)
+                        | _ -> ()
+                        yield
+                            filing,
+                            (fun () ->
+                                1UL ==> mailState
+                                1UL ==> mailKind
+                                recordSlot ==> mailSlot
+
+                                rows
+                                |> Option.iter (fun rows ->
+                                    rows.recordRow ==> rows.mailRow
+                                    rows.recordActor ==> rows.mailActor))
+                        yield mailStalled &&& mailIdle &&& unfiled.valid &&& bnot known, (fun () -> 0UL ==> mailStalled)
+                        yield gives, (fun () -> 2UL ==> mailState)
+                        yield
+                            hands,
+                            (fun () ->
+                                storedCell ==> mailCell
+                                3UL ==> mailState)
+                        yield
+                            mailLooks,
+                            (fun () ->
+                                If (bnot joinWaits) (fun () -> 0UL ==> mailState)
+                                If refuses (fun () -> 1UL ==> mailStalled))
+                        // A cell fetched for a handler goes to what starts
+                        // it, and the machine is free.
+                        if rows.IsSome then
+                            yield eq mailState 2UL &&& isFetchKind, (fun () -> 0UL ==> mailState)
+                        yield
+                            eq mailState 2UL,
+                            (fun () ->
+                                storedCell ==> mailCell
+                                3UL ==> mailState)
+                        yield landed, (fun () -> 0UL ==> mailState) ]
+
+                  // With actors: handlers are started here. The rows ready
+                  // to run wait in a ring. One at a time is taken from it and
+                  // the first message of its mailbox handed to the thread
+                  // creator a cell at a time, each fetched as a thread's
+                  // `receive` fetches one: the handler's address first, the
+                  // message's first cell when it names its handler and the
+                  // row's own when it does not. A plain message whose cells
+                  // are not as many as the row's handler takes is thrown
+                  // away a cell at a time and shown as undelivered. A row
+                  // found with no message is busy no longer.
+                  let unfit =
+                      match rows, acting, fetches, readies, rowEmpty with
+                      | Some rows, Some actors, Some fetches, Some readies, Some rowEmpty ->
+                          let rowBits = actors.shape.rowBits
+                          let readyHead = reg "ready_head" rowBits
+                          let readyTail = reg "ready_tail" rowBits
+                          let readyCount = reg "ready_count" (bitsToHold (actors.shape.rows + 1))
+                          let readyRead = readOf build.ring actors.ready "ready_read" rowBits readyHead
+                          let readyPush = wireBit "ready_push"
+                          (actors.ended ||| readies) ==> readyPush
+                          memWrite actors.ready readyTail (mux actors.ended actors.row rows.mailRow) readyPush
+                          If readyPush (fun () -> (readyTail + 1UL) ==> readyTail)
+                          let startState = reg "start_state" 3
+                          let readyPops = wireBit "ready_pops"
+                          eq startState 1UL ==> readyPops
+                          If readyPops (fun () -> (readyHead + 1UL) ==> readyHead)
+
+                          ifElse
+                              [ readyPush &&& bnot readyPops, (fun () -> (readyCount + 1UL) ==> readyCount)
+                                readyPops &&& bnot readyPush, (fun () -> (readyCount - 1UL) ==> readyCount) ]
+
+                          let heading = regBit "start_heading"
+                          let discarding = regBit "start_discarding"
+                          let cell = reg "start_held_cell" cellWidth
+                          let last = regBit "start_held_last"
+                          let named = regBit "start_named"
+                          let address = reg "start_address" addressWidth
+                          let takes = reg "start_takes" dataBits
+                          let lands = wireBit "fetch_lands"
+                          (eq mailState 2UL &&& isFetchKind) ==> lands
+                          eq startState 2UL ==> rows.fetchAsks
+                          eq startState 4UL ==> actors.offers
+                          // A plain message's cells follow the address of the
+                          // row's handler; one that names its handler has the
+                          // address as its own first cell.
+                          let leads = wireBit "start_leads"
+                          (heading &&& bnot named) ==> leads
+                          mux leads (pad cellWidth address) cell ==> actors.cell
+                          (bnot leads &&& last) ==> actors.last
+
+                          // How many cells a message has is written beside its
+                          // first cell as it joins its actor's mailbox, and
+                          // read with that cell.
+                          memWrite actors.lengths recordHead recordCount (joins &&& rows.mailActor)
+                          let length = readOf build.mailboxes actors.lengths "actor_message_cells_read" poolCountBits firstAt
+                          let storedLast = slice cellWidth cellWidth stored
+                          let storedNamed = slice (cellWidth + 1) (cellWidth + 1) stored
+                          let compared = max poolCountBits dataBits
+                          let drops = wireBit "start_drops"
+                          (lands &&& heading &&& bnot discarding &&& bnot storedNamed &&& bnot (eq (pad compared length) (pad compared takes))) ==> drops
+                          let throws = wireBit "start_throws"
+                          (drops ||| (lands &&& discarding)) ==> throws
+
+                          ifElse
+                              [ eq startState 0UL &&& bnot (eq readyCount 0UL) &&& eq buildWait 0UL, (fun () -> 1UL ==> startState)
+                                readyPops,
+                                (fun () ->
+                                    readyRead ==> actors.startRow
+                                    1UL ==> heading
+                                    2UL ==> startState)
+                                fetches, (fun () -> 3UL ==> startState)
+                                rowEmpty, (fun () -> 0UL ==> startState)
+                                // A cell thrown away: the next is fetched,
+                                // and after the message's last the row is
+                                // looked at afresh.
+                                throws,
+                                (fun () ->
+                                    bnot storedLast ==> discarding
+                                    2UL ==> startState)
+                                lands,
+                                (fun () ->
+                                    slice (cellWidth - 1) 0 stored ==> cell
+                                    storedLast ==> last
+                                    If heading (fun () -> storedNamed ==> named)
+                                    4UL ==> startState)
+                                actors.taken &&& leads, (fun () -> 0UL ==> heading)
+                                actors.taken,
+                                (fun () ->
+                                    0UL ==> heading
+                                    mux last (lit 0UL 3) (lit 2UL 3) ==> startState) ]
+
+                          // The row's handler and generation count are read as
+                          // its mailbox is first looked at.
+                          let becameAt = addressWidth + dataBits
+
+                          If (mailLooks &&& isFetchKind &&& heading) (fun () ->
+                              mux
+                                  (slice becameAt becameAt rows.handler)
+                                  (slice (addressWidth - 1) 0 rows.handler)
+                                  (lit (uint64 actors.shape.defaultAddress) addressWidth)
+                              ==> address
+
+                              mux
+                                  (slice becameAt becameAt rows.handler)
+                                  (slice (becameAt - 1) addressWidth rows.handler)
+                                  (lit (uint64 actors.shape.defaultCells) dataBits)
+                              ==> takes
+
+                              slice (generationBits - 1) 0 rows.generation ==> actors.startGeneration)
+
+                          Some(drops, numbered 2UL actors.startRow actors.startGeneration)
+                      | _ -> None
 
                   // A beat is dropped when it is for another node, and a
                   // message when the thread it is for is not there.
                   let dropsElsewhere = wireBit "accept_drops_elsewhere"
                   (beatValid &&& elsewhere) ==> dropsElsewhere
                   let drops = wireBit "accept_drops"
-                  (dropsElsewhere ||| dropsDead) ==> drops
+
+                  (match unfit with
+                   | None -> dropsElsewhere ||| dropsDead
+                   | Some(unfits, _) -> dropsElsewhere ||| dropsDead ||| unfits)
+                  ==> drops
+
                   drops ==> acceptDrops
-                  mux dropsDead recordFor beatDestination ==> droppedFor
-                  (dropsElsewhere ||| buildTake ||| landTakes) ==> acceptTake
+
+                  (match unfit with
+                   | None -> mux dropsDead recordFor beatDestination
+                   | Some(unfits, about) -> mux unfits about (mux dropsDead recordFor beatDestination))
+                  ==> droppedFor
+                  (match buildOfActor with
+                   | None -> dropsElsewhere ||| buildTake ||| landTakes
+                   | Some ofActor -> dropsElsewhere ||| (buildTake &&& bnot ofActor) ||| landTakes)
+                  ==> acceptTake
 
                   let undelivered = regBit "undelivered_held"
                   If drops (fun () -> 1UL ==> undelivered)
@@ -1633,9 +2182,18 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 messageAddress cellWidth node (cat (lit (if creator then 1UL else 0UL) 1) (cat slot count))
 
             let ownName = wire "own_name" cellWidth
-            nameOf false slot3 generation ==> ownName
+
+            (match acting with
+             | None -> nameOf false slot3 generation
+             | Some actors -> mux actors.handling (numbered 2UL actors.row actors.generation) (numbered 0UL slot3 generation))
+            ==> ownName
+
             let ownCore = wire "own_core" cellWidth
-            nameOf true (lit 0UL slotBits) (lit 0UL generationBits) ==> ownCore
+
+            (match acting with
+             | None -> nameOf true (lit 0UL slotBits) (lit 0UL generationBits)
+             | Some _ -> numbered 1UL (lit 0UL names.numberBits) (lit 0UL generationBits))
+            ==> ownCore
             ownCore ==> io.address
             ownName ==> reportName
             ownName ==> debugName
@@ -1738,7 +2296,10 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let fault = regBit "fault_held"
             If (overruns ||| (pushes &&& bnot stacks) ||| sendSpills) (fun () -> 1UL ==> fault)
             overruns ==> reportFaulted
-            ((starts ||| stacks) &&& last3) ==> reportStarted
+            (match acting with
+             | None -> (starts ||| stacks) &&& last3
+             | Some actors -> (starts ||| stacks) &&& last3 &&& bnot actors.handling)
+            ==> reportStarted
             fault ==> io.fault
 
             let following = wire "following" addressWidth
@@ -1794,7 +2355,17 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             mux stays (cat slot3 dataPointerNext) (cat slot2 (mux debugRead2 debugIndex (dataPointerOf recordRead))) ==> nextAt
             mux stays (cat slot3 returnPointerNext) (cat slot2 (mux debugRead2 debugReturnIndex (returnPointerOf recordRead))) ==> returnTopAt
             mux stays (slice (fetchBits - 1) 0 nextPc) (slice (fetchBits - 1) 0 recordRead) ==> fetch
-            let advanced = pack nextPc newTop dataPointerNext returnPointerNext (zero 1) generation
+            // With actors, the part of a record that says which actor its
+            // slot runs a handler for: as it is, and as a start makes it.
+            let kept, started =
+                match acting with
+                | None -> id, id
+                | Some actors ->
+                    let above = field held baseWidth (recordWidth - baseWidth)
+                    let made = mux actors.building (cat actors.startGeneration (cat actors.startRow (lit 1UL 1))) (lit 0UL (recordWidth - baseWidth))
+                    (fun (record: Expr) -> cat above record), (fun (record: Expr) -> cat made record)
+
+            let advanced = kept (pack nextPc newTop dataPointerNext returnPointerNext (zero 1) generation)
             mux stays advanced recordRead ==> held
 
             let builtPc = wire "build_address" addressWidth
@@ -1805,26 +2376,54 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 slot3
                 (mux
                     resumed
-                    (pack (mux (eq debugKind 2UL) debugAddress pc) top dataPointer returnPointer (zero 1) generation)
+                    (kept (pack (mux (eq debugKind 2UL) debugAddress pc) top dataPointer returnPointer (zero 1) generation))
                  <| mux
                     starts
-                    (pack builtPc (zero cellWidth) (zero dataBits) (zero returnBits) (zero 1) generation)
+                    (started (pack builtPc (zero cellWidth) (zero dataBits) (zero returnBits) (zero 1) generation))
                     (mux
                         stacks
-                        (pack pc cell3 pushedPointer returnPointer (zero 1) generation)
+                        (kept (pack pc cell3 pushedPointer returnPointer (zero 1) generation))
                         (mux
                             completes
-                            (pack nextPc newTop dataPointerNext returnPointerNext (zero 1) (mux ends (generation + 1UL) generation))
-                            (pack pc top dataPointer returnPointer (lit 1UL 1) generation))))
+                            (kept (pack nextPc newTop dataPointerNext returnPointerNext (zero 1) (mux threadEnds (generation + 1UL) generation)))
+                            (kept (pack pc top dataPointer returnPointer (lit 1UL 1) generation)))))
                 (resumed ||| starts ||| stacks ||| completes ||| parks)
 
             // A thread a fault stops is no longer there to be sent to: its
             // slot is kept, for whoever looks into the fault, and marked.
+            // A slot that runs a handler holds no thread to be sent to, and
+            // its generation count is not moved on when the handler returns.
             memWrite
                 generations
                 slot3
-                (mux ends (cat (lit 0UL 1) (generation + 1UL)) (mux overruns (cat (lit 0UL 1) generation) (cat (lit 1UL 1) generation)))
+                (mux
+                    threadEnds
+                    (cat (lit 0UL 1) (generation + 1UL))
+                    (mux
+                        (match acting with
+                         | None -> overruns
+                         | Some actors -> overruns ||| actors.handling)
+                        (cat (lit 0UL 1) generation)
+                        (cat (lit 1UL 1) generation)))
                 (starts ||| ends ||| overruns)
+
+            // With actors: a handler's end puts its actor in the ring of
+            // those ready to run, where it is found to have another message
+            // or none; an actor whose handler a fault stops is marked, and
+            // messages for it are undelivered from then; `become` writes the
+            // row's handler.
+            match acting, within with
+            | Some actors, Some(_, becomes) ->
+                (ends &&& actors.handling) ==> actors.ended
+                memWrite actors.generations actors.row (cat (lit 1UL 1) actors.generation) (overruns &&& actors.handling)
+                memWrite
+                    actors.handlers
+                    actors.row
+                    (cat (lit 1UL 1) (cat (slice (dataBits - 1) 0 next) (slice (addressWidth - 1) 0 top)))
+                    (completes &&& isExternal &&& becomes)
+                let startsHandler = wireBit "starts_handler"
+                (starts &&& actors.building) ==> startsHandler
+            | _ -> ()
 
             (rejoined ||| (starts &&& last3) ||| (stacks &&& last3) ||| (completes &&& bnot ends &&& bnot stays) ||| retries) ==> push
             slot3 ==> pushed)

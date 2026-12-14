@@ -120,6 +120,7 @@
   <a class="card" href="threads.html"><b>Threads and scheduling</b><span>Names, the run queue, slices, creating and ending a thread, the placing unit, reports.</span></a>
   <a class="card" href="sending.html"><b>Sending</b><span>From <code>with … send</code> to beats on the grid.</span></a>
   <a class="card" href="mail.html"><b>Receiving and mailboxes</b><span>Landing cells in the pool, filing messages, <code>receive</code>, limits and drops.</span></a>
+  <a class="card" href="actors.html"><b>Actors</b><span>Rows with cells of their own, the ring of those ready to run, starting a handler on a free slot.</span></a>
   <a class="card" href="network.html"><b>The message network</b><span>Messages as beats, node numbers, the grid's routers, leaf groups, and what each costs.</span></a>
   <a class="card" href="lanes.html"><b>Lanes and the farm</b><span>The ring lane, the Mandelbrot lap, a lane as a node, groups of lanes.</span></a>
   <a class="card" href="memory.html"><b>Memories and registers</b><span>Every memory with its size and whether it is LUT memory, block RAM or registers.</span></a>
@@ -168,6 +169,7 @@
 <tr><td>The lanes on a clock of their own, the cores at 100 MHz</td><td>On silicon on 2026-12-13, as a setting of the shape; the board's shape stays on one clock. Lanes at 166.66 MHz: 0.371 s. Lanes at 249.997 MHz with the deepest lane: 25,022,538 to 25,038,854 core cycles, 0.250 s against 0.617 s on one clock, lanes working 98.3 to 98.4%, picture bit-exact. The 250 MHz build met its clock with 0.045 ns to spare. See <a href="lanes.html#own-clock">the lanes page</a>.</td></tr>
 <tr><td>A leaf group's free leaf found a cycle ahead, and its merge in two steps</td><td>In the message library since 2026-12-13, for one clock and two. 476 checks hold; the simulator's pictures are bit-exact. See <a href="network.html#leaves">the network page</a>.</td></tr>
 <tr><td>Choosing among actors by how busy they are</td><td>Decided 2026-12-12: not on a message's path. Sharing work out is the application's. A monitor that is told how the cores are doing and repoints destinations may come later; nothing of it is designed.</td></tr>
+<tr><td>Actors: a row of cells with a mailbox, whose handler borrows a thread slot for one message</td><td>Decided on 2026-12-13. In the compiler, the software twin and the core since 2026-12-14, checked in the simulator (621 checks); not on a board. A core without actors emits the Verilog it did before. Synthesised for the KV260's part, 32 rows of actors add 188 LUTs, 149 flip-flops and 3 block RAM tiles to a core of 8 slots and leave its slowest path where it was. Not built: a message to every actor of a core, memory an actor owns that the parent serves, and making or ending an actor while a design runs. See <a href="actors.html">Actors</a> and <a href="instructions.html#actors">Instructions</a>; the plan is <code>notes/ACTORS.md</code>.</td></tr>
 <tr><td>Possible later</td><td>Records smaller than a beat packed with byte strobes; arrays in Forth and a store from one; several memory ports, each for a part of the picture. None is built.</td></tr>
 <tr><td>Debug port and REPL</td><td>On silicon on the iCEBreaker and the KV260 in their own builds. The Mandelbrot build has no debug port.</td></tr>
 </table>
@@ -175,5 +177,5 @@
 
 <h2 id="keeping">Keeping these pages true</h2>
 <p>The pages live in <code>docs/forth-architecture/</code>. A change to the source that alters what a page says changes that page in the same piece of work. Sequence diagrams, bit layouts and flows are written as a few lines of text inside the page and drawn by <code>docs.js</code>, so changing one is an edit to text. Measured numbers carry the date and the build they came from; a number that has not been measured again since the design changed says so.</p>
-<p class="stamp">Describes the source as of 2026-12-13.</p>
+<p class="stamp">Describes the source as of 2026-12-14.</p>
 </main>

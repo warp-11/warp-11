@@ -102,7 +102,7 @@ own total
 own last
 
 : add ( a b -- ) + dup last own!  total own@ + total own! ;
-handler
+handler default
 
 : pass ( a b -- ) with over over self tell add 2drop ;
 handler
@@ -157,6 +157,9 @@ let private refusals =
       "a handler with no stack comment", actors, ": h drop ; handler : main ;", "stack comment"
       "a handler that leaves a cell", actors, ": h ( a -- a ) ; handler : main ;", "empty stack"
       "the entry word as a handler", actors, ": main ( -- ) ; handler", "cannot be a handler"
+      "several handlers and none marked `default`", actors, ": a ( -- ) ; handler : b ( -- ) ; handler : main ;", "marks none"
+      "two handlers marked `default`", actors, ": a ( -- ) ; handler default : b ( -- ) ; handler default : main ;", "both marked"
+      "`default` with no `handler` before it", actors, ": a ( -- ) ; default : main ;", "follows the `handler`"
       "`tell` of a word that is not a handler", actors, ": w ( a -- ) drop ; : main with 1 self tell w ;", "not marked"
       "`tell` with the wrong number of cells", actors, ": h ( a b -- ) 2drop ; handler : main with 1 self tell h ;", "says it takes"
       "`tell` in a kind whose cores hold no actors", plain, ": h ( -- ) ; handler : main with self tell h ;", "states no own cells"
@@ -216,33 +219,36 @@ let private depthsHold (case: Case) () =
     else
         None
 
-let private checks () =
-    [ yield check "every instruction encodes to 16 bits and decodes to itself" encodingRoundTrips
+/// Every check whose name has `only` in it, run; each whether it held.
+let private checks (only: string) =
+    let check (name: string) (run: unit -> string option) = if name.Contains only then [ check name run ] else []
+
+    [ yield! check "every instruction encodes to 16 bits and decodes to itself" encodingRoundTrips
 
       for label, kind, source, phrase in refusals do
-          yield check $"refused: {label}" (refuses kind source phrase)
+          yield! check $"refused: {label}" (refuses kind source phrase)
 
-      yield check "handlers on the twin: own cells, a named message, a plain one, `become`" handlersOnTheTwin
+      yield! check "handlers on the twin: own cells, a named message, a plain one, `become`" handlersOnTheTwin
 
       for case in cases do
-          yield check $"{case.label}: the twin computes it" (twinComputes case Prompt)
-          yield check $"{case.label}: the twin computes it through stalls" (twinComputes case (Stalling 3))
-          yield check $"{case.label}: derived stack depths are the depths reached" (depthsHold case)
+          yield! check $"{case.label}: the twin computes it" (twinComputes case Prompt)
+          yield! check $"{case.label}: the twin computes it through stalls" (twinComputes case (Stalling 3))
+          yield! check $"{case.label}: derived stack depths are the depths reached" (depthsHold case)
 
       for label, run in LayerChecks.checks do
-          yield check label run
+          yield! check label run
 
       for label, run in Benchmarks.recursionChecks do
-          yield check label run
+          yield! check label run
 
       for label, run in Mandelbrot.checks do
-          yield check label run
+          yield! check label run
 
       for label, run in Minority.checks do
-          yield check label run
+          yield! check label run
 
       for label, run in KernelChecks.checks do
-          yield check label run ]
+          yield! check label run ]
 
 let private report () =
     for case in cases do
@@ -567,9 +573,16 @@ let main argv =
         printfn "Warp 11 Forth: the message network under load"
         Load.report ()
         0
+    | [ "checks"; only ] ->
+        printfn $"Warp 11 Forth: the living checks named '{only}'"
+        let results = checks only
+        let failed = results |> List.filter not |> List.length
+        printfn ""
+        printfn $"%d{results.Length - failed} of %d{results.Length} checks hold"
+        if failed = 0 then 0 else 1
     | _ ->
         printfn "Warp 11 Forth: the living checks"
-        let results = checks ()
+        let results = checks ""
         printfn ""
         report ()
         LayerChecks.report ()

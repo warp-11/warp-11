@@ -12,7 +12,7 @@
 <main data-page="mail">
 <h1>Receiving and mailboxes</h1>
 <p class="lead">A message that reaches a core is written into a pool of cells a beat a cycle, then joined to its thread's mailbox by one link. A thread takes its mail a cell at a time with <code>receive</code>, and each cell costs it about six cycles.</p>
-<p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code>, the intake at lines 438 to 496 and the mailboxes at lines 1300 to 1583. Numbers are for the board build (<code>boardBuild</code> in <code>Benchmarks.fs</code>, the Mandelbrot kind in <code>Mandelbrot.fs</code>): cells of 32 bits, 32 thread slots, a pool of 256 cells, a limit of 7 cells a thread, 2 unfiled records.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code>, the intake at lines 585 to 651 and the mailboxes at lines 1550 to 2086. A core that holds actors keeps their mailboxes in the same pool and files and fetches their messages with the same machine; what differs is on the <a href="actors.html">Actors</a> page, and this page describes a core without them. Numbers are for the board build (<code>boardBuild</code> in <code>Benchmarks.fs</code>, the Mandelbrot kind in <code>Mandelbrot.fs</code>): cells of 32 bits, 32 thread slots, a pool of 256 cells, a limit of 7 cells a thread, 2 unfiled records.</p>
 
 <h2 id="path">The path in</h2>
 <p>Every message for a core comes through one stream, a message at a time. Three sources are merged onto it by <code>inbox</code> (a <code>messageMerge</code>, each source taking its turn, a message held whole): the network, the messages this core's own threads send to this core, and, in a build with the debug port, the port's thread starts.</p>
@@ -332,7 +332,7 @@ mail_fits        = the mailbox is empty, or mail_count_after is 7 or fewer</pre>
 <div class="note open"><p><b><code>receive</code> is the costly step.</b> Landing and filing are a cycle or two a message; taking a cell out is six, because every cell is a park, three cycles of the mailbox machine and a wake through all three stages of the turn. A message of two cells pays it twice.</p></div>
 <div class="note open"><p><b>One full thread stops filing for the whole core.</b> A refused message stays at the head of <code>unfiled</code> and <code>mail_stalled</code> holds every message behind it, whichever thread it is for, until some thread asks <code>receive</code>. With two records in the queue the core then stops taking beats from the grid, and a message that makes a thread on that core is among what it stops taking. So a thread that is sent messages while it is not receiving can stop its whole core. The Mandelbrot example met it twice in the simulator on 2026-12-12, each time as a run that never finished, and is written around it: its asker takes a ready after every spawn, and its lane groups queue the rows that wait so that the asker's <code>send</code> never has to (<a href="program.html#program">a run, end to end</a>).</p></div>
 
-<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

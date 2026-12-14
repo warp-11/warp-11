@@ -88,7 +88,7 @@
 <p>An ordinary Forth word is one compute instruction: an operation with the three flags and the two moves that give it its stack effect. For example <code>drop</code> is <code>TakeNext</code> with a data move of one fewer, and a word's exit is <code>KeepTop</code> with the returns bit and a return move of one fewer. There is no multiply or divide: an operation of that size is a socket the parent serves, reached by an external instruction.</p>
 
 <h2 id="external">External operations</h2>
-<p>What a core can reach beyond its stacks is its kind's ports, and each port becomes one or more numbered external operations. The numbering is the same list for the compiler, the software twin and the hardware (<code>externalOperations</code>): the kind's ports in the order they are declared, then eight that every kind has.</p>
+<p>What a core can reach beyond its stacks is its kind's ports, and each port becomes one or more numbered external operations. The numbering is the same list for the compiler, the software twin and the hardware (<code>externalOperations</code>): the kind's ports in the order they are declared, then eight that every kind has, then two more for a kind whose cores hold actors.</p>
 <div class="scroll"><table>
 <tr><th>From</th><th>Operations, in order</th></tr>
 <tr><td>A stream in of <i>f</i> fields</td><td><code>TakeField</code> for each field, 0 to <i>f</i> &minus; 1. The first waits for a beat; the last takes it.</td></tr>
@@ -97,7 +97,10 @@
 <tr><td>A window</td><td><code>Exchange</code> with one operand if it can be read, then <code>WriteWord</code> if it can be written.</td></tr>
 <tr><td>A memory that takes runs of up to <i>m</i> words</td><td>The same as a stream out of <i>m</i> + 2 fields: <code>PutField</code> for the count and for each word, fields 1 to <i>m</i> + 1, then <code>Offer</code>, whose own top is the place.</td></tr>
 <tr><td>A destination</td><td><code>PushDestination</code>.</td></tr>
-<tr><td>Every kind, last</td><td><code>OwnName</code>, <code>OwnCore</code>, <code>SendTo</code>, <code>SendCell</code> (more to come), <code>SendCell</code> (whole), <code>Receive</code>, <code>EndThread</code>, <code>Break</code>.</td></tr>
+<tr><td>An actor's own cells (<code>OwnCells</code>)</td><td><code>Exchange</code> with one operand, then <code>WriteWord</code>, both on the port called <code>own</code>.</td></tr>
+<tr><td>Memory each actor owns (<code>OwnWindow</code>)</td><td>As a window: <code>Exchange</code> if it can be read, then <code>WriteWord</code> if it can be written.</td></tr>
+<tr><td>Every kind, after its ports</td><td><code>OwnName</code>, <code>OwnCore</code>, <code>SendTo</code>, <code>SendCell</code> (more to come), <code>SendCell</code> (whole), <code>Receive</code>, <code>EndThread</code>, <code>Break</code>.</td></tr>
+<tr><td>A kind that states own cells, last</td><td><code>TellTo</code>, <code>Become</code>. A kind without own cells has neither, so its list and its core are as they were.</td></tr>
 </table></div>
 
 <h3 id="shapes">The shape of each</h3>
@@ -116,6 +119,8 @@
 <tr><td><code>Receive</code></td><td>yes</td><td>+1</td><td>Parks until a cell is given. Runs again for each cell of the message.</td></tr>
 <tr><td><code>EndThread</code></td><td>no</td><td>0</td><td>No, unless there is no room for the report of the end.</td></tr>
 <tr><td><code>Break</code></td><td>no</td><td>0</td><td>Parks until the debug port resumes the thread.</td></tr>
+<tr><td><code>TellTo</code></td><td>no</td><td>&minus;1</td><td>As <code>SendTo</code>. Not in the core yet.</td></tr>
+<tr><td><code>Become</code></td><td>no</td><td>&minus;1</td><td>Not in the core yet. The compiler follows it with a drop for the second cell.</td></tr>
 </table></div>
 
 <h3 id="mandelbrot">The Mandelbrot kind's list</h3>
@@ -163,7 +168,23 @@
 
 <p>The cells of a message are popped last first, and the message being made is emptied from the cell written last, so the cells leave in source order. The registers that hold the message, and what happens when two threads send at once, are on <a href="sending.html">Sending</a>. What a core does with a message that starts a thread is on <a href="threads.html">Threads and scheduling</a>.</p>
 
-<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+<h2 id="actors">Actors: the words</h2>
+<p>Decided on 2026-12-13: an actor is a row of cells with a mailbox, and a message for it borrows a free thread slot to run a handler to its end. The compiler, the software twin and, since 2026-12-14, the core have the words below. What the core does with them is on the <a href="actors.html">Actors</a> page. The plan is <code>notes/ACTORS.md</code>.</p>
+<div class="scroll"><table>
+<tr><th>Source</th><th>What it is</th><th>What it compiles to</th></tr>
+<tr><td><code>own score</code>, <code>5 own scores</code></td><td>Outside a definition: one cell, or a run of cells, that every actor of the kind owns. The name pushes the cell's place among an actor's cells.</td><td>A literal where the name is used. The compiler refuses more cells than the kind's <code>OwnCells</code> states.</td></tr>
+<tr><td><code>score own@</code>, <code>score own!</code></td><td>Read and write a cell of the running actor.</td><td><code>Exchange</code> on <code>own</code>; <code>WriteWord</code> on <code>own</code>, then a drop.</td></tr>
+<tr><td><code>says@</code>, where <code>says</code> is memory each actor owns</td><td>Read a place among the running actor's words. Which actor is the core's to say. The compiler and the twin have it; the core refuses a kind with such memory, by name.</td><td><code>Exchange</code> on that port.</td></tr>
+<tr><td><code>: turn ( a b -- ) &hellip; ; handler</code></td><td>Marks the word before it as one an actor runs for a message. It must say what it takes and leave nothing. It is laid in the program whether or not anything in it names it.</td><td>Nothing. The program lists it with its address and the cells it takes (<code>handlers</code>).</td></tr>
+<tr><td><code>: turn ( a b -- ) &hellip; ; handler default</code></td><td>Marks the handler an actor runs for a plain message until it becomes another. A program with one handler need not say it. A program with several must mark one, and only one.</td><td>Nothing. The program names it (<code>defaultHandler</code>), and a core that holds actors is built with its address.</td></tr>
+<tr><td><code>with a b actor tell turn</code></td><td>A message that names its handler.</td><td><code>TellTo</code>; a <code>SendCell</code> (more to come) for each cell; the literal of the word's address; <code>SendCell</code> (whole). The message leaves as [actor, marked; address of turn; a; b].</td></tr>
+<tr><td><code>with a actor send</code></td><td>A plain message: the actor runs its default handler.</td><td>As any <code>send</code>.</td></tr>
+<tr><td><code>become turn</code></td><td>The running actor's default handler from now on.</td><td>The literal of the cells <code>turn</code> takes; the literal of its address; <code>Become</code>; a drop.</td></tr>
+</table></div>
+<p>The compiler refuses: <code>tell</code> or <code>become</code> of a word not marked <code>handler</code>; a <code>tell</code> whose cells are not the count the handler's comment states; <code>spawn</code> of a handler; <code>receive</code> in any word a handler calls; and an own cell, memory an actor owns, or <code>become</code> in any word that <code>main</code> or a spawned word calls, since a thread has no actor.</p>
+<p>On the twin a handler is a thread started at the word with the message's cells on its stack (<code>startAt</code>), ended when the word returns. <code>TellTo</code> marks the destination with a bit whoever starts the thread states, and <code>Become</code> leaves the address and the count for whoever runs the twin to keep. In the core <code>TellTo</code> sets the bit under the node, <code>Become</code> writes the row's handler and the count within the turn, a write of an own cell is done within the turn, and a read of one parks the thread.</p>
+
+<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

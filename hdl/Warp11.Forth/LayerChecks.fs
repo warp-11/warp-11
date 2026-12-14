@@ -169,6 +169,7 @@ let private overrunStops (build: ForthBuild) () : string option =
           recursive = false
           kernels = []
           handlers = []
+          defaultHandler = None
           owned = [] }
 
     let quiet () = Outside(kind.kind, [], [ for name in [ "multiply"; "sample"; "report" ] -> name, (fun (_: uint64 list) -> 0UL) ])
@@ -1484,6 +1485,431 @@ let private lutMemory (slots: int) =
         ring = InLutMemory
         mailboxes = InLutMemory }
 
+/// What the actor checks reach: four cells an actor owns, a stream of
+/// single cells and a stream of pairs.
+let private actorsKind =
+    { name = "ForthActorsLayer"
+      cellWidth = 16
+      ports =
+        [ OwnCells(4, unsignedInt 16)
+          StreamOut("answer", [ "cell", unsignedInt 16 ])
+          StreamOut("echo", [ "first", unsignedInt 16; "second", unsignedInt 16 ]) ] }
+
+/// Eight rows of actors, on four slots, on two, and on more slots than
+/// rows.
+let private actorBuilds =
+    [ "eight rows on four slots, every memory in block", { ForthBuild.allBlock 4 with rows = 8 }
+      "eight rows on four slots, every memory in LUTs", { lutMemory 4 with rows = 8; ownCells = InLutMemory }
+      "eight rows on two slots, blocks with the rings in LUTs", { ForthBuild.allBlock 2 with rows = 8; ring = InLutMemory }
+      "eight rows on sixteen slots, every memory in block", { ForthBuild.allBlock 16 with rows = 8 } ]
+
+let private actorNamed (build: ForthBuild) (row: int) = actorCell (build.names 16) { node = benchNode; row = row; generation = 0 }
+
+let private actorRun (build: ForthBuild) (program: ForthProgram) (starts: int list) (manner: Manner) (outside: Outside) (reached: unit -> bool) =
+    runLayer build (forthKindOf actorsKind depths) program starts outside manner 400000 (settled reached)
+
+/// The second cells of the pairs an actor echoed, in the order it did.
+let private echoedBy (outside: Outside) (name: uint64) =
+    outside.Delivered "echo" |> List.filter (fun pair -> pair[0] = name) |> List.map (fun pair -> pair[1])
+
+let private talliesSource =
+    """
+own total
+
+: add ( n -- )
+  total own@ + dup total own!
+  self swap echo out ;
+handler
+
+: main ( -- ) ;
+"""
+
+/// Forty messages, five for each of eight actors and theirs mixed
+/// together.
+let private sendTallies (outside: Outside) (build: ForthBuild) =
+    for step in 1UL .. 5UL do
+        for row in 0 .. 7 do
+            outside.Send(actorNamed build row, [ step * uint64 (row + 1) ])
+
+/// Whether each actor said its own messages' running sum, in the order
+/// they were sent.
+let private talliesWrong (outside: Outside) (build: ForthBuild) =
+    [ 0 .. 7 ]
+    |> List.tryPick (fun row ->
+        let wanted = [ for sum in [ 1UL; 3UL; 6UL; 10UL; 15UL ] -> sum * uint64 (row + 1) ]
+        let got = echoedBy outside (actorNamed build row)
+        if got = wanted then None else Some $"the actor in row %d{row} said %A{got}; its running totals are %A{wanted}")
+
+/// Each actor adds what it is sent to a cell of its own and says the
+/// total. The totals an actor says are its own messages' running sum in
+/// the order sent, which they are only if its messages are taken in
+/// order, one handler at a time, and no other actor's cell is touched.
+let private tallies (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(actorsKind, [], [])
+    sendTallies outside build
+    let run = actorRun build (compile actorsKind talliesSource) [] manner outside (fun () -> (outside.Delivered "echo").Length >= 40)
+
+    verdict
+        run
+        [ talliesWrong outside build
+          if run.handled <> 40 then Some $"%d{run.handled} handlers ran to their end; forty messages were sent" else None
+          if run.alive <> 0 then Some $"%d{run.alive} slots are still held" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private mixesSource =
+    """
+own total
+
+: add ( n -- )
+  total own@ + dup total own!
+  self swap echo out ;
+handler
+
+: worker ( a b -- ) + answer out ;
+
+: main ( -- )
+  0 begin dup 20 < while
+    with dup dup this-core spawn worker
+    1+
+  repeat drop ;
+"""
+
+/// Twenty threads are spawned while forty messages arrive for the
+/// actors: threads and handlers are made through the same slots, a
+/// message at a time, and neither loses one.
+let private mixes (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(actorsKind, [], [])
+    sendTallies outside build
+
+    let run =
+        actorRun build (compile actorsKind mixesSource) [ 0 ] manner outside (fun () ->
+            (outside.Delivered "echo").Length >= 40 && (outside.Delivered "answer").Length >= 20)
+
+    let answered = outside.Delivered "answer" |> List.map List.head |> List.sort
+
+    verdict
+        run
+        [ talliesWrong outside build
+          if answered <> [ for index in 0UL .. 19UL -> 2UL * index ] then Some $"the threads answered %A{answered}" else None
+          if run.handled <> 40 then Some $"%d{run.handled} handlers ran to their end; forty messages were sent" else None
+          if run.ended <> 21 then Some $"%d{run.ended} threads ended; 21 ran" else None
+          if run.alive <> 0 then Some $"%d{run.alive} slots are still held" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private becomesSource =
+    """
+own total
+
+: add ( n -- ) total own@ + total own! ;
+handler default
+
+: twice ( n -- ) 2* total own@ + total own! ;
+handler
+
+: say ( -- ) self total own@ echo out ;
+handler
+
+: switch ( -- ) become twice ;
+handler
+
+: main ( -- ) ;
+"""
+
+/// A message that names its handler, the marked destination and the
+/// word's address ahead of its cells.
+let private telling (build: ForthBuild) (program: ForthProgram) (row: int) (word: string) (cells: uint64 list) =
+    let handler = program.handlers |> List.find (fun handler -> handler.word = word)
+    actorNamed build row ||| namedBit (build.names 16), uint64 handler.address :: cells
+
+/// Plain messages run the handler an actor starts with; a message that
+/// names its handler runs that one whatever the actor's own is; and an
+/// actor that becomes another handler runs it for the plain messages
+/// after, while its neighbour goes on as it was.
+let private becomes (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(actorsKind, [], [])
+    let program = compile actorsKind becomesSource
+    let plain (row: int) (cell: uint64) = outside.Send(actorNamed build row, [ cell ])
+    let tell (row: int) (word: string) (cells: uint64 list) = outside.Send(telling build program row word cells)
+    plain 3 5UL
+    plain 4 5UL
+    tell 3 "say" []
+    tell 3 "switch" []
+    plain 3 5UL
+    tell 3 "add" [ 1UL ]
+    tell 3 "say" []
+    plain 4 5UL
+    tell 4 "say" []
+    let run = actorRun build program [] manner outside (fun () -> (outside.Delivered "echo").Length >= 3)
+    let third = echoedBy outside (actorNamed build 3)
+    let fourth = echoedBy outside (actorNamed build 4)
+
+    verdict
+        run
+        [ if third <> [ 5UL; 16UL ] then Some $"the actor that became `twice` said %A{third}; it holds 5, then 5 + 2 * 5 + 1" else None
+          if fourth <> [ 10UL ] then Some $"its neighbour said %A{fourth}; it holds 5 + 5" else None
+          if run.handled <> 9 then Some $"%d{run.handled} handlers ran to their end; nine messages were sent" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private fitsSource =
+    """
+own total
+
+: add ( n -- ) total own@ + total own! ;
+handler default
+
+: pair ( a b -- ) + total own@ + total own! ;
+handler
+
+: say ( -- ) self total own@ echo out ;
+handler
+
+: widen ( -- ) become pair ;
+handler
+
+: main ( -- ) ;
+"""
+
+/// A plain message whose cells are not as many as its actor's handler
+/// takes is dropped and shown, its cells given back, and the messages
+/// after it run; once the actor has become a handler that takes two
+/// cells, it is the message of one that is dropped.
+let private misfits (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(actorsKind, [], [])
+    let program = compile actorsKind fitsSource
+    let plain (cells: uint64 list) = outside.Send(actorNamed build 3, cells)
+    let tell (word: string) = outside.Send(telling build program 3 word [])
+    plain [ 5UL ]
+    plain [ 1UL; 2UL ]
+    plain [ 1UL; 2UL; 3UL ]
+    plain [ 6UL ]
+    tell "say"
+    tell "widen"
+    plain [ 7UL ]
+    plain [ 1UL; 2UL ]
+    tell "say"
+    let run = actorRun build program [] manner outside (fun () -> (outside.Delivered "echo").Length >= 2)
+    let said = echoedBy outside (actorNamed build 3)
+
+    verdict
+        run
+        [ if said <> [ 11UL; 14UL ] then Some $"the actor said %A{said}; it holds 5 + 6, then 3 more" else None
+          if not run.undelivered then Some "undelivered is not up" else None
+          if run.handled <> 6 then Some $"%d{run.handled} handlers ran; six of the nine messages fit" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the dropped messages were not given back" else None ]
+
+/// A message to a row that holds no actor and one to a name whose
+/// generation count is not the row's are dropped and shown, their cells
+/// given back, and the actor in that row still answers.
+let private notThere (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(actorsKind, [], [])
+    outside.Hold 6
+    let program = compile actorsKind becomesSource
+    outside.Send(actorNamed build 7, [ 1UL ])
+    outside.Send(actorCell (build.names 16) { node = benchNode; row = 2; generation = 1 }, [ 1UL ])
+    outside.Send(actorNamed build 2, [ 4UL ])
+    outside.Send(telling build program 2 "say" [])
+    let run = actorRun build program [] manner outside (fun () -> (outside.Delivered "echo").Length >= 1)
+    let said = echoedBy outside (actorNamed build 2)
+
+    verdict
+        run
+        [ if not run.undelivered then Some "undelivered is not up" else None
+          if said <> [ 4UL ] then Some $"the actor said %A{said}; only the message to its own name reached it" else None
+          if run.handled <> 2 then Some $"%d{run.handled} handlers ran; two messages were for an actor that is there" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the dropped messages were not given back" else None ]
+
+let private relaysSource =
+    """
+: reply ( to n -- ) 1+ swap >r with dup r> send drop ;
+handler default
+
+: relay ( to n via -- ) >r 10 + with 2dup r> send 2drop ;
+handler
+
+: main ( -- )
+  receive >r receive >r
+  with self 5 r> r> tell relay
+  receive answer out ;
+"""
+
+/// A thread tells one actor, which sends on to a second, which answers
+/// the thread: a thread and actors on one core, by name.
+let private relays (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(actorsKind, [], [])
+    let main = nameCell (build.names 16) { node = benchNode; creator = false; slot = 0; generation = 0 }
+    outside.Send(main, [ actorNamed build 6 ])
+    outside.Send(main, [ actorNamed build 1 ])
+    let run = actorRun build (compile actorsKind relaysSource) [ 0 ] manner outside (fun () -> (outside.Delivered "answer").Length >= 1)
+    let answered = outside.Delivered "answer"
+
+    verdict
+        run
+        [ if answered <> [ [ 16UL ] ] then Some $"the thread was answered %A{answered}; five, ten added by the first actor and one by the second" else None
+          if run.handled <> 2 then Some $"%d{run.handled} handlers ran to their end; two actors were sent to" else None
+          if run.alive <> 0 then Some $"%d{run.alive} slots are still held" else None
+          if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None
+          if run.undelivered then Some "undelivered is up" else None ]
+
+let private sinksSource =
+    """
+own done
+
+: down ( n -- n ) 1- dup if down then ;
+
+: sink ( n -- ) down drop done own@ 1+ done own! ;
+handler default
+
+: say ( -- ) self done own@ echo out ;
+handler
+
+: main ( -- )
+  receive >r
+  with 100 r@ send
+  2000 begin 1- dup 0= until drop
+  with 1 r> send
+  7 answer out ;
+"""
+
+/// A handler that goes deeper than its stack is stopped with the fault
+/// up: its actor is there no longer, so a later message to it is dropped
+/// and shown, and the other actors run on.
+let private sinks (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(actorsKind, [], [])
+    let compiled = compile actorsKind sinksSource
+    let program = { compiled with dataDepth = depths.data; returnDepth = depths.returns }
+    let main = nameCell (build.names 16) { node = benchNode; creator = false; slot = 0; generation = 0 }
+    outside.Send(main, [ actorNamed build 2 ])
+    outside.Send(actorNamed build 1, [ 3UL ])
+    outside.Send(telling build program 1 "say" [])
+
+    let run =
+        actorRun build program [ 0 ] manner outside (fun () -> (outside.Delivered "answer").Length >= 1 && (outside.Delivered "echo").Length >= 1)
+
+    let said = echoedBy outside (actorNamed build 1)
+
+    run.divergence
+    |> Option.orElse (
+        List.tryPick
+            id
+            [ if not run.faulted then Some "the fault is not up" else None
+              if not run.undelivered then Some "undelivered is not up for the message to the actor a fault stopped" else None
+              if said <> [ 1UL ] then Some $"the other actor said %A{said}; it ran one handler to its end" else None
+              if run.alive <> 1 then Some $"%d{run.alive} slots are held; the one the fault stopped should be" else None
+              if run.mailCellsHeld <> 0 then Some $"%d{run.mailCellsHeld} cells of the pool were not given back" else None ]
+    )
+
+/// A kind whose cores hold actors and reach nothing.
+let private reportingActorsKind =
+    { name = "ForthActorsReporting"
+      cellWidth = 16
+      ports = [ OwnCells(2, unsignedInt 16) ] }
+
+let private reportedSource =
+    """
+: down ( n -- n ) 1- dup if down then ;
+
+: sink ( n -- ) down drop ;
+handler
+
+: main ( -- ) ;
+"""
+
+/// One core of eight actors whose reports go to a tap, room for four to
+/// wait.
+let actorsReportingInParent (build: ForthBuild) =
+    let build = { build with reports = 4; rows = 8 }
+    let program = compile reportingActorsKind reportedSource
+
+    defModule
+        "ForthActorsReportingInParent"
+        (fun p -> (streamInputPortsAs p "send" (messageLayout 16), streamOutputPortsAs p "receive" (messageLayout 16)))
+        (fun (send, receive) ->
+            let network, tapSend, tapReceive, host = farmTap build.nodeBits |> instanceNamed "tap"
+            streamSource send |> streamToInputPorts tapSend
+            streamOfOutputPorts tapReceive |> streamSink receive
+            let core = forthCore build (forthKindOf reportingActorsKind depths) program |> instanceNamed "core"
+            core.reports |> Option.iter (fun reports -> host ==> reports)
+            core.actors |> Option.iter (fun actors -> uint64 build.rows ==> actors)
+            messageGrid "grid" 2 1 [ network; core.messages ] |> ignore)
+
+/// A handler's start and its end are not reported, which a thread's are:
+/// a core of actors says nothing while handlers run, reports the handler
+/// that overruns its stack with its actor's name, reports the message
+/// sent to that actor after, and reports a message whose cells are not as
+/// many as its handler takes.
+let private actorsReport (build: ForthBuild) () : string option =
+    let names = { build with rows = 8 }.names 16
+    let actor (row: int) = actorCell names { node = 1; row = row; generation = 0 }
+    let sim = Sim((actorsReportingInParent build).def, checkAsserts = true)
+    sim.Reset()
+
+    let beats (message: uint64 list) =
+        [ for position, cell in List.indexed message -> cell, (if position = message.Length - 1 then 1UL else 0UL) ]
+
+    let early = [ [ actor 0; 3UL ]; [ actor 1; 100UL ]; [ actor 2; 4UL ]; [ actor 3; 4UL; 4UL ] ] |> List.collect beats
+    let late = [ [ actor 1; 1UL ]; [ actor 0; 2UL ] ] |> List.collect beats
+
+    let rec go (cycle: int) (toSend: (uint64 * uint64) list) (cells: uint64 list) (reports: (uint64 * uint64) list) =
+        if cycle = 6000 then
+            reports
+        else
+            let toSend = if cycle = 3000 then toSend @ late else toSend
+            sim.Poke("receive_ready", 1UL)
+            sim.Poke("send_valid", (if toSend.IsEmpty then 0UL else 1UL))
+
+            toSend
+            |> List.tryHead
+            |> Option.iter (fun (cell, last) ->
+                sim.Poke("send_cell", cell)
+                sim.Poke("send_last", last))
+
+            let sent = not toSend.IsEmpty && sim.Peek "send_ready" = 1UL
+            let arrives = sim.Peek "receive_valid" = 1UL
+            let cells = if arrives then cells @ [ sim.Peek "receive_cell" ] else cells
+            let whole = arrives && sim.Peek "receive_last" = 1UL
+
+            let reports =
+                match whole, cells with
+                | true, [ _; code; about; _ ] -> reports @ [ code, about ]
+                | true, other -> reports @ [ 99UL, uint64 other.Length ]
+                | false, _ -> reports
+
+            sim.Tick()
+            go (cycle + 1) (if sent then toSend.Tail else toSend) (if whole then [] else cells) reports
+
+    let reports = go 0 early [] []
+
+    if sim.ViolationCount > 0 then Some $"the layer's own claims failed: %A{sim.Violations}"
+    elif List.sort reports <> [ 3UL, actor 1; 4UL, actor 1; 4UL, actor 3 ] then
+        Some
+            $"the reports are %A{reports}; there should be three: a fault about the actor in row 1 (0x%x{actor 1}), a message for it undelivered after, and the message of two cells for the actor in row 3 (0x%x{actor 3}) undelivered"
+    else
+        None
+
+let private actorsEmit (target: Target) (build: ForthBuild) () : string option =
+    let design = (forthCore build (forthKindOf actorsKind depths) (compile actorsKind talliesSource)).def
+
+    match checkWidths design with
+    | [] ->
+        emitDesignFor target design |> ignore
+        None
+    | problems -> Some(String.concat "; " problems)
+
+let private actorsRefused (kind: Warp11.Forth.Ports.ForthKind) (build: ForthBuild) (source: string) (phrase: string) () : string option =
+    try
+        forthCore build (forthKindOf kind depths) (compile kind source) |> ignore
+        Some "it built"
+    with Failure message ->
+        if message.Contains phrase then None else Some $"refused for another reason: {message}"
+
+/// The actor checks' core, for a synthesis run to set beside the same
+/// kind's core without its actors.
+let actorsMeasured (rows: int) (slots: int) =
+    (forthCore { ForthBuild.allBlock slots with rows = rows } (forthKindOf actorsKind depths) (compile actorsKind talliesSource)).def
+
 /// Every check program's core, every memory in block.
 let designs () =
     [ for case in cases -> case.kind.name, (forthCore (ForthBuild.allBlock 16) (forthKindOf case.kind depths) (compile case.kind case.source)).def ]
@@ -1574,7 +2000,30 @@ let checks: (string * (unit -> string option)) list =
 
                   yield
                       $"layer: %d{threads} threads store runs of two words in a memory that takes three, every run whole ({label}, {describe manner})",
-                      runs build threads manner ]
+                      runs build threads manner
+
+      for label, build in actorBuilds do
+          yield $"actors: a core that holds actors emits ({label})", actorsEmit Target.Xilinx build
+
+      yield "actors: a core that holds actors, every memory in block, emits for iCE40", actorsEmit Target.Ice40 (snd actorBuilds.Head)
+      yield "actors: refused: a kind that holds actors on a build that states no rows", actorsRefused actorsKind (ForthBuild.allBlock 4) talliesSource "rows"
+      yield "actors: refused: six rows", actorsRefused actorsKind { ForthBuild.allBlock 4 with rows = 6 } talliesSource "power of two"
+      yield "actors: refused: rows on a build for a kind that states no own cells", actorsRefused messageKind { ForthBuild.allBlock 4 with rows = 8 } spawnsSource "no own cells"
+      yield "actors: refused: a program that marks no handler", actorsRefused actorsKind { ForthBuild.allBlock 4 with rows = 8 } ": main ( -- ) ;" "marks no word"
+      yield "actors: refused: the debug port", actorsRefused actorsKind { ForthBuild.allBlock 4 with rows = 8; debug = true; codeWords = 256 } talliesSource "debug port"
+
+      for label, build in actorBuilds do
+          for manner in [ Prompt; Stalling 1; Stalling 2; Slow 5 ] do
+              yield $"actors: forty messages for eight actors, each actor's in order and one handler at a time ({label}, {describe manner})", tallies build manner
+              yield $"actors: a named message, a plain one, and an actor that becomes another handler ({label}, {describe manner})", becomes build manner
+              yield $"actors: a message to a row with no actor and one to an old name are dropped and shown ({label}, {describe manner})", notThere build manner
+              yield $"actors: a plain message whose cells are not as many as its handler takes is dropped and shown ({label}, {describe manner})", misfits build manner
+              yield $"actors: a thread tells an actor, which sends to a second, which answers the thread ({label}, {describe manner})", relays build manner
+              yield $"actors: a handler that overruns its stack stops, and its actor is there no longer ({label}, {describe manner})", sinks build manner
+              yield $"actors: twenty threads spawned while forty messages arrive for the actors, through the same slots ({label}, {describe manner})", mixes build manner
+
+      for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", { lutMemory 4 with ownCells = InLutMemory } ] do
+          yield $"actors: a handler's start and end are not reported; its fault, a message to its actor after and a message that does not fit are ({label})", actorsReport build ]
 
 /// Instructions and busy-socket turns a cycle, by threads and by how slow
 /// the units are.
@@ -1603,3 +2052,21 @@ let report () =
 
             printfn
                 $"    %2d{threads} threads, {describe manner}: %.3f{float run.completed / float run.cycles} instructions and %.3f{float run.retried / float run.cycles} busy turns a cycle"
+
+    // What a handler costs beside its instructions: one message from its
+    // first beat to its answer, and forty for eight actors by slots.
+    let tallying = compile actorsKind talliesSource
+    let one = Outside(actorsKind, [], [])
+    let build = { ForthBuild.allBlock 4 with rows = 8 }
+    one.Send(actorNamed build 0, [ 1UL ])
+    let single = runLayer build (forthKindOf actorsKind depths) tallying [] one Prompt 4000 (fun () -> (one.Delivered "echo").Length >= 1)
+    printfn $"  actors, one message of one cell to an actor that is not busy: answered after %d{single.cycles} cycles, its handler %d{single.completed} instructions"
+
+    for slots in [ 2; 4; 8; 16 ] do
+        let build = { ForthBuild.allBlock slots with rows = 8 }
+        let outside = Outside(actorsKind, [], [])
+        sendTallies outside build
+        let run = runLayer build (forthKindOf actorsKind depths) tallying [] outside Prompt 40000 (fun () -> (outside.Delivered "echo").Length >= 40)
+
+        printfn
+            $"    forty messages for eight actors on %2d{slots} slots: %d{run.cycles} cycles, %.3f{float run.completed / float run.cycles} instructions a cycle"

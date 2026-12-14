@@ -295,14 +295,20 @@ message to the core's `address` whose one cell is where the thread begins,
 is the smallest parent that does it; `BENCHMARKS.md` is the log of what
 the benchmarks there measured.
 
-**Actors, in the compiler and the twin so far.** An actor is a row of
-cells with a mailbox; a message for it borrows a thread slot and runs a
-handler to its end (`notes/ACTORS.md` is the plan). A kind states the
-cells an actor owns, and memory each actor owns that the parent serves:
+**Actors.** An actor is a row of cells with a mailbox; a message for it
+borrows a thread slot and runs a handler to its end (`notes/ACTORS.md` is
+the plan, `docs/forth-architecture/actors.html` how the core does it). A
+kind states the cells an actor owns, and memory each actor owns that the
+parent serves; the build states how many actors a core holds beside its
+slots, and the parent wires how many of those rows hold one:
 
 ```fsharp
 OwnCells(16, unsignedInt 32)
-OwnWindow("says", 512, unsignedInt 1, ReadOnly)
+OwnWindow("says", 512, unsignedInt 1, ReadOnly)   // compiler and twin only so far
+
+let build = { ForthBuild.allBlock 8 with rows = 32 }   // 32 actors on 8 slots
+let core = forthCore build kind program |> instance
+core.actors |> Option.iter (fun actors -> 32UL ==> actors)
 ```
 
 ```forth
@@ -312,7 +318,9 @@ own score                 \ one cell every actor owns
 : turn ( history minority -- )
   score own@ 1+ score own!
   with score own@ tally send ;
-handler                   \ marks the word before it
+handler                   \ marks the word before it; `handler default`
+                          \ where a program has several, for the one an
+                          \ actor starts with
 
 with 3 1 someone tell turn    \ a message that names its handler
 with 3 1 someone send         \ a plain one: the actor's default handler runs
@@ -321,9 +329,14 @@ become turn                   \ in a handler: the default from now on
 
 The compiler refuses `receive` in a word a handler calls, `spawn` of a
 handler, a `tell` whose cells are not the handler's count, and an own
-cell reached from a thread. `forthCore` refuses a kind that states own
-cells until the core builds actors. `dotnet run --project Warp11.Forth --
-minority` prints what a trader's turn costs on the twin.
+cell reached from a thread. In the core an actor takes one message at a
+time in the order they were filed, and as many handlers run together as
+there are slots. `forthCore` refuses, by name, memory an actor owns
+(`OwnWindow`), the debug port with actors, and rows for a kind that
+states no own cells. Not built: a message to every actor of a core, and
+making or ending an actor while a design runs. `dotnet run --project
+Warp11.Forth -- minority` prints what a trader's turn costs on the twin,
+and `-- checks actors:` runs the checks whose name has that phrase.
 
 ## What is not here yet
 

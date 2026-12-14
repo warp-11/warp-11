@@ -11,6 +11,7 @@
     ["threads", "Threads and scheduling"],
     ["sending", "Sending"],
     ["mail", "Receiving and mailboxes"],
+    ["actors", "Actors"],
     ["network", "The message network"],
     ["lanes", "Lanes and the farm"],
     ["memory", "Memories and registers"],

@@ -12,7 +12,7 @@
 <main data-page="debug">
 <h1>Host and debug port</h1>
 <p class="lead">How a program on the host reaches the design: plain registers for the Mandelbrot example, and for a REPL build a bridge that carries messages to a core's debug port, which can write code, start, stop, step and read threads.</p>
-<p class="source">Source: <code>hdl/Warp11.Forth/Mandelbrot.fs</code> (<code>MandelbrotIo</code>), <code>OnBoard.fs</code>, <code>Repl.fs</code>, <code>Layer.fs</code> (the debug port, lines 547 to 753), <code>hdl/Warp11/Messages.fs</code> (<code>messageBridge</code>).</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Mandelbrot.fs</code> (<code>MandelbrotIo</code>), <code>OnBoard.fs</code>, <code>Repl.fs</code>, <code>Layer.fs</code> (the debug port, lines 727 to 934), <code>hdl/Warp11/Messages.fs</code> (<code>messageBridge</code>).</p>
 
 <h2 id="two">Two kinds of build</h2>
 <div class="scroll">
@@ -153,7 +153,7 @@ note t : runs as before
 </div>
 <p>The debug port's cost was last measured on 2026-12-09, before the mailbox pool. The figure is not given here because it has not been measured since.</p>
 
-<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

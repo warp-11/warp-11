@@ -19,6 +19,60 @@ Synthesis shares logic between parts, so the split is a guide; the totals
 are the measurement. LUTs in the split are counted before two small ones
 are packed into one, which is why they add up to more than the total.
 
+## A ring of actors beside the ring of threads (2026-12-14)
+
+The token goes round sixteen actors as it goes round sixteen threads: a
+handler takes one off the count and sends it to the next actor
+(`actorRing` in `Benchmarks.fs`; `-- bench ring` runs all three). One
+core, 16-bit cells, the simulator. A hop is the difference between runs
+of 2,000 and 1,000 hops, so the setup is not in it.
+
+| | cycles for 1,000 hops | cycles a hop | instructions a hop | slots |
+|---|---|---|---|---|
+| Thread ring, 16 threads | 22,718 | 22.0 | 15 | 16 |
+| Actor ring, the next actor kept in an own cell | 34,282 | 34.0 | 11 | 4 |
+| Actor ring, the next worked out from the actor's own name | 38,126 | 38.1 | 18 | 4 |
+
+The thread ring is as it was (22,718 on the source before actors too; the
+board design's `ring` word 22,721, the figure of 2026-12-11).
+
+Where an actor's 34 cycles go, from a trace: 4 for the message to be sent
+and land, 16 from its filing to the handler's first instruction, 11
+instructions, and 3 waiting on the read of its own cell. A thread's 22
+are 15 instructions and 7 around them: its message is handed straight to
+a thread that is waiting, and no thread is made. The ring of actors holds
+4 slots' stacks where the ring of threads holds 16.
+
+### The rings under load: throughput, not latency (2026-12-14)
+
+Several tokens round the ring at once (`threadRingLoaded`,
+`actorRingLoaded`; `-- bench ring` runs 16 tokens of 400 hops for each).
+Cycles a hop are the difference between runs of 400 and 200 hops a token,
+over the hops in that difference. One core, 16-bit cells, the simulator.
+The threads have 32 slots; one more thread counts the tokens that run
+out. For the actors the first thread does that and keeps a slot.
+
+| tokens in flight | threads | actors on 2 slots | on 4 | on 8 | on 16 |
+|---|---|---|---|---|---|
+| 1 | 19.0 | 34.0 | 34.0 | 34.0 | 34.0 |
+| 2 | 14.0 | 26.5 | 22.5 | 22.5 | 22.5 |
+| 4 | 14.1 | 25.0 | 16.1 | 16.1 | 16.1 |
+| 8 | 15.5 | 25.0 | 15.8 | 14.1 | 14.1 |
+| 16 | 16.4 | 25.0 | 15.7 | 14.1 | 14.1 |
+
+Sixteen tokens of 400 hops, 6,400 hops in all: 105,163 cycles for the
+threads, 90,444 for the actors on 8 slots.
+
+With 16 tokens on 8 slots the core's third stage is empty 0.4% of the
+time: the core is full, and 14.1 cycles a hop is 11 instructions, 2
+turns for the thread creator's two beats and 1 for the turn that parks
+on the own cell. The start's other cycles are spent beside the turn.
+Twelve of the sixteen actors wait in the ring on average. On 4 slots, 3
+of them for handlers, no slot is free 56% of the time and the third
+stage is empty 11%. The threads' relay loop here is a little shorter
+than the benchmark's above, which is why one token is 19 cycles and not
+22.
+
 ## Cells land in the pool, messages are filed after (2026-12-11)
 
 An arriving cell is written to a free cell of the pool at once and linked

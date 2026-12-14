@@ -279,18 +279,28 @@ let streamFields (kind: ForthKind) (port: string) : (string * NumberFormat) list
     | Some(Runs(_, words, word, most)) -> runFields words word most
     | _ -> failwith $"core kind '{kind.name}' has no stream called '{port}'"
 
-/// How a thread's name is laid in a cell: at the bottom the generation
-/// count of its slot, then the slot, then a bit that says the destination
-/// is the core's thread creator and no thread; at the top the node.
+/// How a name is laid in a cell: at the bottom the generation count of
+/// its slot, then the slot, then a bit that says the destination is the
+/// core's thread creator and no thread; at the top the node. A build that
+/// holds actors has a bit above the creator's that says the name is an
+/// actor's, whose row is where a thread's slot would be, and under the
+/// node a bit that says the message names its handler.
 type NameLayout =
     { cellWidth: int
       generationBits: int
       slotBits: int
-      nodeBits: int }
+      nodeBits: int
+      /// Bits that say an actor's row; zero when the build holds none.
+      rowBits: int }
 
-    member this.width = this.generationBits + this.slotBits + 1 + this.nodeBits
+    member this.holdsActors = this.rowBits > 0
 
-/// What a name says, taken apart.
+    /// Bits of a slot or a row, whichever takes more.
+    member this.numberBits = max this.slotBits this.rowBits
+
+    member this.width = this.generationBits + this.numberBits + 1 + (if this.holdsActors then 2 else 0) + this.nodeBits
+
+/// What a thread's name says, taken apart.
 type Name =
     { node: int
       creator: bool
@@ -300,16 +310,47 @@ type Name =
 let nameCell (layout: NameLayout) (name: Name) : uint64 =
     uint64 name.generation
     ||| (uint64 name.slot <<< layout.generationBits)
-    ||| ((if name.creator then 1UL else 0UL) <<< (layout.generationBits + layout.slotBits))
+    ||| ((if name.creator then 1UL else 0UL) <<< (layout.generationBits + layout.numberBits))
     ||| (uint64 name.node <<< (layout.cellWidth - layout.nodeBits))
 
 let nameOfCell (layout: NameLayout) (cell: uint64) : Name =
     let field (low: int) (bits: int) = int ((cell >>> low) &&& cellMask bits)
 
     { generation = field 0 layout.generationBits
-      slot = field layout.generationBits layout.slotBits
-      creator = field (layout.generationBits + layout.slotBits) 1 = 1
+      slot = field layout.generationBits layout.numberBits
+      creator = field (layout.generationBits + layout.numberBits) 1 = 1
       node = field (layout.cellWidth - layout.nodeBits) layout.nodeBits }
+
+/// What an actor's name says, taken apart.
+type ActorName =
+    { node: int
+      row: int
+      generation: int }
+
+/// The bit of a name that says it is an actor's.
+let private actorBit (layout: NameLayout) = layout.generationBits + layout.numberBits + 1
+
+let actorCell (layout: NameLayout) (name: ActorName) : uint64 =
+    uint64 name.generation
+    ||| (uint64 name.row <<< layout.generationBits)
+    ||| (1UL <<< actorBit layout)
+    ||| (uint64 name.node <<< (layout.cellWidth - layout.nodeBits))
+
+let isActorCell (layout: NameLayout) (cell: uint64) = layout.holdsActors && (cell >>> actorBit layout) &&& 1UL = 1UL
+
+let actorOfCell (layout: NameLayout) (cell: uint64) : ActorName =
+    let field (low: int) (bits: int) = int ((cell >>> low) &&& cellMask bits)
+
+    { generation = field 0 layout.generationBits
+      row = field layout.generationBits layout.numberBits
+      node = field (layout.cellWidth - layout.nodeBits) layout.nodeBits }
+
+/// The bit a destination carries when its message names its handler: the
+/// one under the node, wherever the rest of the name is laid, so a core
+/// can mark a name another core's build laid out.
+let namedBit (layout: NameLayout) : uint64 = 1UL <<< (layout.cellWidth - layout.nodeBits - 1)
+
+let isNamedCell (layout: NameLayout) (cell: uint64) = cell &&& namedBit layout <> 0UL
 
 /// A word an actor runs for a message.
 type Handler =
@@ -340,6 +381,9 @@ type ForthProgram =
       kernels: Kernels.Kernel list
       /// The words marked `handler`, each where it starts.
       handlers: Handler list
+      /// The handler an actor runs for a plain message until it becomes
+      /// another: the one marked `default`, or the only one.
+      defaultHandler: Handler option
       /// Where each named own cell is among an actor's cells: what a host
       /// that writes an actor's cells goes by.
       owned: (string * int) list }
