@@ -70,7 +70,9 @@ type private Parsed =
       variables: string list
       constants: (string * int64) list
       /// A thread's own cells by name, each with how many it is.
-      owned: (string * int) list }
+      owned: (string * int) list
+      /// The model's interface, in the order written, each with its line.
+      widgets: (Widget * int) list }
 
 let private parseNumber (text: string) : int64 option =
     let digits (radix: int) (body: string) =
@@ -116,17 +118,24 @@ let private receiveCounts (body: Token list) : Token list =
     go body
 
 let private parse (source: string) : Parsed =
-    let rec top (tokens: Token list) (parsed: Parsed) (pending: (int64 * int) option) =
+    // Numbers outside a definition wait for the word they are for: one
+    // for `constant` and `own`, four for `slider`.
+    let rec top (tokens: Token list) (parsed: Parsed) (pending: (int64 * int) list) (forever: int option) =
         let settled (token: Token) =
             match pending with
-            | Some(_, line) -> refuse line "a number outside a definition must be followed by `constant`"
-            | None -> ignore token
+            | (_, line) :: _ -> refuse line "a number outside a definition must be followed by `constant`, `own` or `slider`"
+            | [] -> ignore token
+
+            match forever with
+            | Some line when token.text <> "button" -> refuse line "`forever` is followed by `button` and a word"
+            | _ -> ()
 
         match tokens with
         | [] ->
-            pending |> Option.iter (fun (_, line) -> refuse line "a number outside a definition must be followed by `constant`")
+            pending |> List.tryHead |> Option.iter (fun (_, line) -> refuse line "a number outside a definition must be followed by `constant`, `own` or `slider`")
+            forever |> Option.iter (fun line -> refuse line "`forever` is followed by `button` and a word")
             parsed
-        | token :: rest when token.comment -> top rest parsed pending
+        | token :: rest when token.comment -> top rest parsed pending forever
         | { text = ":" } as colon :: name :: rest ->
             settled colon
 
@@ -149,32 +158,62 @@ let private parse (source: string) : Parsed =
                   declared = declared
                   body = receiveCounts body }
 
-            top (List.skip (body.Length + 1) rest) { parsed with definitions = parsed.definitions @ [ definition ] } None
+            top (List.skip (body.Length + 1) rest) { parsed with definitions = parsed.definitions @ [ definition ] } [] None
         | { text = "variable" } as word :: name :: rest ->
             settled word
-            top rest { parsed with variables = parsed.variables @ [ name.text ] } None
+            top rest { parsed with variables = parsed.variables @ [ name.text ] } [] None
         | { text = "constant" } as word :: name :: rest ->
-            match pending with
-            | Some(value, _) -> top rest { parsed with constants = parsed.constants @ [ name.text, value ] } None
-            | None -> refuse word.line "`constant` needs a number before it"
-        | { text = "own" } :: name :: rest ->
+            match pending, forever with
+            | [ value, _ ], None -> top rest { parsed with constants = parsed.constants @ [ name.text, value ] } [] None
+            | _ -> refuse word.line "`constant` needs one number before it"
+        | { text = "own" } as word :: name :: rest ->
             let cells =
-                match pending with
-                | Some(value, line) when value < 1L -> refuse line $"`own {name.text}` is %d{value} cells; a thread has one at least"
-                | Some(value, _) -> int value
-                | None -> 1
+                match pending, forever with
+                | [ value, line ], None when value < 1L -> refuse line $"`own {name.text}` is %d{value} cells; a thread has one at least"
+                | [ value, _ ], None -> int value
+                | [], None -> 1
+                | _ -> refuse word.line $"`own {name.text}` has one number before it, how many cells, or none"
 
-            top rest { parsed with owned = parsed.owned @ [ name.text, cells ] } None
+            top rest { parsed with owned = parsed.owned @ [ name.text, cells ] } [] None
+        | { text = "slider" } as word :: name :: rest ->
+            match pending, forever with
+            | [ least, _; most, _; step, _; value, _ ], None ->
+                if step < 1L || least > most || value < least || value > most then
+                    refuse word.line $"`slider {name.text}` goes from %d{least} to %d{most} by %d{step} and starts at %d{value}: the step is one at least, and the start is between the two"
+
+                top
+                    rest
+                    { parsed with
+                        variables = parsed.variables @ [ name.text ]
+                        widgets = parsed.widgets @ [ Slider(name.text, least, most, step, value), word.line ] }
+                    []
+                    None
+            | _ -> refuse word.line $"`slider {name.text}` has four numbers before it: the least, the most, the step and what it starts as"
+        | { text = "monitor" } as word :: name :: rest ->
+            settled word
+            top rest { parsed with widgets = parsed.widgets @ [ Monitor name.text, word.line ] } [] None
+        | { text = "plot" } as word :: name :: rest ->
+            settled word
+            top rest { parsed with widgets = parsed.widgets @ [ Plot name.text, word.line ] } [] None
+        | { text = "forever" } as word :: rest ->
+            settled word
+            top rest parsed [] (Some word.line)
+        | { text = "button" } as word :: name :: rest ->
+            settled word
+            top rest { parsed with widgets = parsed.widgets @ [ Button(name.text, forever.IsSome), word.line ] } [] None
         | { text = "handler" } as word :: _ ->
             refuse word.line "`handler` is no longer a word: an actor is a thread, which loops on `receive`"
         | token :: rest ->
-            settled token
+            match forever with
+            | Some line -> refuse line "`forever` is followed by `button` and a word"
+            | None -> ()
 
             match parseNumber token.text with
-            | Some value -> top rest parsed (Some(value, token.line))
-            | None -> refuse token.line $"'{token.text}' outside a definition; a program is definitions, `variable` and `constant`"
+            | Some value -> top rest parsed (pending @ [ value, token.line ]) None
+            | None ->
+                refuse token.line $"'{token.text}' outside a definition; a program is definitions, `variable`, `constant`, `own` and the words of a model's interface"
 
-    top (tokenize source) { definitions = []; variables = []; constants = []; owned = [] } None
+    top (tokenize source) { definitions = []; variables = []; constants = []; owned = []; widgets = [] } [] None
 
 /// What using a word does to the stacks, as the caller sees it.
 type private Effect =
@@ -376,6 +415,18 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
 
     let constants = Map.ofList user.constants
     let variables = user.variables |> List.indexed |> List.map (fun (index, name) -> name, int64 index) |> Map.ofList
+
+    for name in user.variables do
+        if (user.variables |> List.filter ((=) name)).Length > 1 then
+            raise (ForthError $"'{name}' is a variable twice over, by `variable` or by `slider`; one of them needs another name")
+
+    for widget, line in user.widgets do
+        match widget with
+        | Monitor name
+        | Plot name when not (Map.containsKey name variables) ->
+            refuse line $"'{name}' is shown and is not a variable: `variable {name}`, or a slider of that name, says it is one"
+        | Button(word, _) when not (Map.containsKey word definitions) -> refuse line $"`button {word}`: '{word}' is not a word of this program"
+        | _ -> ()
 
     if not (Map.isEmpty variables) then
         match findPort kind dataWindow with
@@ -898,7 +949,18 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
       recursive = recursive.Value
       kernels = kernels
       owned = [ for name, _ in user.owned -> name, int owned[name] ]
-      ownCells = ownedCells }
+      ownCells = ownedCells
+      variables =
+        [ for index, name in List.indexed user.variables ->
+              let start =
+                  user.widgets
+                  |> List.tryPick (function
+                      | Slider(variable, _, _, _, value), _ when variable = name -> Some(uint64 value &&& cellMask cellWidth)
+                      | _ -> None)
+                  |> Option.defaultValue 0UL
+
+              name, index, start ]
+      widgets = List.map fst user.widgets }
 
 /// Compile `source` for `kind`.
 let compile (kind: ForthKind) (source: string) : ForthProgram = compileWith kind source []

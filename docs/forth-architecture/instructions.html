@@ -11,12 +11,12 @@
 <body>
 <main data-page="instructions">
 <h1>Instructions</h1>
-<p class="lead">An instruction is 16 bits. There are six kinds: a literal, three that change the program counter, a compute instruction that always takes one cycle, and an external instruction that asks one of the core's ports and waits for as long as that takes.</p>
+<p class="lead">An instruction is 16 bits. There are seven kinds: a literal, three that change the program counter, a compute instruction that always takes one cycle, an instruction that reads or writes one of a thread's own cells, and an external instruction that asks one of the core's ports and waits for as long as that takes.</p>
 <p class="source">Source: <code>hdl/Warp11.Forth/Instructions.fs</code> (the encoding and what each operation means), <code>hdl/Warp11.Forth/Ports.fs</code> (external operations), <code>hdl/Warp11.Forth/Compiler.fs</code> (what Forth words become).</p>
 
 <p>On this page T is the top of the data stack, N is the cell under it and R is the top of the return stack. How the core runs an instruction is on <a href="core.html">The core's turn</a>.</p>
 
-<h2 id="encoding">The six encodings</h2>
+<h2 id="encoding">The seven encodings</h2>
 <pre class="bits" data-title="Literal">
 15 | 1 | Says a literal.
 14:0 | value | Pushed with zeros above it. The old top is written to the data stack.
@@ -47,9 +47,19 @@
 11 | returns | The next instruction is at R, and the return stack drops one.
 10 | takes result | The operation hands back a cell, which becomes the top. Without it the top becomes N.
 9:8 | data move | How the data stack pointer moves.
-7:0 | index | Which of the kind's external operations.
+7 | 0 | Says an operation of the kind's. With 1 here the instruction is an own cell's, below.
+6:0 | index | Which of the kind's external operations.
 </pre>
-<p>An address is 13 bits (<code>addressWidth</code>), so a core holds at most 8,192 instructions. An external index is 8 bits, so a kind has at most 256 external operations.</p>
+<pre class="bits" data-title="Own cell">
+15:12 | 0111 | The external form.
+11 | returns | The next instruction is at R, and the return stack drops one.
+10 | reads | Set: the cell is read onto the stack. Clear: the cell is written from the stack.
+9:8 | data move | +1 for a read of a named cell, 0 for a read at a place on the stack, &minus;1 for a write.
+7 | 1 | Says an own cell. No external operation of a kind has this bit.
+6 | place on top | The place is the top of the stack, and bits 5:0 are not used.
+5:0 | place | The cell's address in the thread's data stack, 1 to 63.
+</pre>
+<p>An address is 13 bits (<code>addressWidth</code>), so a core holds at most 8,192 instructions. An external index is 7 bits, so a kind has at most 128 external operations (<code>externalOperationsMost</code>).</p>
 
 <h3 id="moves">A stack move</h3>
 <div class="scroll"><table>
@@ -97,10 +107,7 @@
 <tr><td>A window</td><td><code>Exchange</code> with one operand if it can be read, then <code>WriteWord</code> if it can be written.</td></tr>
 <tr><td>A memory that takes runs of up to <i>m</i> words</td><td>The same as a stream out of <i>m</i> + 2 fields: <code>PutField</code> for the count and for each word, fields 1 to <i>m</i> + 1, then <code>Offer</code>, whose own top is the place.</td></tr>
 <tr><td>A destination</td><td><code>PushDestination</code>.</td></tr>
-<tr><td>An actor's own cells (<code>OwnCells</code>)</td><td><code>Exchange</code> with one operand, then <code>WriteWord</code>, both on the port called <code>own</code>.</td></tr>
-<tr><td>Memory each actor owns (<code>OwnWindow</code>)</td><td>As a window: <code>Exchange</code> if it can be read, then <code>WriteWord</code> if it can be written.</td></tr>
 <tr><td>Every kind, after its ports</td><td><code>OwnName</code>, <code>OwnCore</code>, <code>SendTo</code>, <code>SendCell</code> (more to come), <code>SendCell</code> (whole), <code>Receive</code>, <code>EndThread</code>, <code>Break</code>.</td></tr>
-<tr><td>A kind that states own cells, last</td><td><code>TellTo</code>, <code>Become</code>. A kind without own cells has neither, so its list and its core are as they were.</td></tr>
 </table></div>
 
 <h3 id="shapes">The shape of each</h3>
@@ -119,8 +126,6 @@
 <tr><td><code>Receive</code></td><td>yes</td><td>+1</td><td>Parks until a cell is given. Runs again for each cell of the message.</td></tr>
 <tr><td><code>EndThread</code></td><td>no</td><td>0</td><td>No, unless there is no room for the report of the end.</td></tr>
 <tr><td><code>Break</code></td><td>no</td><td>0</td><td>Parks until the debug port resumes the thread.</td></tr>
-<tr><td><code>TellTo</code></td><td>no</td><td>&minus;1</td><td>As <code>SendTo</code>. Not in the core yet.</td></tr>
-<tr><td><code>Become</code></td><td>no</td><td>&minus;1</td><td>Not in the core yet. The compiler follows it with a drop for the second cell.</td></tr>
 </table></div>
 
 <h3 id="mandelbrot">The Mandelbrot kind's list</h3>
@@ -168,20 +173,42 @@
 
 <p>The cells of a message are popped last first, and the message being made is emptied from the cell written last, so the cells leave in source order. The registers that hold the message, and what happens when two threads send at once, are on <a href="sending.html">Sending</a>. What a core does with a message that starts a thread is on <a href="threads.html">Threads and scheduling</a>.</p>
 
-<h2 id="actors">Actors: the words, in the compiler and the twin</h2>
-<p>The compiler and the software twin have the words below since 2026-12-14. The core refuses a kind that states own cells, by name. Rows and the starting of handlers were built in the core that day and taken out again (commit <code>aed0a03</code> has them). Decided then: an actor is a thread; <code>handler</code>, <code>tell</code> and <code>become</code> are to go; and <code>own</code>, <code>own@</code> and <code>own!</code> are to mean cells at the bottom of the thread's own stack. None of that is done yet, so the table is the compiler as it stands. The plan is <code>notes/SLEEPING_THREADS.md</code>.</p>
+<h2 id="own">Own cells</h2>
+<p>An actor is a thread, and what it keeps from one message to the next is in cells of its own. A program declares them, and every thread it makes has them at the bottom of its data stack: cells 1 to <i>n</i> of the stack's memory, with the thread's stack pointer starting at <i>n</i>, so that nothing the thread pushes or drops reaches them. They are the thread's alone and go wherever its stack goes, which is what <a href="away.html">Threads put away</a> needs of them.</p>
 <div class="scroll"><table>
-<tr><th>Source</th><th>What it is</th><th>What it compiles to</th></tr>
-<tr><td><code>own score</code>, <code>5 own scores</code></td><td>Outside a definition: one cell, or a run of cells, that every actor of the kind owns. The name pushes the cell's place among an actor's cells.</td><td>A literal where the name is used. The compiler refuses more cells than the kind's <code>OwnCells</code> states.</td></tr>
-<tr><td><code>score own@</code>, <code>score own!</code></td><td>Read and write a cell of the running actor.</td><td><code>Exchange</code> on <code>own</code>; <code>WriteWord</code> on <code>own</code>, then a drop.</td></tr>
-<tr><td><code>says@</code>, where <code>says</code> is memory each actor owns</td><td>Read a place among the running actor's words. Which actor is the core's to say.</td><td><code>Exchange</code> on that port.</td></tr>
-<tr><td><code>: turn ( a b -- ) &hellip; ; handler</code></td><td>Marks the word before it as one an actor runs for a message. It must say what it takes and leave nothing. It is laid in the program whether or not anything in it names it.</td><td>Nothing. The program lists it with its address and the cells it takes (<code>handlers</code>).</td></tr>
-<tr><td><code>with a b actor tell turn</code></td><td>A message that names its handler.</td><td><code>TellTo</code>; a <code>SendCell</code> (more to come) for each cell; the literal of the word's address; <code>SendCell</code> (whole). The message leaves as [actor, marked; address of turn; a; b].</td></tr>
-<tr><td><code>with a actor send</code></td><td>A plain message: the actor runs its default handler.</td><td>As any <code>send</code>.</td></tr>
-<tr><td><code>become turn</code></td><td>The running actor's default handler from now on.</td><td>The literal of the cells <code>turn</code> takes; the literal of its address; <code>Become</code>; a drop.</td></tr>
+<tr><th>Source</th><th>What it is</th><th>What it compiles to</th><th>Cycles</th></tr>
+<tr><td><code>own score</code>, <code>5 own scores</code></td><td>Outside a definition: one cell, or a run of cells, of every thread the program makes. A program has up to 63.</td><td>Nothing. The name alone, in a definition, is a literal of the cell's place.</td><td></td></tr>
+<tr><td><code>score own@</code></td><td>Read a named cell onto the stack.</td><td>One own-cell instruction with the place in it.</td><td>2, or 1 with a read apart</td></tr>
+<tr><td><code>score own!</code></td><td>Write the top of the stack to a named cell and drop it.</td><td>One own-cell instruction with the place in it.</td><td>1</td></tr>
+<tr><td><code>scores 2 + own@</code></td><td>Read the cell at a place worked out on the stack. The cell takes the place's place.</td><td>One own-cell instruction with <i>place on top</i>, after whatever made the place.</td><td>2, or 1</td></tr>
+<tr><td><code>scores 2 + own!</code></td><td>Write the cell under the top to the place on top, and drop both.</td><td>One own-cell instruction with <i>place on top</i>, then a drop.</td><td>2</td></tr>
 </table></div>
-<p>The compiler refuses: <code>tell</code> or <code>become</code> of a word not marked <code>handler</code>; a <code>tell</code> whose cells are not the count the handler's comment states; <code>spawn</code> of a handler; <code>receive</code> in any word a handler calls; and an own cell, memory an actor owns, or <code>become</code> in any word that <code>main</code> or a spawned word calls, since a thread has no actor.</p>
-<p>On the twin a handler is a thread started at the word with the message's cells on its stack (<code>startAt</code>), ended when the word returns. <code>TellTo</code> marks the destination with a bit whoever starts the thread states, and <code>Become</code> leaves the address and the count for whoever runs the twin to keep.</p>
+<p>The cells start as whatever the slot's stack last held. A thread sets its own, from what it was spawned with or otherwise. The compiler refuses a program with more than 63, an own cell with the name of a word, and <code>own@</code> or <code>own!</code> in a program that declares none.</p>
+
+<h3 id="own-core">In the core</h3>
+<p>A program with no own cells builds the core it built before, to the byte. With own cells the third stage of the turn gains this (<code>OwnPath</code> in <code>Layer.fs</code>):</p>
+<ul>
+<li><b>The write</b> goes through the data stack's one write port. An instruction that drops a cell does not use that port, so the write and the drop are one cycle: the address is the place where it would have been the stack pointer, and the cell written is the top, or the cell under it when the place is on top.</li>
+<li><b>The read with the stack's own read</b> (<code>ownRead = WithTheStack</code>, the build's choice) takes two cycles. The data stack is read a cycle ahead of its use. In the first cycle (<code>own_aims</code>) the read is aimed at the cell and nothing else changes; in the second (<code>own_aimed</code>) the cell that arrived becomes the top. The thread keeps the stage between the two whoever waits, since everything that waits goes by <code>can_take</code>, which a kept stage holds off.</li>
+<li><b>The read apart</b> (<code>ownRead = Apart</code>) reads each data stack in a second place, in the cycle of the instruction, so a read is one cycle. LUT memory is read in two places at once and a block is not, so the core refuses it with the data stack in block.</li>
+<li><b>A thread being made</b> starts with its stack pointer at the program's count of own cells, and the cells it was spawned with go above them.</li>
+</ul>
+<p>Nothing else in the core knows the cells are there. The controller that puts a thread away copies cells 1 to the stack pointer, which now includes them.</p>
+
+<h3 id="own-gone">What went</h3>
+<p><code>handler</code>, <code>tell</code>, <code>default</code> and <code>become</code>, the operations <code>TellTo</code> and <code>Become</code>, and the port kinds <code>OwnCells</code> and <code>OwnWindow</code> are gone as of 2026-12-14. A thread that takes several kinds of message is sent a number and branches on it. Memory too large for the stack is an ordinary window, read at a place the thread was spawned with: the Minority Game's trader reads its 512 bits of strategies that way (<code>Minority.fs</code>).</p>
+
+<h2 id="interface">The words of a model's interface</h2>
+<p>A program may say how its variables are shown and which of its words are buttons, outside any definition. The compiler records them with the program and lays no instruction for them; they are for whoever shows the model (<code>hdl/Warp11.ForthView</code>), and a core runs the same with or without that window.</p>
+<div class="scroll"><table>
+<tr><th>Source</th><th>What it is</th><th>What the compiler makes of it</th></tr>
+<tr><td><code>1 501 2 101 slider number</code></td><td>A variable, set by a slider: the least, the most, the step and what it starts as.</td><td>A variable, as <code>variable number</code> makes one, and its starting value.</td></tr>
+<tr><td><code>monitor history</code></td><td>A variable, shown.</td><td>Nothing in the core. It is refused if <code>history</code> is not a variable.</td></tr>
+<tr><td><code>plot ones</code></td><td>A variable, drawn against the variable <code>ticks</code>.</td><td>The same.</td></tr>
+<tr><td><code>button setup</code></td><td>A word, run at the observer when pressed.</td><td>Nothing in the core. It is refused if <code>setup</code> is not a word.</td></tr>
+<tr><td><code>forever button go</code></td><td>A word run again and again until stopped.</td><td>The same. The window runs <code>begin go repl-going @ 0= until</code>, and stops it by setting that variable to zero, so it ends at a tick.</td></tr>
+</table></div>
+<p>A program's variables are words of its <code>data</code> window. A design that serves that window with <code>OnBoard.variablesBehind</code> keeps them in LUT memory that the host reaches too, by four registers (<code>variable_at</code>, <code>variable_word</code>, <code>variable_write</code>, <code>variable_read</code>); a write of the host's goes first and the core's waits a cycle. The observer of a model is the thread typed lines run on: <code>setup</code> and <code>go</code> are run by it, so the traders it makes have one name to answer to.</p>
 
 <p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
 </main>

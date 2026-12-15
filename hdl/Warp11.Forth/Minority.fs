@@ -115,7 +115,7 @@ let marketOf (traders: int) (seed: int) : Market =
                  generator = scramble (uint32 seed ^^^ uint32 trader) } |] }
 
 // ---------------------------------------------------------------------------
-// A trader as a thread.
+// A trader as a thread, and the observer that runs the game.
 
 /// Places a history takes in a trader's table: one a strategy, rounded up
 /// to a power of two so that a place is found by doubling.
@@ -125,22 +125,58 @@ let private places = 1 <<< placeBits
 /// Words of `says` one trader's strategies take.
 let private tableWords = histories * places
 
-/// A core kind for `traders` of them: what every strategy says, a trader
-/// after another, behind a window that is only read.
-let kindFor (traders: int) : ForthKind =
-    { name = "MinorityTrader"
-      cellWidth = 32
-      ports =
-        [ Window("says", traders * tableWords, unsignedInt 1, ReadOnly)
-          Socket("scramble", [ "word", unsignedInt 32 ], ("scrambled", unsignedInt 32))
-          Socket("scale", [ "word", unsignedInt 32; "below", unsignedInt 32 ], ("draw", unsignedInt 32))
-          Destination "tally" ] }
+/// Words of `setup` a trader is spawned from: where its strategies are,
+/// its choice, its strategy and its generator.
+let private setupWords = 4
 
-/// The trader, and after it whatever `main` the program is to have. A
-/// trader is spawned with who to tell its name, where its strategies are
-/// in `says`, its choice, its strategy and its generator; it answers each
-/// round with where its strategies are and what it chooses next.
-let private traderSource (main: string) =
+/// What a thread of the game needs of its core. The observer's mailbox
+/// takes every trader's answer at once, two cells each at the end.
+let private gameDepths (traders: int) =
+    { data = 47; returns = 15; mailbox = 2 * traders; message = 8; outgoing = 128; incoming = 2 }
+
+let private cell = unsignedInt 32
+
+/// Words of the `data` window: the variables a game's program may have.
+let private variableWords = 16
+
+/// What a core of the game reaches.
+type GamePorts =
+    { /// What every strategy says, a trader after another. Only read.
+      says: ForthWindow
+      /// What each trader starts with. Only read.
+      setup: ForthWindow
+      /// Where the observer keeps the traders' names.
+      names: ForthWindow
+      /// The observer's variables.
+      data: ForthWindow
+      scramble: SocketPorts<Expr list, Expr list>
+      scale: SocketPorts<Expr list, Expr list>
+      /// How each round went: the history after it and how many chose one.
+      round: StreamOutputPorts<Expr list>
+      /// What each trader scored, with where its strategies are.
+      scored: StreamOutputPorts<Expr list> }
+
+/// A core kind for `traders` of them.
+let gameKind (traders: int) : ForthKind<GamePorts> =
+    forthKind "MinorityGame" 32 (gameDepths traders) (fun k ->
+        { says = k.window "says" (traders * tableWords) (unsignedInt 1) ReadOnly
+          setup = k.window "setup" (traders * setupWords) cell ReadOnly
+          names = k.window "names" traders cell ReadWrite
+          data = k.window dataWindow variableWords cell ReadWrite
+          scramble = k.socket "scramble" [ "word", cell ] ("scrambled", cell)
+          scale = k.socket "scale" [ "word", cell; "below", cell ] ("draw", cell)
+          round = k.streamOut "round" [ "history", cell; "ones", cell ]
+          scored = k.streamOut "scored" [ "table", cell; "score", cell ] })
+
+/// The same kind as a list of ports, for the compiler and the twin.
+let kindFor (traders: int) : ForthKind = (gameKind traders).kind
+
+/// The trader. It is spawned with who runs the game, where its strategies
+/// are in `says`, its choice, its strategy and its generator, and tells
+/// the observer its name and its choice. A round is a message of the
+/// history and the minority, answered with its next choice; a history of
+/// -1 asks what it has scored.
+let private traderSource =
     let doublings = String.replicate placeBits "2* "
 
     $"""
@@ -148,6 +184,7 @@ $%x{stride} constant stride
 %d{strategies} constant strategies
 %d{histories - 1} constant history-mask
 
+own boss                     \ who runs the game
 own table                    \ where its strategies start in `says`
 own score                    \ rounds this trader was in the minority
 own choice                   \ what it last chose
@@ -190,15 +227,66 @@ own ties                     \ scratch: how many strategies share it
   2* won own@ + history-mask and
   by-places chosen own@ + says@
   choice own!
-  with table own@ choice own@ tally send ;
+  with choice own@ boss own@ send ;
 
-: trader ( parent table choice chosen seed -- )
-  seed own!  chosen own!  choice own!  table own!
+: tell-score ( -- ) with table own@ score own@ boss own@ send ;
+
+: trader ( boss table choice chosen seed -- )
+  seed own!  chosen own!  choice own!  table own!  boss own!
   0 score own!  forget
-  with self over send drop
-  begin receive ( history minority ) turn again ;
+  with self choice own@ boss own@ send
+  begin
+    receive ( history minority )
+    over -1 = if 2drop tell-score else turn then
+  again ;
+"""
 
-{main}
+/// The observer, which is `main`: it spawns every trader and keeps its
+/// name, then for each round tells every trader the history and the
+/// minority, gathers their choices and says how the round went; at the
+/// end it asks every trader its score and hands each on.
+let private observerSource (traders: int) (rounds: int) (history: int) =
+    $"""
+%d{traders} constant traders
+%d{rounds} constant rounds
+%d{(traders - 1) / 2} constant half
+
+variable history
+
+: enlist ( i -- choice )
+  2* 2* >r
+  with self  r@ setup@  r@ 1+ setup@  r@ 2 + setup@  r@ 3 + setup@  this-core spawn trader
+  receive ( name choice ) swap r> 2/ 2/ names! ;
+
+: enlist-all ( -- ones ) 0 0 begin dup enlist rot + swap 1+ dup traders = until drop ;
+
+: tell-all ( history minority -- )
+  0 begin
+    >r  with over over r@ names@ send  r> 1+ dup traders =
+  until drop 2drop ;
+
+: gather ( -- ones ) 0 traders begin swap receive + swap 1- dup 0= until drop ;
+
+: minority-of ( ones -- minority ) traders swap - half > if 1 else 0 then ;
+
+: play ( ones -- )
+  rounds begin
+    >r
+    minority-of
+    history @ over tell-all
+    history @ 2* + history-mask and history !
+    gather
+    history @ over round out
+    r> 1- dup 0=
+  until 2drop ;
+
+: collect ( -- )
+  -1 0 tell-all
+  traders begin receive ( table score ) scored out 1- dup 0= until drop ;
+
+: main ( -- )
+  %d{history} history !
+  enlist-all play collect ;
 """
 
 let private served: (string * Served) list =
@@ -207,7 +295,7 @@ let private served: (string * Served) list =
 
 let private unsigned (value: int) = uint64 (uint32 value)
 
-/// What a trader is spawned with, after who to tell its name.
+/// What a trader is spawned with, after who runs the game.
 let private spawnedWith (index: int) (trader: Trader) : uint64 list =
     [ uint64 (index * tableWords); unsigned trader.choice; unsigned trader.chosen; uint64 trader.generator ]
 
@@ -218,10 +306,14 @@ let private fillSays (says: uint64[]) (traders: Trader[]) =
             for past in 0 .. histories - 1 do
                 says[index * tableWords + past * places + strategy] <- uint64 trader.says[strategy, past]
 
+/// What every trader starts with into the words of `setup`.
+let private fillSetup (setup: uint64[]) (traders: Trader[]) =
+    for index, trader in Array.indexed traders do
+        for at, word in List.indexed (spawnedWith index trader) do
+            setup[index * setupWords + at] <- word
+
 // ---------------------------------------------------------------------------
 // On the twin: every trader a thread of its own, kept from round to round.
-
-let private twinProgram = lazy (compileWith (kindFor 1) (traderSource ": main ( -- ) ;") [ "trader" ])
 
 /// A market's traders as threads on the twin, each waiting in `receive`.
 type TwinMarket =
@@ -254,7 +346,7 @@ let private untilItWaits (twin: Twin) (bench: Bench) (state: TwinState) (mail: u
 
 let private twinMarketOf (market: Market) : TwinMarket =
     let kind = kindFor market.traders.Length
-    let program = compileWith kind (traderSource ": main ( -- ) ;") [ "trader" ]
+    let program = compileWith kind (traderSource + ": main ( -- ) ;") [ "trader" ]
     let twin = twinOf kind program
     let bench = Bench(kind, Warp11.Forth.Bench.Manner.Prompt, [], served)
     fillSays (bench.Memory "says") market.traders
@@ -287,7 +379,7 @@ let private twinRound (market: TwinMarket) (minority: int) : TwinMarket * string
             let chose = ownCell market state "choice" 0
 
             match state.sent with
-            | [ [ _; table; choice ] ] when int table = index * tableWords && int choice = chose -> None
+            | [ [ _; choice ] ] when int choice = chose -> None
             | sent -> Some $"trader %d{index} chose %d{chose} and sent %A{sent}")
 
     { market with
@@ -354,87 +446,532 @@ let private winnersAreTheMinority () : string option =
     play (marketOf 501 7) 200
 
 // ---------------------------------------------------------------------------
-// On a core: more traders than the core has slots, so that a trader is
-// put away between rounds and brought back with its cells for the next.
+// The whole game on a core: the observer and every trader as threads, on
+// fewer slots than there are traders.
 
-/// Rounds a trader's mailbox holds at once, which is all of them: `main`
-/// sends a trader every round as soon as it knows the trader's name.
-let private coreRounds = 3
+/// A core for `traders` of them and the observer, on `slots` slots with
+/// the traders that are not running put away. A trader keeps its slot for
+/// about three turns before another may have it.
+let gameBuild (slots: int) (traders: int) : ForthBuild =
+    let threads = 1 <<< bitsToHold traders
 
-let private coreDepths = { data = 47; returns = 15; mailbox = 4 * coreRounds; message = 8; outgoing = 128; incoming = 2 }
+    { ForthBuild.allBlock slots with
+        dataStack = InLutMemory
+        returnStack = InLutMemory
+        ownRead = Apart
+        threads = threads
+        store = 32 * threads
+        stay = 1024
+        mailPool = 4 * threads }
 
-/// `main` for a market whose rounds are known: it spawns each trader,
-/// waits for its name, and sends it every round's history and minority.
-let private coreMain (market: Market) (rounds: (int * int) list) =
-    let sends = String.concat "\n" [ for history, minority in rounds -> $"  with %d{history} %d{minority} r@ send" ]
+/// How a game on a core went.
+type GameRun =
+    { run: LayerRun
+      /// The history and the count of ones after each round, as the
+      /// observer said them.
+      rounds: (int * int) list
+      /// What each trader scored, by where its strategies are.
+      scores: Map<int, int>
+      /// The cycle each round was said at.
+      saidAt: int list }
 
-    let spawns =
-        String.concat
-            "\n"
-            [ for index, trader in Array.indexed market.traders ->
-                  let cells = spawnedWith index trader |> List.map string |> String.concat " "
-                  $"  with self {cells} this-core spawn trader  receive rounds" ]
-
-    $": rounds ( trader -- )\n  >r\n{sends}\n  r> drop ;\n\n: main ( -- )\n{spawns} ;\n"
-
-/// `traders` of them on `build`, three rounds: what each tells the tally,
-/// round after round, is what the game in F# has it choose.
-let private corePlaysTheGame (traders: int) (build: ForthBuild) () : string option =
-    let market = marketOf traders 3
-
-    let played =
-        (market, [ 1..coreRounds ])
-        ||> List.scan (fun before _ -> round before)
-
-    let rounds = [ for before in List.take coreRounds played -> before.history, minorityOf before.traders ]
+/// `market` played for `rounds` on `build`, the units answering as
+/// `manner` says.
+let playOnCore (build: ForthBuild) (market: Market) (rounds: int) (manner: Manner) : GameRun =
+    let traders = market.traders.Length
     let kind = kindFor traders
-    let program = compile kind (traderSource (coreMain market rounds))
+    let program = compile kind (traderSource + observerSource traders rounds market.history)
     let outside = Outside(kind, [], served)
     fillSays (outside.Memory "says") market.traders
-    let tally = nameCell (build.names kind.cellWidth) { node = benchNode + 1; creator = false; slot = 0; generation = 0 }
-    outside.Bind("tally", tally)
-    let wanted = traders * coreRounds
+    fillSetup (outside.Memory "setup") market.traders
+    let saidAt = ResizeArray<int>()
+    let cycle = ref 0
     let since = ref 0
 
     let finished () =
-        if (outside.Delivered messagesOut).Length >= wanted then since.Value <- since.Value + 1
-        since.Value > 200
+        cycle.Value <- cycle.Value + 1
+        if (outside.Delivered "round").Length > saidAt.Count then saidAt.Add cycle.Value
+        if (outside.Delivered "scored").Length >= traders then since.Value <- since.Value + 1
+        since.Value > 100
 
-    let run = runLayer build (forthKindOf kind coreDepths) program [ 0 ] outside Prompt 2_000_000 finished
-    let told = outside.Delivered messagesOut
+    let run = runLayer build (gameKind traders) program [ 0 ] outside manner (traders * (rounds + 3) * 4000) finished
 
-    let wrong =
-        [ for index in 0 .. traders - 1 do
-              let said = told |> List.filter (fun message -> message.Length = 3 && int message[1] = index * tableWords) |> List.map (fun message -> int message[2])
-              let chose = [ for after in List.tail played -> after.traders[index].choice ]
-              if said <> chose then yield $"trader %d{index} told the tally %A{said}; the game has it choose %A{chose}" ]
+    { run = run
+      rounds = [ for beat in outside.Delivered "round" -> int beat[0], int beat[1] ]
+      scores = Map.ofList [ for beat in outside.Delivered "scored" -> int beat[0] / tableWords, int beat[1] ]
+      saidAt = List.ofSeq saidAt }
 
-    run.divergence
-    |> Option.orElse (if run.faulted then Some "the fault is up" else None)
+/// The whole game on a core is the game in F#: after every round the
+/// history and how many chose one, and at the end every trader's score.
+let private corePlaysTheGame (traders: int) (rounds: int) (build: ForthBuild) (manner: Manner) () : string option =
+    let market = marketOf traders 3
+    let played = (market, [ 1..rounds ]) ||> List.scan (fun before _ -> round before)
+    let wanted = [ for after in List.tail played -> after.history, after.traders |> Array.filter (fun trader -> trader.choice = 1) |> Array.length ]
+    let final = List.last played
+    let game = playOnCore build market rounds manner
+
+    let wrongScore =
+        [ for index, trader in Array.indexed final.traders do
+              match Map.tryFind index game.scores with
+              | Some score when score = trader.score -> ()
+              | got -> yield $"trader %d{index} scored %d{trader.score} in the game and said %A{got}" ]
+
+    game.run.divergence
+    |> Option.orElse (if game.run.faulted then Some "the fault is up" else None)
+    |> Option.orElse (if game.run.undelivered then Some "a message was not delivered" else None)
+    |> Option.orElse (if game.rounds <> wanted then Some $"the rounds went %A{game.rounds} in %d{game.run.cycles} cycles; the game has %A{wanted}" else None)
+    |> Option.orElse (List.tryHead wrongScore)
+    |> Option.orElse (if build.threads > build.slots && game.run.putAway = 0 then Some "no trader was put away" else None)
+
+// ---------------------------------------------------------------------------
+// On a board: the one core, the market in the bitstream, the random draw's
+// two units as hardware, and what the observer says in the host's memory.
+
+/// `scramble` as hardware: a fold, a multiply by a constant, a fold, a
+/// multiply, a fold, with a register after each multiply.
+let private scrambleUnit (requests: Stream<Expr list>) : Stream<Expr list> =
+    let folded (name: string) (by: int) (value: Expr) =
+        let whole = wire name 32
+        value ==> whole
+        whole ^^^ pad 32 (slice 31 by whole)
+
+    let times (name: string) (constant: uint32) (value: Expr) =
+        let product = wire name 64
+        mul (asUInt value) (lit (uint64 constant) 32) ==> product
+        slice 31 0 product
+
+    let word = layoutOfList [ "word", cell ]
+
+    requests
+    |> streamMapTo word (fun cells -> [ times "scramble_first" 0x7FEB352Du (folded "scramble_asked" 16 cells.Head) ])
+    |> connectAs Connection.Forward
+    |> streamMapTo word (fun cells -> [ times "scramble_second" 0x846CA68Bu (folded "scramble_once" 15 cells.Head) ])
+    |> connectAs Connection.Forward
+    |> streamMapTo (layoutOfList [ "scrambled", cell ]) (fun cells -> [ folded "scramble_twice" 16 cells.Head ])
+
+/// `scale` as hardware: the high half of a product, registered.
+let private scaleUnit (requests: Stream<Expr list>) : Stream<Expr list> =
+    requests
+    |> streamMapTo (layoutOfList [ "draw", cell ]) (fun cells ->
+        match cells with
+        | [ word; below ] ->
+            let product = wire "scale_product" 64
+            mul (asUInt word) (asUInt below) ==> product
+            [ slice 63 32 product ]
+        | _ -> failwith "`scale` takes a word and what the draw is below")
+    |> connectAs Connection.Forward
+
+/// A game a board plays: who plays, how long, and on how many slots.
+type BoardGame =
+    { market: Market
+      rounds: int
+      slots: int }
+
+/// The game the board build plays unless told another.
+let boardGame = { market = marketOf 101 1; rounds = 100; slots = 4 }
+
+/// The board's game with other sizes, as a verb's last words give them:
+/// none, or the traders, the rounds and the slots.
+let boardGameOf (shape: string list) : BoardGame =
+    match shape with
+    | [] -> boardGame
+    | [ traders; rounds; slots ] -> { market = marketOf (int traders) 1; rounds = int rounds; slots = int slots }
+    | _ -> failwith "a game's shape is its traders, its rounds and its slots, or nothing for 101, 100 and 4"
+
+type GameIo =
+    { start: Expr
+      cycles: Expr -> unit
+      /// Every round has been said and every score handed on, and all of
+      /// it has reached memory.
+      finished: Expr -> unit
+      fault: Expr -> unit
+      undelivered: Expr -> unit
+      /// A round a record: the history after it, how many chose one, the
+      /// cycle it was said at, and which round it is.
+      rounds: BoardTop.Region<Expr * Expr * Expr * Expr>
+      /// A trader a record, in the order the scores came: where its
+      /// strategies are, its score, the cycle, and which record it is.
+      scores: BoardTop.Region<Expr * Expr * Expr * Expr> }
+
+let private roundRecord = pins4 ("history", cell) ("ones", cell) ("cycle", cell) ("round", cell)
+let private scoreRecord = pins4 ("table", cell) ("score", cell) ("cycle", cell) ("place", cell)
+
+/// The words of a window that is only read, as a memory's contents: the
+/// values, and zeros to the size the window's index reaches.
+let private romWords (words: int) (fill: uint64[] -> unit) : uint64[] =
+    let values = Array.zeroCreate (1 <<< indexWidthOf words)
+    fill values
+    values
+
+/// What a core of the game reaches, served: the market as block ROM, the
+/// observer's memories, and the random draw's two units.
+let private serveCore (core: ForthCore<GamePorts>) (market: Market) (serveData: ForthWindow -> unit) =
+    let traders = market.traders.Length
+    let says = blockRom "says_words" 1 (romWords (traders * tableWords) (fun values -> fillSays values market.traders))
+    serveReadWindow core.ports.says (blockReadWindow "says" says)
+    let setup = blockRom "setup_words" 32 (romWords (traders * setupWords) (fun values -> fillSetup values market.traders))
+    serveReadWindow core.ports.setup (blockReadWindow "setup" setup)
+    let names = blockMem "names_words" (indexWidthOf traders) 32
+    serveWindow core.ports.names (blockReadWindow "names" names) (memWriteWindow names)
+    serveData core.ports.data
+    serveSocket core.ports.scramble scrambleUnit
+    serveSocket core.ports.scale scaleUnit
+
+/// One core that plays `game`. `start` starts the observer; the count runs
+/// until everything it says has reached memory. The market is the
+/// bitstream's, so another market is another build.
+let designOf (game: BoardGame) : BoardTop.Design =
+    let traders = game.market.traders.Length
+    let build = gameBuild game.slots traders
+    let kind = gameKind traders
+    let program = compile kind.kind (traderSource + observerSource traders game.rounds game.market.history)
+
+    BoardTop.design
+        "ForthMinority"
+        (fun n ->
+            { start = n.pulseIn "start"
+              cycles = n.valueOut ("cycles", unsignedInt 32)
+              finished = n.valueOut ("finished", unsignedInt 1)
+              fault = n.valueOut ("fault", unsignedInt 1)
+              undelivered = n.valueOut ("undelivered", unsignedInt 1)
+              rounds = n.region ("rounds", roundRecord, game.rounds, Writes, SharedWithHost)
+              scores = n.region ("scores", scoreRecord, traders, Writes, SharedWithHost) })
+        (fun io ->
+            let core = forthCore build kind program |> instanceNamed "core"
+            lit 0UL build.nodeBits ==> core.messages.node
+
+            // The start: two beats to the core's thread creator, its
+            // address and then where `main` begins, which is zero.
+            let arriving = core.messages.arriving
+            let packed = arriving.layout.pack arriving.payload
+            let sending = reg "start_sending" 2
+            let beats = wireBit "start_beats"
+            bnot (eq sending 0UL) ==> beats
+            beats ==> arriving.valid
+            mux (eq sending 1UL) core.address (lit 0UL kind.kind.cellWidth) ==> packed[0]
+            eq sending 2UL ==> packed[1]
+
+            ifElse
+                [ io.start, (fun () -> 1UL ==> sending)
+                  beats &&& arriving.ready, (fun () -> mux (eq sending 2UL) (lit 0UL 2) (lit 2UL 2) ==> sending) ]
+
+            lit 1UL 1 ==> (streamOfOutputPorts core.messages.leaving).ready
+
+            serveCore core game.market (fun window ->
+                let data = distributedMem "data_words" (indexWidthOf variableWords) 32
+                serveWindow window (lutReadWindow data) (memWriteWindow data))
+
+            let running = regBit "game_running"
+            let finished = regBit "game_finished"
+            let cycles = reg "game_cycles" 32
+            let tag = layout1 ("tag", 1)
+
+            // What the observer says goes into a region a record a beat,
+            // each at the next place, with the cycle it was said at.
+            let kept (name: string) (records: int) (region: BoardTop.Region<Expr * Expr * Expr * Expr>) (said: StreamOutputPorts<Expr list>) =
+                let place = reg $"{name}_place" 32
+                let landed = reg $"{name}_landed" 32
+                let beats = streamOfOutputPorts said
+
+                let reached =
+                    beats
+                    |> streamMapTo (layoutJoin3 (layout1 ("index", indexWidthOf records)) roundRecord tag) (fun fields ->
+                        match fields with
+                        | [ first; second ] -> slice (indexWidthOf records - 1) 0 place, (first, second, cycles, place), lit 1UL 1
+                        | _ -> failwith "what the observer says is two cells")
+                    |> region.write tag
+
+                lit 1UL 1 ==> reached.ready
+
+                ifElse
+                    [ io.start,
+                      (fun () ->
+                          0UL ==> place
+                          0UL ==> landed)
+                      otherwise,
+                      (fun () ->
+                          If (beats.valid &&& beats.ready) (fun () -> (place + 1UL) ==> place)
+                          If reached.valid (fun () -> (landed + 1UL) ==> landed)) ]
+
+                eq landed (uint64 records)
+
+            let roundsIn = kept "rounds" game.rounds io.rounds core.ports.round
+            let scoresIn = kept "scores" traders io.scores core.ports.scored
+
+            ifElse
+                [ io.start,
+                  (fun () ->
+                      1UL ==> running
+                      0UL ==> finished
+                      0UL ==> cycles)
+                  running &&& roundsIn &&& scoresIn,
+                  (fun () ->
+                      0UL ==> running
+                      1UL ==> finished)
+                  running, (fun () -> (cycles + 1UL) ==> cycles) ]
+
+            io.cycles cycles
+            io.finished finished
+            io.fault core.fault
+            io.undelivered core.undelivered)
+
+let topOf (game: BoardGame) : BoardTop.BoardTop = BoardTop.boardTop kv260 viaHostMemory (designOf game)
+
+/// What a board, or the simulator behind the same registers, made of a
+/// game: the rounds as it said them and each trader's score.
+type BoardRun =
+    { cycles: uint64
+      fault: bool
+      undelivered: bool
+      /// The history after each round, how many chose one, and the cycle
+      /// the observer said it at.
+      rounds: (int * int * int) list
+      scores: Map<int, int> }
+
+/// The records of two regions as a run: four cells a record, low byte
+/// first, as the board's memory has them.
+let private runOf (cycles: uint64) (fault: bool) (undelivered: bool) (rounds: byte[]) (scores: byte[]) : BoardRun =
+    let cellAt (bytes: byte[]) (record: int) (field: int) = int (System.BitConverter.ToUInt32(bytes, 16 * record + 4 * field))
+
+    { cycles = cycles
+      fault = fault
+      undelivered = undelivered
+      rounds = [ for record in 0 .. rounds.Length / 16 - 1 -> cellAt rounds record 0, cellAt rounds record 1, cellAt rounds record 2 ]
+      scores = Map.ofList [ for record in 0 .. scores.Length / 16 - 1 -> cellAt scores record 0 / tableWords, cellAt scores record 1 ] }
+
+/// What is wrong with a run of `game`, held to the game in F#.
+let wrongWith (game: BoardGame) (run: BoardRun) : string option =
+    let played = (game.market, [ 1 .. game.rounds ]) ||> List.scan (fun before _ -> round before)
+    let wanted = [ for after in List.tail played -> after.history, after.traders |> Array.filter (fun trader -> trader.choice = 1) |> Array.length ]
+    let said = run.rounds |> List.map (fun (history, ones, _) -> history, ones)
+    let final = List.last played
+
+    let wrongRound =
+        List.zip wanted said |> List.indexed |> List.tryFind (fun (_, (wanted, said)) -> wanted <> said)
+        |> Option.map (fun (at, (wanted, said)) -> $"round %d{at + 1} went %A{said}; the game has %A{wanted}")
+
+    let wrongScore =
+        [ for index, trader in Array.indexed final.traders do
+              match Map.tryFind index run.scores with
+              | Some score when score = trader.score -> ()
+              | got -> yield $"trader %d{index} scored %d{trader.score} in the game and said %A{got}" ]
+
+    (if run.fault then Some "the fault is up" else None)
     |> Option.orElse (if run.undelivered then Some "a message was not delivered" else None)
-    |> Option.orElse (if told.Length <> wanted then Some $"%d{told.Length} messages reached the tally in %d{run.cycles} cycles; %d{wanted} were to" else None)
-    |> Option.orElse (List.tryHead wrong)
-    |> Option.orElse (if build.threads > build.slots && run.putAway = 0 then Some "no trader was put away" else None)
+    |> Option.orElse (if said.Length <> wanted.Length then Some $"%d{said.Length} rounds were said of %d{wanted.Length}" else None)
+    |> Option.orElse wrongRound
+    |> Option.orElse (List.tryHead wrongScore)
 
-let private stacksInLuts (build: ForthBuild) = { build with dataStack = InLutMemory; returnStack = InLutMemory }
+/// The board design in the simulator, the host's memory behind it.
+let runInSimulator (game: BoardGame) (limit: int) : BoardRun =
+    let host = BoardTop.simHost (topOf game)
+    host.write "start" 1UL
 
-let private coreBuilds =
-    [ "sixteen slots, no table", ForthBuild.allBlock 16
-      "a table of 16 on 2 slots, a read of its own", { stacksInLuts (ForthBuild.allBlock 2) with threads = 16; store = 1024; stay = 200; mailPool = 256; ownRead = Apart }
-      "a table of 16 on 4 slots, the stack's read", { ForthBuild.allBlock 4 with threads = 16; store = 1024; stay = 200; mailPool = 256 } ]
+    let rec wait (left: int) =
+        if host.sim.Peek "game_finished" = 0UL then
+            if left = 0 then
+                let rounds = host.sim.Peek "rounds_landed"
+                let scores = host.sim.Peek "scores_landed"
+                failwith $"the game was not finished after %d{limit} cycles; %d{rounds} rounds and %d{scores} scores had reached memory"
+
+            host.cycle ()
+            wait (left - 1)
+
+    wait limit
+    let traders = game.market.traders.Length
+    let records (name: string) (count: int) = Array.concat [ for at in 0 .. count - 1 -> Array.sub host.memory (host.recordAt name at) 16 ]
+
+    runOf (host.read "cycles") (host.read "fault" <> 0UL) (host.read "undelivered" <> 0UL) (records "ROUNDS" game.rounds) (records "SCORES" traders)
+
+/// A run from the two files a board's host wrote.
+let runFromFiles (cycles: uint64) (rounds: string) (scores: string) : BoardRun =
+    runOf cycles false false (System.IO.File.ReadAllBytes rounds) (System.IO.File.ReadAllBytes scores)
+
+let private boardPlaysTheGame (game: BoardGame) () : string option =
+    let run = runInSimulator game (game.market.traders.Length * (game.rounds + 3) * 4000)
+    wrongWith game run
+
+// ---------------------------------------------------------------------------
+// For the workbench: the game's core with the debug port, nothing started.
+
+/// A game for the workbench: small, so that a round is quick to watch in
+/// the simulator.
+let workbenchGame = { market = marketOf 21 3; rounds = 1000; slots = 2 }
+
+/// The game as a model: `setup` makes as many traders as `number` says
+/// and `go` plays one round, both run by the observer, which is whichever
+/// thread they are typed at. What is between them is in variables, and the
+/// model's interface is the words after them.
+let private modelSource (game: BoardGame) : string =
+    let most = game.market.traders.Length
+
+    $"""
+\ The Minority Game (Challet and Zhang; NetLogo's model of that name).
+\ An odd number of traders each choose 0 or 1 every round, and those on
+\ the smaller side score. A trader holds five strategies, each a table
+\ over the last six rounds' outcomes, and plays whichever has done best.
+\
+\ setup makes the traders; go plays one round. Type either at the
+\ observer, or press its button.
+"""
+    + traderSource
+    + $"""
+1 %d{most} 2 %d{min most 11} slider number   \ how many traders play
+variable history                 \ the last rounds' outcomes, a bit each
+variable minority                \ the side fewer chose last round
+variable ones                    \ how many chose 1
+variable ticks                   \ rounds played
+
+monitor history
+monitor minority
+plot ones
+button setup
+forever button go
+
+: enlist ( i -- choice )
+  2* 2* >r
+  with self  r@ setup@  r@ 1+ setup@  r@ 2 + setup@  r@ 3 + setup@  this-core spawn trader
+  receive ( name choice ) swap r> 2/ 2/ names! ;
+
+: enlist-all ( -- ones ) 0 0 begin dup enlist rot + swap 1+ dup number @ = until drop ;
+
+: tell-all ( history minority -- )
+  0 begin
+    >r  with over over r@ names@ send  r> 1+ dup number @ =
+  until drop 2drop ;
+
+: gather ( -- ones ) 0 number @ begin swap receive + swap 1- dup 0= until drop ;
+
+: minority-of ( ones -- minority ) number @ swap -  number @ 1- 2/  > if 1 else 0 then ;
+
+: setup ( -- )
+  %d{game.market.history} history !  0 ticks !
+  enlist-all dup ones !  minority-of minority ! ;
+
+: go ( -- )
+  history @ minority @ tell-all
+  history @ 2* minority @ + history-mask and history !
+  gather dup ones !  minority-of minority !
+  ticks @ 1+ ticks ! ;
+
+: main ( -- ) ;
+"""
+
+/// The program the workbench opens the game with.
+let workbenchSource (game: BoardGame) : string = modelSource game
+
+/// The core's build: the game's, with the debug port and code that can be
+/// written.
+let workbenchBuild (game: BoardGame) : ForthBuild =
+    { gameBuild game.slots game.market.traders.Length with debug = true; codeWords = 1024 }
+
+type WorkbenchIo =
+    { debug: OnBoard.ReplIo
+      variables: OnBoard.VariablesIo
+      undelivered: Expr -> unit
+      /// Rounds the observer has said, and the last: the history after
+      /// it and how many chose one.
+      rounds: Expr -> unit
+      history: Expr -> unit
+      ones: Expr -> unit
+      /// Scores the observer has handed on.
+      scores: Expr -> unit }
+
+/// The game's core running `source`, its debug port behind the host's
+/// bridge. Nothing runs until the host starts a word; the market is
+/// `game`'s, whatever the source does with it.
+let workbenchDesign (game: BoardGame) (source: string) : BoardTop.Design =
+    let traders = game.market.traders.Length
+    let build = workbenchBuild game
+    let kind = gameKind traders
+    let program = compile kind.kind source
+    let cellWidth = kind.kind.cellWidth
+
+    BoardTop.design
+        "ForthMinorityWorkbench"
+        (fun n ->
+            { debug = OnBoard.debugNeeds n cellWidth
+              variables = OnBoard.variablesNeeds n cellWidth variableWords
+              undelivered = n.valueOut ("undelivered", unsignedInt 1)
+              rounds = n.valueOut ("rounds_said", unsignedInt 32)
+              history = n.valueOut ("last_history", unsignedInt 32)
+              ones = n.valueOut ("last_ones", unsignedInt 32)
+              scores = n.valueOut ("scores_said", unsignedInt 32) })
+        (fun io ->
+            let core = forthCore build kind program |> instanceNamed "core"
+            lit 0UL build.nodeBits ==> core.messages.node
+            let arriving = core.messages.arriving.layout.pack core.messages.arriving.payload
+            lit 0UL 1 ==> core.messages.arriving.valid
+            lit 0UL cellWidth ==> arriving[0]
+            lit 0UL 1 ==> arriving[1]
+            lit 1UL 1 ==> (streamOfOutputPorts core.messages.leaving).ready
+            serveCore core game.market (OnBoard.variablesBehind io.variables program cellWidth variableWords)
+            OnBoard.debugBehind io.debug build cellWidth core
+
+            let rounds = reg "rounds_said_count" 32
+            let history = reg "last_history_said" 32
+            let ones = reg "last_ones_said" 32
+            let scores = reg "scores_said_count" 32
+            let round = streamOfOutputPorts core.ports.round
+            let scored = streamOfOutputPorts core.ports.scored
+            lit 1UL 1 ==> round.ready
+            lit 1UL 1 ==> scored.ready
+
+            If round.valid (fun () ->
+                (rounds + 1UL) ==> rounds
+                round.payload[0] ==> history
+                round.payload[1] ==> ones)
+
+            If scored.valid (fun () -> (scores + 1UL) ==> scores)
+
+            io.debug.fault core.fault
+            io.undelivered core.undelivered
+            io.rounds rounds
+            io.history history
+            io.ones ones
+            io.scores scores)
+
+let workbenchTop (game: BoardGame) (source: string) : BoardTop.BoardTop =
+    BoardTop.boardTop kv260 viaRegisters (workbenchDesign game source)
+
+/// The console at a `workbenchTop` reached through `client`.
+let workbenchConsole (client: AxiLiteClient) (game: BoardGame) (source: string) : Repl.Console =
+    OnBoard.debugConsole client (workbenchTop game source) (kindFor game.market.traders.Length) (workbenchBuild game) source
 
 let checks: (string * (unit -> string option)) list =
     [ yield "minority game: each round's winners are the smaller side", winnersAreTheMinority
       yield $"minority game: %d{checkTraders} traders as threads on the twin play %d{checkRounds} rounds as the game does", twinPlaysTheGame
 
-      for label, build in coreBuilds do
-          yield $"minority game: 12 traders on a core play %d{coreRounds} rounds as the game does ({label})", corePlaysTheGame 12 build ]
+      for slots in [ 2; 4 ] do
+          for manner, units in [ Prompt, "prompt units"; Slow 2, "units 2 cycles slow" ] do
+              yield
+                  $"minority game: the observer and 21 traders play 6 rounds on a core of %d{slots} slots as the game does ({units})",
+                  corePlaysTheGame 21 6 (gameBuild slots 21) manner
 
-/// What a trader costs on the twin, printed.
+      yield "minority game: the observer and 21 traders play 6 rounds on a core with a slot each as the game does", corePlaysTheGame 21 6 (ForthBuild.allBlock 32) Prompt
+
+      yield
+          "minority game: the board design, its market in block RAM and its random draw in hardware, plays 6 rounds of 21 traders as the game does",
+          boardPlaysTheGame { market = marketOf 21 3; rounds = 6; slots = 2 } ]
+
+/// What the game costs, printed: a trader's turn on the twin, and a round
+/// on a core.
 let report () =
     let market = marketOf 501 1
     let started = twinMarketOf market
     let played, _ = twinRound started (minorityOf market.traders)
     let program = started.twin.program
-    printfn $"minority game: the program is %d{program.instructions.Length} instructions; a trader has %d{program.ownCells} cells of its own, and its data stack reaches %d{program.dataDepth} with them"
+    printfn $"minority game: a trader is %d{program.instructions.Length} instructions; it has %d{program.ownCells} cells of its own, and its data stack reaches %d{program.dataDepth} with them"
     printfn $"  a trader's turn on the twin: %.1f{float (played.cycles - started.cycles) / float market.traders.Length} cycles, over one round of %d{market.traders.Length} traders"
+
+    for traders, slots in [ 101, 2; 101, 4; 101, 8 ] do
+        let rounds = 5
+        let game = playOnCore (gameBuild slots traders) (marketOf traders 1) rounds Prompt
+        let spans = List.pairwise game.saidAt |> List.map (fun (before, after) -> after - before)
+
+        match game.run.divergence, spans with
+        | Some difference, _ -> printfn $"  %d{traders} traders on %d{slots} slots: {difference}"
+        | None, [] -> printfn $"  %d{traders} traders on %d{slots} slots: no round was said in %d{game.run.cycles} cycles"
+        | None, _ ->
+            let each = float (List.sum spans) / float spans.Length
+            printfn $"  %d{traders} traders on %d{slots} slots: %.0f{each} cycles a round, %.0f{each / float traders} a trader; put away %d{game.run.putAway} times in %d{game.run.cycles} cycles"

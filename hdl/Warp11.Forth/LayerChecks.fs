@@ -172,7 +172,9 @@ let private overrunStops (build: ForthBuild) () : string option =
           recursive = false
           kernels = []
           owned = []
-          ownCells = 0 }
+          ownCells = 0
+          variables = []
+          widgets = [] }
 
     let quiet () = Outside(kind.kind, [], [ for name in [ "multiply"; "sample"; "report" ] -> name, (fun (_: uint64 list) -> 0UL) ])
     let before = runLayer build kind program [ 0; 2 ] (quiet ()) Prompt 400 (fun () -> false)
@@ -638,7 +640,9 @@ let private ownProgram (kind: ForthKind<CheckPorts>) : ForthProgram =
       recursive = false
       kernels = []
       owned = []
-      ownCells = 3 }
+      ownCells = 3
+      variables = []
+      widgets = [] }
 
 /// Threads that keep own cells and threads that ask a socket, on one
 /// core, held to the twin at every instruction; with a table, threads are
@@ -1544,6 +1548,102 @@ let private debugs (build: ForthBuild) () : string option =
     |> Option.orElse (if sim.ViolationCount > 0 then Some "the design's own claims failed" else None)
     |> Option.orElse (if sim.Peek "fault" = 1UL then Some "the fault is up" else None)
 
+/// Five threads that never sleep on two slots, with the debug port: they
+/// take turns in the slots; two that reach a break keep their slots and
+/// nothing else gets one; one of them is stepped where it is; and let go,
+/// all five take turns again.
+let private debugsCrowded (build: ForthBuild) () : string option =
+    let sim, session, console = replSession build
+
+    /// The threads in the slots now, by number.
+    let inSlots () =
+        [ for slot in 0 .. build.slots - 1 do
+              match session.Read(slot, 0) with
+              | seen when seen.alive -> yield seen.number
+              | _ -> () ]
+
+    /// Every thread seen in a slot over so many looks.
+    let seenOver (looks: int) = [ for _ in 1..looks -> inSlots () ] |> List.concat |> List.distinct |> List.sort
+
+    /// The threads seen in a slot, looking until there are `wanted` of
+    /// them or `looks` have been had. A look holds the controller off for
+    /// its length, and looks one after another fall in step with the
+    /// threads' changing places, each finding a slot just emptied; so the
+    /// core is let run a different while between one look and the next.
+    let seenUntil (wanted: int) (looks: int) =
+        let rec go (seen: int list) (left: int) =
+            if seen.Length >= wanted || left = 0 then
+                List.sort seen
+            else
+                for _ in 1 .. 3 + 17 * (left % 5) do
+                    sim.Tick()
+
+                go (List.distinct (seen @ inSlots ())) (left - 1)
+
+        go [] looks
+
+    let problem =
+        try
+            for _ in 1..5 do
+                session.Start "outer" |> ignore
+
+            let before = seenUntil 5 600
+            let inner = session.Address "inner"
+            session.SetBreak inner
+            let first, _ = session.AwaitBreak()
+            let second, _ = session.AwaitBreak()
+            let held = inSlots () |> List.sort
+            let later = seenOver 40
+            let atBreak = [ for slot in [ first; second ] -> (session.Read(slot, 0)).pc ]
+            session.Stop first
+            session.Continue first
+            session.Step first
+            let stepped = session.Read(first, 0)
+            session.ClearBreak inner
+            let continued = (session.Read(second, 0)).number
+            session.Continue second
+
+            // The other slot's thread is still the debugger's, so the one
+            // continued is the only thread the controller may put away,
+            // and three wait for a slot. It has an instruction waiting on
+            // its slot in the break's place, and must run it before the
+            // slot is another's. The core is left to itself meanwhile,
+            // with no command holding the controller off, and whichever
+            // thread runs that instruction is noted.
+            let ranIt =
+                [ for _ in 1..3000 do
+                      if sim.Peek "core_debug_substitutes" = 1UL && sim.Peek "core_debug_turn_done" = 1UL then
+                          yield (nameOfCell (build.names 16) (sim.Peek "core_debug_name")).slot
+
+                      sim.Tick() ]
+
+            session.Resume first
+
+            for _ in 1..1000 do
+                sim.Tick()
+
+            let after = seenUntil 5 600
+            let stray = console.Events()
+
+            if before.Length <> 5 then Some $"five threads on two slots: only %A{before} were seen in a slot"
+            elif List.sort [ first; second ] <> [ 0 .. build.slots - 1 ] then Some $"the two breaks were reported in slots %d{first} and %d{second}"
+            elif atBreak <> [ inner; inner ] then Some $"the two threads at the break are at %A{atBreak}, not %d{inner}"
+            elif later <> held then Some $"with both slots' threads at a break, the slots held %A{held} and then %A{later}"
+            elif stepped.pc <> inner + 1 || stepped.number <> (held |> List.find (fun number -> number = stepped.number)) then
+                Some $"stepped from the break at %d{inner}, the thread is at %d{stepped.pc}"
+            elif after.Length <> 5 then Some $"let go, only %A{after} were seen in a slot"
+            elif ranIt <> [ continued ] then
+                Some $"thread %d{continued} was continued from the break; the instruction given it in the break's place was run by %A{ranIt}"
+            elif not stray.IsEmpty then Some $"with the break taken away and every thread let go, the core still said %A{stray}"
+            else None
+        with
+        | Failure message
+        | ForthError message -> Some message
+
+    problem
+    |> Option.orElse (if sim.ViolationCount > 0 then Some "the design's own claims failed" else None)
+    |> Option.orElse (if sim.Peek "fault" = 1UL then Some "the fault is up" else None)
+
 /// The debugger's commands as typed at the prompt, by what each prints.
 let private consoleAnswers (build: ForthBuild) () : string option =
     let sim, session, console = replSession build
@@ -1736,7 +1836,6 @@ let checks: (string * (unit -> string option)) list =
       yield "layer: a core in a parent, its multiply served in place, emits", measuredEmits
       yield "layer: refused: a thread table of twelve threads", tableRefused { ForthBuild.allBlock 4 with threads = 12; store = 64; stay = 100 } "power of two"
       yield "layer: refused: a thread table smaller than the slots", tableRefused { ForthBuild.allBlock 16 with threads = 8; store = 64; stay = 100 } "the slots at least"
-      yield "layer: refused: a thread table with the debug port", tableRefused { ForthBuild.allBlock 4 with threads = 64; store = 64; stay = 100; debug = true; codeWords = 256 } "debug port"
 
       for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", lutMemory 4 ] do
           for stallEvery in [ 0; 3 ] do
@@ -1759,11 +1858,22 @@ let checks: (string * (unit -> string option)) list =
       for name, _ in OnBoard.replBoards do
           yield $"host: the REPL design emits for the {name}", boardEmits name
 
-      for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", lutMemory 4 ] do
+      for label, build in
+          [ "every memory in block", ForthBuild.allBlock 4
+            "every memory in LUTs", lutMemory 4
+            "a table of sixteen threads on four slots, every memory in block", { ForthBuild.allBlock 4 with threads = 16; store = 256; stay = 200 }
+            "a table of sixteen threads on four slots, every memory in LUTs", { lutMemory 4 with threads = 16; store = 256; stay = 200 } ] do
           yield $"host: Forth typed at a running core is compiled, appended and run, the stack kept from line to line ({label})", replAnswers build
           yield $"host: a thread is stopped, stepped, let go, caught at a breakpoint and continued, and held by the freeze ({label})", debugs build
           yield $"host: the debugger's commands typed at the prompt, with both stacks read and a line that reaches a break ({label})", consoleAnswers build
           yield $"host: two cores behind one prompt on a debug grid: lines go to the current core, a break names its core and freezes both ({label})", consoleOverCores build
+
+      for label, build in
+          [ "every memory in block", { ForthBuild.allBlock 2 with threads = 16; store = 256; stay = 60 }
+            "every memory in LUTs", { lutMemory 2 with threads = 16; store = 256; stay = 60 } ] do
+          yield
+              $"host: five threads on two slots with a thread table: two at a break keep their slots, one is stepped there, and let go all five take turns ({label})",
+              debugsCrowded build
 
       for label, build in [ "every memory in block", ForthBuild.allBlock 4; "every memory in LUTs", lutMemory 4 ] do
           for stalls in [ false; true ] do

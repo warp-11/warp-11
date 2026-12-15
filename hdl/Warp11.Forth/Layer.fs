@@ -378,6 +378,45 @@ type private OwnPath =
       /// The cell read.
       cell: Expr }
 
+/// A core with a thread table and the debug port has two that borrow a
+/// turn: the controller that puts threads away, and the debugger. Each
+/// has wires of its own, and what the turn sees is made of the two.
+type private Borrowers =
+    { debuggerTake: Expr
+      debuggerWants: Expr
+      debuggerSlot: Expr
+      debuggerKind: Expr
+      debuggerHeld: Expr
+      debuggerDone: Expr
+      /// The debugger is acting on a command; the controller starts
+      /// nothing meanwhile.
+      debuggerBusy: Expr
+      awayTake: Expr
+      awayWants: Expr
+      awaySlot: Expr
+      awayKind: Expr
+      awayHeld: Expr
+      awayDone: Expr
+      awayResumed: Expr
+      /// The controller is doing nothing; the debugger acts only then.
+      awayIdle: Expr
+      /// The turn borrowed last was the controller's.
+      byAway: Expr
+      /// The debugger's slot holds a thread.
+      occupiedThere: Expr
+      /// A thread is stopped by the debugger: a stop asked for the
+      /// debugger's slot, or the thread held as it comes to its turn. And
+      /// a stop taken away, in the debugger's slot.
+      stopAsked: Expr
+      stopTurn: Expr
+      stopLifted: Expr
+      /// A thread is at a break: it ran one at its turn. And it is no
+      /// longer: resumed at an address, in the debugger's slot, or at its
+      /// turn it has run the instruction given it in the break's place.
+      breakTurn: Expr
+      breakLeft: Expr
+      breakLeftTurn: Expr }
+
 let private memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) (wordBits: int) =
     match storage with
     | InBlock -> blockMem name addressBits wordBits
@@ -417,9 +456,6 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
     if tabled && (build.threads < slots || build.threads <> (1 <<< bitsToHold build.threads)) then
         failwith $"core kind '{name}': a table of %d{build.threads} threads on %d{slots} slots; the count is a power of two, the slots at least"
-
-    if tabled && build.debug then
-        failwith $"core kind '{name}': a core with a thread table has no debug port yet"
 
     if tabled && build.store < kind.depths.data + kind.depths.returns then
         failwith $"core kind '{name}': a store of %d{build.store} cells for the stacks put away; it holds one thread's two stacks at least, %d{kind.depths.data + kind.depths.returns} cells"
@@ -808,8 +844,49 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let debugCore = wire "debug_core" cellWidth
             let seen = [ for part in [ "pc"; "top"; "pointer"; "next"; "return_pointer"; "return_top"; "state" ] -> wire $"debug_seen_{part}" cellWidth ]
 
+            let borrowers =
+                if tabled && build.debug then
+                    Some
+                        { debuggerTake = wireBit "debugger_take"
+                          debuggerWants = wireBit "debugger_wants"
+                          debuggerSlot = wire "debugger_slot" slotBits
+                          debuggerKind = wire "debugger_kind" 2
+                          debuggerHeld = wireBit "debugger_held"
+                          debuggerDone = wireBit "debugger_done"
+                          debuggerBusy = wireBit "debugger_busy"
+                          awayTake = wireBit "away_borrow_take"
+                          awayWants = wireBit "away_borrow_wants"
+                          awaySlot = wire "away_borrow_slot" slotBits
+                          awayKind = wire "away_borrow_kind" 2
+                          awayHeld = wireBit "away_borrow_held"
+                          awayDone = wireBit "away_borrow_done"
+                          awayResumed = wireBit "away_borrow_resumed"
+                          awayIdle = wireBit "away_is_idle"
+                          byAway = regBit "borrowed_by_away"
+                          occupiedThere = wireBit "debugger_slot_occupied"
+                          stopAsked = wireBit "debugger_stop_asked"
+                          stopTurn = wireBit "debugger_stop_turn"
+                          stopLifted = wireBit "debugger_stop_lifted"
+                          breakTurn = wireBit "debugger_break_turn"
+                          breakLeft = wireBit "debugger_break_left"
+                          breakLeftTurn = wireBit "debugger_break_left_turn" }
+                else
+                    None
+
             match io.debug, debugStart with
             | Some ports, Some start ->
+                // The debugger's own side of the borrowed turn: the shared
+                // wires themselves where no controller shares them.
+                let debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone =
+                    match borrowers with
+                    | Some b -> b.debuggerSlot, b.debuggerWants, b.debuggerTake, b.debuggerKind, b.debuggerHeld, b.debuggerDone
+                    | None -> debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone
+
+                let freshThere =
+                    match borrowers with
+                    | Some b -> starts ||| b.awayResumed
+                    | None -> starts
+
                 let commands = streamSource ports.arriving
                 let state = reg "debug_state" 2
                 let at = reg "debug_at" 3
@@ -838,7 +915,22 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 eq state 0UL ==> parsing
                 parsing ==> commands.ready
                 let acting = wireBit "debug_acting"
-                eq state 1UL ==> acting
+
+                // Beside a controller, a command that touches a slot waits
+                // for the controller to be doing nothing, and holds it off
+                // meanwhile. One that starts a thread does neither: it may
+                // need the controller to make room.
+                let ofSlot =
+                    borrowers
+                    |> Option.map (fun _ ->
+                        let ofSlot = wireBit "debug_of_slot"
+                        (eq operation 3UL ||| eq operation 4UL ||| eq operation 5UL ||| eq operation 6UL ||| eq operation 7UL ||| eq operation 8UL) ==> ofSlot
+                        ofSlot)
+
+                (match borrowers, ofSlot with
+                 | Some b, Some ofSlot -> eq state 1UL &&& (b.awayIdle ||| bnot ofSlot)
+                 | _ -> eq state 1UL)
+                ==> acting
                 let is (code: uint64) = eq operation code
                 let borrows = wireBit "debug_borrows"
                 slice (slotBits - 1) 0 first ==> debugSlot
@@ -850,12 +942,15 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 let slotState = readOf build.mailboxes dropped "debug_slot_state" 2 debugSlot
                 let wasDropped = wireBit "debug_was_dropped"
                 slice 0 0 slotState ==> wasDropped
-                slice 1 1 slotState ==> debugAlive
+                (match borrowers with
+                 | Some b -> b.occupiedThere
+                 | None -> slice 1 1 slotState)
+                ==> debugAlive
                 let stopWrites = wireBit "debug_stop_writes"
                 let unsettled = wireBit "debug_unsettled"
                 eq settle 0UL ==> unsettled
                 (acting &&& (is 5UL ||| (is 6UL &&& unsettled)) &&& bnot starts) ==> stopWrites
-                memWrite stops (mux starts slot3 debugSlot) (mux starts (lit 0UL 1) (is 5UL)) (starts ||| stopWrites)
+                memWrite stops (mux freshThere slot3 debugSlot) (mux freshThere (lit 0UL 1) (is 5UL)) (freshThere ||| stopWrites)
                 let stepArms = wireBit "debug_step_arms"
                 (acting &&& is 7UL &&& unsettled) ==> stepArms
                 let settled = wireBit "debug_settled"
@@ -864,7 +959,20 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 (settled &&& wasDropped) ==> rejoins
                 let rejoining = wireBit "debug_rejoining"
                 (eq state 2UL &&& (is 6UL ||| is 7UL)) ==> rejoining
-                memWrite dropped turnSlot (cat (bnot ends) stopHeld) (stopHeld ||| starts ||| ends ||| (debugDone &&& rejoining))
+                memWrite dropped turnSlot (cat (bnot ends) stopHeld) (stopHeld ||| freshThere ||| ends ||| (debugDone &&& rejoining))
+
+                borrowers
+                |> Option.iter (fun b ->
+                    ((eq state 1UL &&& Option.get ofSlot) ||| eq state 2UL) ==> b.debuggerBusy
+                    (stopWrites &&& is 5UL) ==> b.stopAsked
+                    stopHeld ==> b.stopTurn
+                    (stopWrites &&& is 6UL) ==> b.stopLifted
+                    breakHit ==> b.breakTurn
+                    (debugDone &&& is 3UL) ==> b.breakLeft
+                    // A thread continued from a break keeps its slot until it
+                    // has run the instruction given it in the break's place:
+                    // that instruction waits on the slot, not the thread.
+                    (turnDone &&& substitutes) ==> b.breakLeftTurn)
 
                 If (acting &&& (is 6UL ||| is 7UL) &&& bnot (eq settle 4UL)) (fun () ->
                     If (bnot unsettled ||| stopWrites ||| stepArms) (fun () -> (settle + 1UL) ==> settle))
@@ -2088,7 +2196,12 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             next ==> seen[3]
             pad cellWidth returnPointer ==> seen[4]
             returnTop ==> seen[5]
-            pad cellWidth (cat debugAlive awaiting) ==> seen[6]
+            // With a thread table a read says, above the two bits, which
+            // thread the slot holds.
+            (match table, borrowers with
+             | Some threads, Some _ -> pad cellWidth (cat threads.number (cat debugAlive awaiting))
+             | _ -> pad cellWidth (cat debugAlive awaiting))
+            ==> seen[6]
             let boundTo = wire "destination_address" cellWidth
             bound |> List.fold (fun chosen (is, address) -> mux is address chosen) (lit 0UL cellWidth) ==> boundTo
 
@@ -2304,7 +2417,14 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                     resumed
                     (match table with
                      | None -> pack (mux (eq debugKind 2UL) debugAddress pc) top dataPointer returnPointer (zero 1) generation
-                     | Some threads -> cat threads.thread threads.record)
+                     | Some threads ->
+                         match borrowers with
+                         | None -> cat threads.thread threads.record
+                         | Some b ->
+                             mux
+                                 b.byAway
+                                 (cat threads.thread threads.record)
+                                 (kept (pack (mux (eq debugKind 2UL) debugAddress pc) top dataPointer returnPointer (zero 1) generation)))
                  <| mux
                     starts
                     (started (pack builtPc (zero cellWidth) (lit (uint64 program.ownCells) dataBits) (zero returnBits) (zero 1) startedAt))
@@ -2332,11 +2452,18 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             // back for another.
             table
             |> Option.iter (fun threads ->
+                // A thread brought back, as distinct from one the debugger
+                // sets going where it is.
+                let back =
+                    match borrowers with
+                    | Some b -> b.awayResumed
+                    | None -> resumed
+
                 memWrite
                     threads.place
-                    (mux starts threads.madeNumber (mux resumed threads.thread threads.number))
-                    (cat (starts ||| resumed) slot3)
-                    (starts ||| ends ||| resumed)
+                    (mux starts threads.madeNumber (mux back threads.thread threads.number))
+                    (cat (starts ||| back) slot3)
+                    (starts ||| ends ||| back)
 
                 cat (generation + 1UL) threads.number ==> threads.given)
 
@@ -2389,6 +2516,52 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 let stuck = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_stuck" ]
                 let numberIn = [ for slot in 0 .. slots - 1 -> reg $"slot_%d{slot}_number" numberBits ]
 
+                // The controller's own side of the borrowed turn: the shared
+                // wires themselves where no debugger shares them.
+                let sharedSlot, sharedWants, sharedTake, sharedKind, sharedHeld, sharedDone, sharedResumed =
+                    debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed
+
+                let debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed =
+                    match borrowers with
+                    | Some b -> b.awaySlot, b.awayWants, b.awayTake, b.awayKind, b.awayHeld, b.awayDone, b.awayResumed
+                    | None -> debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed
+
+                // A thread the debugger has stopped, or that is at a break,
+                // keeps its slot: the controller passes it over.
+                let pinned =
+                    match borrowers with
+                    | None -> []
+                    | Some b ->
+                        // Two reasons, kept apart: letting a thread go from
+                        // a break takes two commands, and the first must not
+                        // leave it nobody's while it still waits there.
+                        let stoppedThere = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_stopped" ]
+                        let atBreak = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_at_break" ]
+
+                        [ for slot in 0 .. slots - 1 ->
+                              let here = eq slot3 (uint64 slot)
+                              let asked = eq b.debuggerSlot (uint64 slot)
+                              let leaves = ((starts ||| resumed ||| ends) &&& here) ||| (commits &&& eq threads.slot (uint64 slot))
+
+                              ifElse
+                                  [ leaves, (fun () -> 0UL ==> stoppedThere[slot])
+                                    (b.stopAsked &&& asked) ||| (b.stopTurn &&& here), (fun () -> 1UL ==> stoppedThere[slot])
+                                    b.stopLifted &&& asked, (fun () -> 0UL ==> stoppedThere[slot]) ]
+
+                              ifElse
+                                  [ leaves, (fun () -> 0UL ==> atBreak[slot])
+                                    b.breakTurn &&& here, (fun () -> 1UL ==> atBreak[slot])
+                                    (b.breakLeft &&& asked) ||| (b.breakLeftTurn &&& here), (fun () -> 0UL ==> atBreak[slot]) ]
+
+                              let pinned = wireBit $"slot_%d{slot}_pinned"
+                              (stoppedThere[slot] ||| atBreak[slot]) ==> pinned
+                              pinned ]
+
+                let free (slot: int) (wanted: Expr) =
+                    match pinned with
+                    | [] -> wanted
+                    | _ -> wanted &&& bnot pinned[slot]
+
                 for slot in 0 .. slots - 1 do
                     let here = eq slot3 (uint64 slot)
                     let theirs = eq threads.slot (uint64 slot)
@@ -2424,8 +2597,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
                     any, which
 
-                let sleepers = [ for slot in 0 .. slots - 1 -> asleep[slot] &&& occupied[slot] &&& bnot stuck[slot] ]
-                let stayers = [ for slot in 0 .. slots - 1 -> ripe[slot] &&& occupied[slot] &&& bnot stuck[slot] &&& bnot asleep[slot] ]
+                let sleepers = [ for slot in 0 .. slots - 1 -> free slot (asleep[slot] &&& occupied[slot] &&& bnot stuck[slot]) ]
+                let stayers = [ for slot in 0 .. slots - 1 -> free slot (ripe[slot] &&& occupied[slot] &&& bnot stuck[slot] &&& bnot asleep[slot]) ]
                 let anyAsleep, asleepSlot = lowest sleepers
                 let anyRipe, ripeSlot = lowest stayers
                 let victim = wire "away_victim" slotBits
@@ -2518,7 +2691,12 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 let holds = wireBit "away_holds_claim"
                 claims |> Seq.fold (|||) (lit 0UL 1) ==> holds
                 let stopped = wireBit "away_stopped"
-                (turnThere &&& evicting &&& eq slot3 threads.slot &&& bnot awaiting &&& bnot holds) ==> stopped
+                // Where the debugger holds the same thread at the same turn,
+                // the thread is the debugger's.
+                (match borrowers with
+                 | Some b -> turnThere &&& evicting &&& eq slot3 threads.slot &&& bnot awaiting &&& bnot holds &&& bnot b.debuggerHeld
+                 | None -> turnThere &&& evicting &&& eq slot3 threads.slot &&& bnot awaiting &&& bnot holds)
+                ==> stopped
                 stopped ==> stopHeld
 
                 // A slot given back and a slot taken.
@@ -2530,14 +2708,46 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 let starved = wireBit "away_maker_starved"
                 (buildWanted &&& bnot buildActive &&& threads.free) ==> starved
                 let brings = wireBit "away_brings"
-                (is 0UL &&& bnot (eq readyCount 0UL) &&& freeThere &&& bnot buildWants) ==> brings
+                let quiet =
+                    match borrowers with
+                    | Some b -> is 0UL &&& bnot b.debuggerBusy
+                    | None -> is 0UL
+
+                (quiet &&& bnot (eq readyCount 0UL) &&& freeThere &&& bnot buildWants) ==> brings
                 (buildFirst ||| brings) ==> threads.claimed
                 let evicts = wireBit "away_evicts"
-                (is 0UL &&& bnot brings &&& noneFree &&& (bnot (eq readyCount 0UL) ||| starved) &&& roomy &&& (anyAsleep ||| anyRipe)) ==> evicts
+                (quiet &&& bnot brings &&& noneFree &&& (bnot (eq readyCount 0UL) ||| starved) &&& roomy &&& (anyAsleep ||| anyRipe)) ==> evicts
                 is 2UL ==> threads.backAsks
                 (is 7UL ||| is 11UL) ==> threads.leaveAsks
                 let taking = pack pc top dataPointer returnPointer (zero 1) generation
                 let victimOccupied = selectIndexed threads.slot occupied
+
+                // The thread chosen is no longer to be had: it has ended, or
+                // the debugger has it.
+                let victimGone =
+                    match pinned with
+                    | [] -> bnot victimOccupied
+                    | _ -> bnot victimOccupied ||| selectIndexed threads.slot pinned
+
+                borrowers
+                |> Option.iter (fun b ->
+                    is 0UL ==> b.awayIdle
+                    selectIndexed b.debuggerSlot occupied ==> b.occupiedThere
+                    let shared = wireBit "borrow_is_away"
+
+                    ifElse
+                        [ b.awayTake, (fun () -> 1UL ==> b.byAway)
+                          b.debuggerTake, (fun () -> 0UL ==> b.byAway) ]
+
+                    ((b.awayTake ||| b.byAway) &&& bnot b.debuggerTake) ==> shared
+                    (b.awayTake ||| b.debuggerTake) ==> sharedTake
+                    (b.awayWants ||| b.debuggerWants) ==> sharedWants
+                    mux shared b.awaySlot b.debuggerSlot ==> sharedSlot
+                    mux shared b.awayKind b.debuggerKind ==> sharedKind
+                    (b.awayHeld ||| b.debuggerHeld) ==> sharedHeld
+                    (sharedDone &&& b.byAway) ==> b.awayDone
+                    (sharedDone &&& bnot b.byAway) ==> b.debuggerDone
+                    (sharedResumed &&& b.byAway) ==> b.awayResumed)
                 let victimAsleep = selectIndexed threads.slot asleep
 
                 let startSaving () =
@@ -2607,7 +2817,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                           0UL ==> evicting
                           1UL ==> threads.leaveForced
                           11UL ==> state)
-                      is 10UL &&& bnot victimOccupied,
+                      is 10UL &&& victimGone,
                       (fun () ->
                           0UL ==> evicting
                           0UL ==> state)

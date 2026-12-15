@@ -260,6 +260,22 @@ let nameOfCell (layout: NameLayout) (cell: uint64) : Name =
       creator = field (layout.generationBits + layout.slotBits) 1 = 1
       node = field (layout.cellWidth - layout.nodeBits) layout.nodeBits }
 
+/// A piece of a model's interface: how one of the program's variables is
+/// shown or set, or a word that can be started. A program says them
+/// outside any definition. They are for whoever shows the model, and cost
+/// the core nothing.
+type Widget =
+    /// `1 501 2 101 slider number`: a variable, with the least and the
+    /// most it may be set to, the step between, and what it starts as.
+    | Slider of variable: string * least: int64 * most: int64 * step: int64 * value: int64
+    /// `monitor history`: a variable, shown.
+    | Monitor of variable: string
+    /// `plot ones`: a variable, drawn against the model's ticks.
+    | Plot of variable: string
+    /// `button setup`, or `forever button go`: a word, started once or
+    /// again and again until told to stop.
+    | Button of word: string * forever: bool
+
 /// A compiled program for one core kind, and what the compiler derived
 /// from it.
 type ForthProgram =
@@ -284,4 +300,9 @@ type ForthProgram =
       /// by name: the first is at 1, under everything the thread pushes.
       owned: (string * int) list
       /// How many own cells every thread of this program has.
-      ownCells: int }
+      ownCells: int
+      /// The program's variables, each with the word of the `data` window
+      /// it is and what it starts as: zero, or a slider's value.
+      variables: (string * int * uint64) list
+      /// The model's interface, in the order written.
+      widgets: Widget list }

@@ -19,6 +19,75 @@ Synthesis shares logic between parts, so the split is a guide; the totals
 are the measurement. LUTs in the split are counted before two small ones
 are packed into one, which is why they add up to more than the total.
 
+## The Minority Game on the KV260, one core (2026-12-14)
+
+`hardware/build/forth-minority`, written by `-- minority-board`: one core
+of 4 slots with a thread table of 128, the observer and 101 traders its
+threads, 100 rounds. The market is block ROM, the random draw's two units
+are hardware (10 DSPs), and what the observer says goes to the host's
+memory. Placed and routed at 100 MHz asked: **131.3 MHz reached** (WNS
++2.382 ns), 5,390 LUTs (4.6%), 16.5 block RAM tiles, 10 DSPs.
+
+| run | cycles | time at 100 MHz | a round | |
+|---|---|---|---|---|
+| 1 | 3,587,146 | 35.9 ms | 35,406 | every round and score the F# game's |
+| 2 | 3,585,724 | 35.9 ms | 35,392 | the same |
+| 3 | 3,587,509 | 35.9 ms | 35,410 | the same |
+
+About 2,820 rounds a second, 351 cycles a trader a round. The same
+design in the simulator (`-- minority-sim`, 461 seconds of it) is
+3,589,277 cycles, 35,427 a round: within 0.1% of the board. No fault,
+nothing undelivered. The app was loaded afresh for each run, since the
+game's threads do not end. The count differs by a few hundred cycles in
+3.6 million between runs; the only thing in the design whose timing is
+not its own is the write to the host's memory.
+
+### 501 traders, and NetLogo beside it (2026-12-14)
+
+`hardware/build/forth-minority-501` (`-- minority-board <dir> 501 100 4`):
+the same core with a table of 512. WNS met at 100 MHz (134.0 MHz
+reached), 5,590 LUTs, 43 block RAM tiles, 10 DSPs. Three runs of 100
+rounds: 17,804,688 / 17,799,995 / 17,806,134 cycles, 178 ms, 175,680
+cycles a round, 569 rounds a second; every round and score the F#
+game's each time. A trader's turn is 351 cycles, as with 101.
+
+Rounds a second beside what else runs the model, on an i7-11800H
+(`reference/netlogo-minority.sh`; `-- minority-software`):
+
+| | 101 traders | 501 | 1,501 |
+|---|---|---|---|
+| NetLogo 7.0.3, headless, one thread | 5,580 | 1,120 | 324 |
+| the game as plain F#, one thread | 33,700 | 9,200 | 2,940 |
+| one Forth core on the KV260, 100 MHz | 2,820 | 569 | not built |
+
+NetLogo's model as it ships does more a tick than the game (it moves
+and recolours every turtle, takes the scores' mean and deviation, adds
+a plot's point), and draws its own random numbers.
+`docs/forth-architecture/abm.html` is the page.
+
+## The Minority Game on one core (2026-12-14)
+
+`dotnet run --project Warp11.Forth -- minority`, in the simulator. The
+observer and 101 traders are threads of one core with a thread table of
+128, stacks in LUT memory, own cells read apart, `stay` 1,024; units
+answer in the cycle they are asked. Five rounds; a round is from one
+`round out` to the next.
+
+| slots | cycles a round | a trader | times a thread was put away, whole run |
+|---|---|---|---|
+| 2 | 39,917 | 395 | 1,064 |
+| 4 | 36,664 | 363 | 1,310 |
+| 8 | 36,524 | 362 | 1,582 |
+
+A trader's turn alone is 334.6 cycles on the twin (165 instructions of
+program, 15 own cells). So a round is the traders' turns one after
+another, which is all one core can do at an instruction a cycle, and
+about 28 cycles a trader beside them on 4 slots and 60 on 2: the round's
+message, the answer, the observer's loop, and waiting for a trader to be
+brought back. More slots than 4 buy nothing on one core. Every round's
+history and count, and every trader's score at the end, are the F#
+game's.
+
 ## A ring of actors beside the ring of threads (2026-12-14)
 
 The token goes round sixteen actors as it goes round sixteen threads: a

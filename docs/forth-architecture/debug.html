@@ -139,6 +139,20 @@ note t : runs as before
 </figure>
 <p>A breakpoint is set by the host alone: it remembers the instruction at an address and writes <code>break</code> over it (operation 1). When a thread stops there, continuing it is operation 8 with the remembered instruction, so the break stays in place for the next thread. Clearing the breakpoint writes the instruction back.</p>
 
+<h2 id="table">With a thread table</h2>
+<p>A core that holds more threads than it has slots has a controller that puts threads away and brings them back (<a href="away.html">Threads put away</a>), and the controller borrows the same turn the debug port borrows. Since 2026-12-14 a core may have both. Decided that day: <b>a thread the debugger has stopped keeps its slot until it is let go.</b></p>
+<ul>
+<li><b>One borrower at a time.</b> Each has wires of its own (<code>debugger_take</code>, <code>away_borrow_take</code> and the rest), and the turn's <code>debug_take</code>, <code>debug_slot</code>, <code>debug_kind</code> and <code>debug_stop_held</code> are made of the two. <code>borrowed_by_away</code> remembers whose the turn in flight is, so that its end is told to the right one.</li>
+<li><b>A command that touches a slot waits for the controller to be idle, and holds it off until the command is done</b> (<code>debug_of_slot</code>, <code>debugger_busy</code>, <code>away_is_idle</code>): a read, a stop, a step, a resume, a continue. A command that starts a thread does neither, since the thread creator may need the controller to make room for it. A command that writes code does neither.</li>
+<li><b>A slot is pinned</b> (<code>slot_k_pinned</code>) while its thread is stopped by the debugger (<code>slot_k_stopped</code>) or is at a break (<code>slot_k_at_break</code>). The two are kept apart: letting a thread go from a break takes two commands, and the first must not leave it nobody's while it still waits there. The controller passes a pinned slot over when it chooses whom to put away, and gives up a thread it had chosen if that thread becomes pinned first.</li>
+<li><b>A thread continued from a break stays pinned until it has run the instruction given it in the break's place.</b> That instruction waits on the slot, not the thread; a thread put away before it ran would leave it for the next thread into the slot.</li>
+<li><b>Where the debugger and the controller would stop the same thread at the same turn, the thread is the debugger's.</b></li>
+<li><b>A read says which thread a slot holds</b>, above the two bits of its last cell, and whether the slot holds one comes from the controller's own record of its slots. The debugger still names a thread by its slot; the host finds a thread's slot by asking each.</li>
+<li><b>So a break that many threads reach fills the slots</b> with stopped threads, and nothing else runs until one is let go.</li>
+</ul>
+<p>A core without a table, and a core with a table and no debug port, are built to the byte as they were. Checked: every debugger check on two cores with a table; and five threads on two slots, where two at a break keep their slots, one is stepped there, the one continued is the only thread the controller may take and runs its instruction before it is taken, and all five take turns again afterwards. With that last rule taken out, the check finds another thread running the instruction. Not measured: what the pair costs in LUTs.</p>
+<p>On the host, a core that is telling of a break takes no command until the break has been taken from it, so <code>MessageLink.Send</code> takes and keeps whatever arrives while a cell of its own waits (<code>Repl.fs</code>). Two breaks close together used to leave the host and the core each waiting for the other.</p>
+
 <h2 id="state">The debug port's own state</h2>
 <div class="scroll">
 <table>

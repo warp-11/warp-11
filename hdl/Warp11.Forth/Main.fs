@@ -148,7 +148,13 @@ let private refusals =
       "an own cell of no cells", plain, "0 own x : main ;", "one at least"
       "more own cells than an instruction can place", plain, "64 own x : main ;", "63"
       "`own@` in a program with no own cells", plain, ": main begin 1 own@ drop again ;", "declares none"
-      "`handler`, which is gone", plain, ": h ( -- ) ; handler : main ;", "handler" ]
+      "`handler`, which is gone", plain, ": h ( -- ) ; handler : main ;", "handler"
+      "a slider with three numbers", plain, "1 10 1 slider n : main ;", "four numbers"
+      "a slider that starts outside its range", plain, "1 10 1 11 slider n : main ;", "between the two"
+      "a monitor of what is not a variable", plain, "monitor n : main ;", "not a variable"
+      "a button of what is not a word", plain, "button go : main ;", "not a word"
+      "`forever` with no button after it", plain, "variable n forever monitor n : main ;", "followed by `button`"
+      "a variable declared twice, once by a slider", plain, "variable n 1 10 1 5 slider n : main ;", "twice over" ]
 
 let private refuses (kind: ForthKind) (source: string) (phrase: string) () =
     try
@@ -256,6 +262,57 @@ let private report () =
 [<EntryPoint>]
 let main argv =
     match List.ofArray argv with
+    | "minority-board" :: directory :: shape ->
+        let game = Minority.boardGameOf shape
+        let out = Warp11.Build.write directory (Minority.topOf game)
+
+        for file in out.files do
+            printfn $"wrote {file}"
+
+        printfn $"build with: {out.run}"
+        printfn $"Warp 11 Forth: the Minority Game, %d{game.market.traders.Length} traders, %d{game.rounds} rounds, one core of %d{game.slots} slots"
+        0
+    | "minority-sim" :: shape ->
+        let game = Minority.boardGameOf shape
+        let run = Minority.runInSimulator game 100_000_000
+        let spans = run.rounds |> List.map (fun (_, _, cycle) -> cycle) |> List.pairwise |> List.map (fun (before, after) -> after - before)
+        printfn $"Warp 11 Forth: the Minority Game's board design in the simulator, %d{game.market.traders.Length} traders, %d{game.rounds} rounds, %d{game.slots} slots"
+        printfn $"%d{run.cycles} cycles; %.0f{List.averageBy float spans} a round; fault %b{run.fault}; undelivered %b{run.undelivered}"
+
+        match Minority.wrongWith game run with
+        | None ->
+            printfn "every round and every score as the game in F# has them"
+            0
+        | Some problem ->
+            printfn $"{problem}"
+            1
+    | "minority-check" :: cycles :: rounds :: scores :: shape ->
+        let game = Minority.boardGameOf shape
+        let run = Minority.runFromFiles (uint64 cycles) rounds scores
+        let spans = run.rounds |> List.map (fun (_, _, cycle) -> cycle) |> List.pairwise |> List.map (fun (before, after) -> after - before)
+        printfn $"Warp 11 Forth: the Minority Game a board played, %d{game.market.traders.Length} traders, %d{game.rounds} rounds"
+        printfn $"%d{run.cycles} cycles; %.0f{List.averageBy float spans} a round"
+
+        match Minority.wrongWith game run with
+        | None ->
+            printfn "every round and every score as the game in F# has them"
+            0
+        | Some problem ->
+            printfn $"{problem}"
+            1
+    | [ "minority-software" ] ->
+        printfn "Warp 11 Forth: the Minority Game in plain F#, on this computer"
+
+        for traders in [ 101; 501; 1501 ] do
+            let market = Minority.marketOf traders 1
+            let warmed = (market, [ 1..2000 ]) ||> List.fold (fun before _ -> Minority.round before)
+            let rounds = 10_000
+            let watch = System.Diagnostics.Stopwatch.StartNew()
+            let after = (warmed, [ 1..rounds ]) ||> List.fold (fun before _ -> Minority.round before)
+            let seconds = watch.Elapsed.TotalSeconds
+            printfn $"  %d{traders} traders: %d{rounds} rounds in %.3f{seconds} s, %.0f{float rounds / seconds} a second (history %d{after.history})"
+
+        0
     | [ "minority" ] ->
         Minority.report ()
         0

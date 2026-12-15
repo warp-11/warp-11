@@ -35,19 +35,10 @@ type MessageLink(client: AxiLiteClient, regs: MessageBridgeRegs) =
             if tries = 0 then failwith $"the design never {what}"
             await what entry (tries - 1)
 
-    /// A message, or the start of one, is waiting to be taken.
-    member _.Arrived: bool = up regs.arrived
+    /// Messages taken while one was being sent, in the order they came.
+    let waiting = System.Collections.Generic.Queue<uint64 list>()
 
-    /// Send one message, its destination first.
-    member _.Send(cells: uint64 list) =
-        for at, cell in List.indexed cells do
-            await "took the last cell sent" regs.sendReady 10000
-            client.write32 regs.sendCell.offset cell
-            let pulse = if at = cells.Length - 1 then regs.sendLast else regs.send
-            client.write32 pulse.offset (bit pulse)
-
-    /// Take one message, waiting for each of its cells.
-    member _.Receive() : uint64 list =
+    let take () : uint64 list =
         let rec cells (taken: uint64 list) =
             await "sent the message waited for" regs.arrived 100000
             let cell =
@@ -60,6 +51,28 @@ type MessageLink(client: AxiLiteClient, regs: MessageBridgeRegs) =
             if last then List.rev (cell :: taken) else cells (cell :: taken)
 
         cells []
+
+    /// A message, or the start of one, is waiting to be taken.
+    member _.Arrived: bool = waiting.Count > 0 || up regs.arrived
+
+    /// Send one message, its destination first. A core that is telling of
+    /// a break takes no command until the break has been taken from it, so
+    /// what arrives while a cell waits to be taken is taken and kept.
+    member _.Send(cells: uint64 list) =
+        for at, cell in List.indexed cells do
+            let rec taken (tries: int) =
+                if not (up regs.sendReady) then
+                    if tries = 0 then failwith "the design never took the last cell sent"
+                    if up regs.arrived then waiting.Enqueue(take ())
+                    taken (tries - 1)
+
+            taken 10000
+            client.write32 regs.sendCell.offset cell
+            let pulse = if at = cells.Length - 1 then regs.sendLast else regs.send
+            client.write32 pulse.offset (bit pulse)
+
+    /// Take one message, waiting for each of its cells.
+    member _.Receive() : uint64 list = if waiting.Count > 0 then waiting.Dequeue() else take ()
 
 /// A thread's break as the core reports it: the thread's name and where.
 type BreakSeen = { name: uint64; pc: int }
@@ -114,6 +127,21 @@ type DebugLink(link: MessageLink) =
 
             next ()
 
+    /// A break `wanted` accepts if one has come, without waiting; others
+    /// are kept.
+    member _.TryBreak(wanted: BreakSeen -> bool) : BreakSeen option =
+        while link.Arrived && not (breaks |> Seq.exists wanted) do
+            match link.Receive() with
+            | cells when isBreak cells -> breaks.Add(asBreak cells)
+            | other -> failwith $"the core said %A{other} where only a break could come"
+
+        match breaks |> Seq.tryFindIndex wanted with
+        | Some index ->
+            let found = breaks[index]
+            breaks.RemoveAt index
+            Some found
+        | None -> None
+
 /// A thread as a read finds it.
 type ThreadSeen =
     { pc: int
@@ -127,7 +155,9 @@ type ThreadSeen =
       /// Parked, waiting on something outside the core or at a break.
       waiting: bool
       /// The slot holds a thread.
-      alive: bool }
+      alive: bool
+      /// Which thread, in a core with a thread table; zero in one without.
+      number: int }
 
 /// One session at a core: `source` is what the core was built running,
 /// `core` and `host` their addresses among the debug ports, and `node` the
@@ -174,6 +204,28 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
         text <- newText
         kept <- wanted
 
+    /// Lay `words` and whatever they call for good, after what is there.
+    let keepAll (newText: string) (words: string list) =
+        let wanted = kept @ (words |> List.distinct |> List.filter (fun word -> not (List.contains word kept)))
+        let first = compileWith kind newText wanted
+        lay first
+        text <- newText
+        kept <- wanted
+
+    /// The words a source defines, in order: what follows each `:`.
+    let definedIn (source: string) : string list =
+        [ for line in source.Split '\n' do
+              let code =
+                  match line.IndexOf "\\ " with
+                  | -1 when line.TrimEnd().EndsWith "\\" -> line.Substring(0, line.LastIndexOf '\\')
+                  | -1 -> line
+                  | at -> line.Substring(0, at)
+
+              let tokens = code.Split([| ' '; '\t'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
+
+              for at in 0 .. tokens.Length - 2 do
+                  if tokens[at] = ":" then yield tokens[at + 1].ToLowerInvariant() ]
+
     let addressOf (word: string) =
         match program.words |> List.tryFind (fst >> (=) word) with
         | Some(_, address) -> address
@@ -191,10 +243,24 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
               returnPointer = int returnPointer
               returnCell = returnCell
               waiting = state &&& 1UL <> 0UL
-              alive = state &&& 2UL <> 0UL }
+              alive = state &&& 2UL <> 0UL
+              number = int (state >>> 2) }
         | other -> failwith $"the core answered a read with %A{other}"
 
-    let slotOf (seen: BreakSeen) = (nameOfCell names seen.name).slot
+    /// The slot of the thread a break names. With a thread table the name
+    /// says the thread's number, and the slots are asked which holds it.
+    let slotOf (seen: BreakSeen) =
+        let named = (nameOfCell names seen.name).slot
+
+        if build.threads = 0 then
+            named
+        else
+            [ 0 .. build.slots - 1 ]
+            |> List.tryFind (fun slot ->
+                let found = read slot 0
+                found.alive && found.number = named)
+            |> Option.defaultWith (fun () -> failwith $"thread %d{named} reached a break and is in no slot")
+
     let mine (seen: BreakSeen) = (nameOfCell names seen.name).node = node
 
     let nextBreak () =
@@ -216,10 +282,59 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
         for other, from in freezing do link.Send [ other; from; 9UL; 1UL ]
         slot
 
+    /// The thread in a slot as a break names it, by slot or by number.
+    let namedAs (slot: int) : int = if build.threads = 0 then slot else (read slot 0).number
+
+    /// The slot a thread is in now, given how a break names it. With a
+    /// thread table a thread that has slept may have been put away and
+    /// brought back into another slot.
+    let slotNow (named: int) : int =
+        if build.threads = 0 then
+            named
+        else
+            [ 0 .. build.slots - 1 ]
+            |> List.tryFind (fun slot ->
+                let found = read slot 0
+                found.alive && found.number = named)
+            |> Option.defaultWith (fun () -> failwith $"thread %d{named} is in no slot")
+
+    /// The session's thread as a break names it, once it has been started.
+    let mutable threadNamed: int option = None
+
+    /// A thread's own cells are words 1 to their count of its data stack,
+    /// and what it pushes is above them.
     let stackOf (slot: int) : uint64 list =
+        let owned = program.ownCells
+
         match read slot 0 with
-        | seen when seen.dataPointer = 0 -> []
-        | seen -> [ for index in 2 .. seen.dataPointer -> (read slot index).dataCell ] @ [ seen.top ]
+        | seen when seen.dataPointer <= owned -> []
+        | seen -> [ for index in owned + 2 .. seen.dataPointer -> (read slot index).dataCell ] @ [ seen.top ]
+
+    /// Source added to what the core runs: every word it defines is laid
+    /// in the core's code for good. Returns those words.
+    member _.Load(source: string) : string list =
+        let words = definedIn source
+        keepAll (text + "\n" + source) words
+        words
+
+    /// Every word the core's source defines, laid in its code for good,
+    /// whether or not anything has reached it yet. Returns those words.
+    member _.LayAll() : string list =
+        let words = definedIn text
+        keepAll text words
+        words
+
+    /// The words in the core's code, each where it starts.
+    member _.Words: (string * int) list = program.words
+
+    /// A thread's own cells, each with the name the program gives it: a
+    /// run of cells is its name and then how far along.
+    member _.OwnCells(slot: int) : (string * uint64) list =
+        let named = program.owned |> List.sortBy snd
+
+        [ for place in 1 .. program.ownCells ->
+              let name, start = named |> List.filter (fun (_, start) -> start <= place) |> List.last
+              (if start = place then name else $"{name} +%d{place - start}"), (read slot place).dataCell ]
 
     /// Instructions in the core's code now.
     member _.CodeSize: int = program.instructions.Length
@@ -246,8 +361,10 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
     /// Threads the core can hold.
     member _.Slots: int = build.slots
 
-    /// The thread typed lines run on, once there is one.
-    member _.LineThread: int option = thread
+    /// The slot of the thread typed lines run on, once there is one and
+    /// while it waits for a line. While it runs one it is a thread like
+    /// any other, and with a thread table may change slots.
+    member this.LineThread: int option = if this.LineRunning then None else thread
 
     /// Whether `address` holds a break set here.
     member _.BreakAt(address: int) : bool = originals.ContainsKey address
@@ -322,20 +439,58 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
         | None -> []
         | Some slot -> stackOf slot
 
-    /// Compile and run one line. A line that begins with `:` is a
-    /// definition and is kept; any other runs on the session's thread,
-    /// whose stack is kept from line to line, and its code is overwritten
-    /// by the next. Returns that stack. A line whose thread reaches a break
-    /// set here is an error that says where; continuing the thread lets
-    /// the line finish.
-    member this.Line(line: string) : uint64 list =
-        let words = line.Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries)
+    /// The program in the core's code now: its words, its variables and
+    /// the model's interface it declares.
+    member _.Program: ForthProgram = program
 
-        if words.Length >= 2 && words[0] = ":" then
-            keep (text + "\n" + line) (Some(words[1].ToLowerInvariant()))
-            this.Stack()
-        else
-            let slot = thread |> Option.defaultWith startStopped
+    /// A line under way on the session's thread: the thread as a break
+    /// will name it, and its slot.
+    member val private Under: (int * int) option = None with get, set
+
+    /// Whether a line begun is still running.
+    member this.LineRunning: bool = this.Under.IsSome
+
+    /// Whether a break is the end of the line this session has begun.
+    member this.AwaitsLine(seen: BreakSeen) : bool =
+        match this.Under with
+        | Some(named, _) -> mine seen && (nameOfCell names seen.name).slot = named
+        | None -> false
+
+    /// Compile one line and set it going, without waiting for it. A line
+    /// that begins with `:` is a definition and is kept; one that declares
+    /// (`variable`, `constant`, a word of the model's interface) is added
+    /// to the source; any other runs on the session's thread, whose stack
+    /// is kept from line to line. Returns whether a line is now running,
+    /// which `LineDone` waits for or `LinePassed` asks after.
+    member this.Begin(line: string) : bool =
+        let words = line.Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries) |> List.ofArray
+        let declares = [ "variable"; "constant"; "slider"; "monitor"; "plot"; "button" ]
+
+        let idle () =
+            if this.Under.IsSome then
+                raise (ForthError "the session's thread is still running a line; stop it, or wait")
+
+        match words with
+        | ":" :: name :: _ ->
+            idle ()
+            keep (text + "\n" + line) (Some(name.ToLowerInvariant()))
+            false
+        // A declaration lays no code, so it may be made while a line runs.
+        | _ when words |> List.exists (fun word -> List.contains (word.ToLowerInvariant()) declares) ->
+            keepAll (text + "\n" + line) []
+            false
+        | _ ->
+            idle ()
+
+            let named =
+                match threadNamed with
+                | Some named -> named
+                | None ->
+                    let named = namedAs (startStopped ())
+                    threadNamed <- Some named
+                    named
+
+            let slot = slotNow named
             thread <- Some slot
             let withLine = text + $"\n: {lineWord} {line} break ;"
             let first = compileWith kind withLine (kept @ [ lineWord ])
@@ -343,12 +498,43 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
             kept <- kept @ after
             lay (if after.IsEmpty then first else compileWith kind withLine (kept @ [ lineWord ]))
             command [ Command.resume; uint64 slot; uint64 (addressOf lineWord) ]
-            let seen = link.Break(fun seen -> mine seen && slotOf seen = slot)
-            let stoppedAt = if originals.ContainsKey seen.pc then Some seen.pc else None
+            this.Under <- Some(named, slot)
+            true
 
-            match stoppedAt with
-            | Some pc -> raise (ForthError $"the line's thread, %d{slot}, stopped at the break at {this.Where pc}")
-            | None -> this.Stack()
+    /// What a line's thread stopping means: the line's end, or a break
+    /// set here on the way, which is an error that says where.
+    member private this.Ended(seen: BreakSeen, was: int) : uint64 list =
+        this.Under <- None
+        let slot = threadNamed |> Option.map slotNow |> Option.defaultValue was
+        thread <- Some slot
+
+        if originals.ContainsKey seen.pc then
+            raise (ForthError $"the line's thread, %d{slot}, stopped at the break at {this.Where seen.pc}")
+
+        this.Stack()
+
+    /// Wait for the line begun to finish. Returns the session thread's
+    /// stack.
+    member this.LineDone() : uint64 list =
+        match this.Under with
+        | None -> this.Stack()
+        | Some(named, slot) -> this.Ended(link.Break(fun seen -> mine seen && (nameOfCell names seen.name).slot = named), slot)
+
+    /// The session thread's stack if the line begun has finished, without
+    /// waiting.
+    member this.LinePassed() : uint64 list option =
+        match this.Under with
+        | None -> Some(this.Stack())
+        | Some(named, slot) ->
+            link.TryBreak(fun seen -> mine seen && (nameOfCell names seen.name).slot = named)
+            |> Option.map (fun seen -> this.Ended(seen, slot))
+
+    /// Compile and run one line, as `Begin` says, and wait for it. Returns
+    /// the session thread's stack. A line whose thread reaches a break
+    /// set here is an error that says where; continuing the thread lets
+    /// the line finish.
+    member this.Line(line: string) : uint64 list =
+        if this.Begin line then this.LineDone() else this.Stack()
 
 /// The debugger's commands as typed: a line that begins with `/`. Nothing
 /// here is compiled or costs a core an instruction. With several cores one
@@ -405,10 +591,18 @@ type Console(link: DebugLink, sessions: Session list) =
     /// The session typed lines go to.
     member _.Session: Session = sessions[current]
 
-    /// Breaks reported since the last command, each as a line.
+    /// Breaks reported since the last command, each as a line. The end of
+    /// a line that a session has begun and not yet waited for is left for
+    /// whoever asks after the line.
     member _.Events() : string list =
-        [ while link.Arrived do
-              yield told (link.Break(fun _ -> true)) ]
+        let others (seen: BreakSeen) = not (sessions |> List.exists (fun session -> session.AwaitsLine seen))
+
+        [ let mutable more = true
+
+          while more do
+              match link.TryBreak others with
+              | Some seen -> yield told seen
+              | None -> more <- false ]
 
     /// Run one command. Returns what to print.
     member _.Run(line: string) : string list =

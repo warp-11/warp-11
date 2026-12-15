@@ -15,7 +15,7 @@
 <p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code>: everything under <code>table</code>, and the block that begins "The controller beside the core". <code>LayerBench.fs</code> has the twin that follows a thread as it moves, and <code>LayerChecks.fs</code> the checks. The plan is <code>notes/SLEEPING_THREADS.md</code>. A core built without <code>threads</code> has none of this and emits the Verilog it did before.</p>
 
 <h2 id="state">Where this stands</h2>
-<p>Built and checked in the simulator on 2026-12-14. Not on a board. The board build has no thread table.</p>
+<p>Built and checked in the simulator on 2026-12-14, and on the KV260 the same day in one design: the Minority Game on one core (<a href="#game">below</a>). The Mandelbrot board build has no thread table.</p>
 
 <h2 id="sizes">Two sizes, and what the build states</h2>
 <div class="scroll"><table>
@@ -196,8 +196,23 @@ No thread asleep :: the lowest slot whose thread has had its stay -> Stopped :: 
 <pre class="flow">
 ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: marks it back -> thread_saved :: its record and where its cells are -> Copy :: the cells into the slot's stacks, each given back to the store -> A borrowed turn :: the record written to the slot, the slot into the run queue
 </pre>
-<p>The thread carries on from the instruction it was at. One that was asleep runs its <code>receive</code> again and finds the message that woke it. The borrowed turn is the one the debug port would take; a core with a table has no debug port, and the controller uses its path (<code>debug_take</code>, <code>debug_resumed</code>).</p>
+<p>The thread carries on from the instruction it was at. One that was asleep runs its <code>receive</code> again and finds the message that woke it. The borrowed turn is the one the debug port would take, and the controller uses its path (<code>debug_take</code>, <code>debug_resumed</code>). A core that has the debug port as well shares that turn between the two: <a href="debug.html#table">Host and debug port</a>.</p>
 <p>A thread being made needs a slot as before, and goes ahead of a thread being brought back.</p>
+
+<h2 id="own">What a thread keeps: its own cells</h2>
+<p>An actor is a thread that waits in <code>receive</code>, and what it keeps from one message to the next is in cells a program declares with <code>own</code>. They are cells 1 to <i>n</i> of the thread's data stack, under everything it pushes, and a thread starts with its stack pointer at <i>n</i>. So they are put away with the stack and brought back with it, and the controller needs to know nothing of them: it copies cells 1 to the stack pointer as it always did. A thread with 14 cells of its own and nothing else on its stack is 14 cells in the store, about 28 cycles to put away and as many to bring back.</p>
+<p>How a program reads and writes them, the instruction, and what the turn gained for it are on <a href="instructions.html#own">Instructions</a>.</p>
+
+<h2 id="game">A whole model on it: the Minority Game</h2>
+<p>With 101 traders and the observer on one core with a table of 128 threads, in the simulator (<code>-- minority</code>):</p>
+<div class="scroll"><table>
+<tr><th>Slots</th><th class="n">Cycles a round</th><th class="n">A trader</th><th class="n">Times a thread was put away, five rounds</th></tr>
+<tr><td>2</td><td class="n">39,917</td><td class="n">395</td><td class="n">1,064</td></tr>
+<tr><td>4</td><td class="n">36,664</td><td class="n">363</td><td class="n">1,310</td></tr>
+<tr><td>8</td><td class="n">36,524</td><td class="n">362</td><td class="n">1,582</td></tr>
+</table></div>
+<p>A trader's turn by itself is 335 cycles. A core runs one instruction a cycle whatever its slots, so a round is the traders' turns one after another, and what the table adds to that is about 28 cycles a trader on 4 slots: the round's message, the answer, the observer's loop, and the wait for a trader to be brought back. Putting threads away and bringing them back happens beside the turn and costs the round little. What would make a round shorter is more cores, which is not built for this model.</p>
+<p><b>On the KV260</b> (2026-12-14, <code>hardware/build/forth-minority</code>): the same game on one core of 4 slots, the market in block ROM, the random draw's two units in hardware and what the observer says written to the host's memory. 5,390 LUTs, 16.5 block RAM tiles and 10 DSPs; 131.3 MHz reached where 100 was asked. One hundred rounds of 101 traders took 3,587,146, 3,585,724 and 3,587,509 cycles in three runs, 35.9 ms each, about 35,400 cycles a round, and in each run every round and every trader's score was the F# game's. This is the first time a thread table, the controller and the store have run on a board.</p>
 
 <h2 id="cost">What it costs</h2>
 <p>Synthesised for the KV260's part on 2026-12-14, out of context: 32-bit cells, stacks 63 deep in LUT memory, the other memories block RAM.</p>
@@ -236,9 +251,11 @@ ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: mark
 <li>Six threads that never sleep on 4 slots all get their turns.</li>
 <li>A thread is made while three sit asleep and a fourth runs: a sitter is put away to make room, and each sitter is still reached by its name.</li>
 <li>Two threads on two slots are never put away.</li>
+<li>Threads that keep cells of their own, beside threads that ask a socket without end, on nine builds: stacks in block and in LUT memory, both ways of reading a cell, slices of 0, 1 and 2, and tables of 16 threads on 2 and 4 slots, where a thread is put away with its cells and brought back with them.</li>
+<li>The whole Minority Game on one core: an observer and 21 traders, each trader a thread with 15 cells of its own, play six rounds on 2 slots and on 4. The observer, itself a thread, spawns the traders, tells each the round, gathers what they choose and works out the minority. After every round the history and the count are the game's as written in F#, and at the end so is every trader's score.</li>
 <li>Seventy threads come and go through a table of sixty-four numbers, and a child made after them is reached by its name.</li>
 </ul>
-<p>Four breaks made on purpose were each caught: the return stack not brought back, a thread that is away not put in the ring when a message comes, a thread stopped while it holds a claim, and a mailbox written by slot where it is kept by number.</p>
+<p>One fault was found by the traders and not by the smaller check: a thread being made had its first cells written where its first instruction, an own cell's write, pointed, since the instruction read while a thread is made is not one it is running. Four breaks made on purpose were each caught: the return stack not brought back, a thread that is away not put in the ring when a message comes, a thread stopped while it holds a claim, and a mailbox written by slot where it is kept by number.</p>
 
 <h2 id="not">Not built</h2>
 <ul>
@@ -247,7 +264,8 @@ ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: mark
 <li><b>A quicker copy.</b> Two cycles a cell each way, one thread at a time.</li>
 <li><b>A better choice of whom to put away.</b> The lowest slot that qualifies is taken, not the one longest idle.</li>
 <li><b>A sign that the store is full.</b> A thread is not put away unless the store has room for the deepest stacks, so a full store makes threads wait, and nothing says so yet.</li>
-<li><b>The debug port</b> in a core with a table.</li>
+<li><b>A thread that is put away, seen by the debugger.</b> The debug port reads the threads that are in slots; one in the store has no slot to be read from.</li>
+<li><b>A thread the debugger has stopped, put away.</b> It keeps its slot until it is let go.</li>
 </ul>
 
 <p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>

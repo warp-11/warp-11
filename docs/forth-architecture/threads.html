@@ -78,7 +78,7 @@
 <tr><td>8 slots, a table of 256 threads</td><td class="n">2,073</td><td class="n">1,482</td><td class="n">7</td><td class="n">4.24 ns</td></tr>
 </table></div>
 <p>A table is about 130 to 160 LUTs and one or two tiles, and the slowest path is no longer than without one. The flip-flops grow with the slots because each slot's stack in LUT memory has its own read register. For comparison, a core of 1,024 slots without a table was 40 tiles and 7.6 ns (measured 2026-12-13): the table's memories are not on the turn's path, and the stacks of 1,024 slots are.</p>
-<p>A core with a table refuses the debug port, by name.</p>
+<p>A core may have a table and the debug port both, since 2026-12-14: <a href="debug.html#table">Host and debug port</a>.</p>
 
 <h2 id="generation">What the generation count is for</h2>
 <p>A slot is reused after its thread ends, so a name kept by another thread could reach whoever has the slot next. The generation count prevents that. When a thread ends, its slot's count goes up by one. A message is delivered only if the generation in its destination equals the slot's count and the slot's alive bit is set. Otherwise it is dropped when it is filed, <code>undelivered</code> goes up, and the core reports it. The check is described on <a href="mail.html#filing">Receiving and mailboxes</a>.</p>

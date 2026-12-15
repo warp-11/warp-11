@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forth Agent Models: Speed</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<main data-page="abm">
+<h1>Agent models: how fast</h1>
+<p class="lead">How many rounds a second an agent model runs, on Warp 11 and on the tools people already use for such models. One model so far, the Minority Game, measured on NetLogo, as plain F#, and on a KV260 with every trader a thread of one Forth core. Each new model, and each change that should make one faster, adds rows here.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Minority.fs</code> (the game in F#, the trader and the observer in Forth, the board design), <code>hdl/Warp11.Forth/reference/netlogo-minority.sh</code> and <code>netlogo-minority.xml</code> (the NetLogo run), <code>runtime/host/src/bin/forth_minority.rs</code> (the board run). The log with every run is <code>hdl/Warp11.Forth/BENCHMARKS.md</code>.</p>
+
+<h2 id="state">Where this stands</h2>
+<p>As of 2026-12-14 one Forth core on the KV260 runs the Minority Game at about half the speed of NetLogo on a laptop processor, at 101 traders and at 501, and at about a twelfth to a sixteenth of the same game written directly in F#. That is one soft core at 100 MHz running one instruction a cycle. Nothing that should make it faster is built yet: several cores, a faster clock, or the trader's turn as a hardware unit.</p>
+
+<h2 id="minority">The Minority Game</h2>
+<p>An odd number of traders each choose 0 or 1 every round, and those on the smaller side score. A trader holds 5 strategies, each a table over the last 6 rounds' outcomes, and plays whichever has done best. These are NetLogo's defaults for the model (<code>memory</code> 6, <code>strategies-per-agent</code> 5), and its default population is 501.</p>
+
+<h3>Rounds a second</h3>
+<div class="scroll"><table>
+<tr><th>What runs it</th><th class="n">101 traders</th><th class="n">501 traders</th><th class="n">1,501 traders</th></tr>
+<tr><td>NetLogo 7.0.3, headless, one thread of an i7-11800H</td><td class="n">5,580</td><td class="n">1,120</td><td class="n">324</td></tr>
+<tr><td>The game as plain F#, one thread of the same processor</td><td class="n">33,700</td><td class="n">9,200</td><td class="n">2,940</td></tr>
+<tr><td>Warp 11: one Forth core on the KV260, 100 MHz, traders as threads</td><td class="n">2,820</td><td class="n">569</td><td class="n">not built</td></tr>
+</table></div>
+
+<h3>Time for one trader's turn</h3>
+<p>The same figures as the time a round takes divided by the traders in it.</p>
+<div class="scroll"><table>
+<tr><th>What runs it</th><th class="n">101 traders</th><th class="n">501 traders</th><th class="n">1,501 traders</th></tr>
+<tr><td>NetLogo 7.0.3</td><td class="n">1.77 µs</td><td class="n">1.78 µs</td><td class="n">2.06 µs</td></tr>
+<tr><td>Plain F#</td><td class="n">0.29 µs</td><td class="n">0.22 µs</td><td class="n">0.23 µs</td></tr>
+<tr><td>Warp 11, one Forth core</td><td class="n">3.51 µs (351 cycles)</td><td class="n">3.51 µs (351 cycles)</td><td class="n">not built</td></tr>
+</table></div>
+
+<h3 id="same">What is and is not the same in the three</h3>
+<ul>
+<li><b>The same rule.</b> Each trader credits the strategies that would have won, takes up its best with ties broken at random, scores if it was on the smaller side, and chooses again. The Forth trader and the F# game are held to each other cell for cell; NetLogo's model is the one the F# game was written from.</li>
+<li><b>Not the same random numbers.</b> NetLogo draws from its own generator, and the F# game and the Forth trader from a generator a trader keeps. So the three do not play the same sequence of rounds, only rounds of the same work.</li>
+<li><b>NetLogo's model does more each tick.</b> It is run as it ships: besides the game, a tick moves every turtle, recolours it, works out the mean and the standard deviation of the scores, and adds a point to a plot. Headless, nothing is drawn. The F# game and the Forth program do the game alone and say each round's history and count.</li>
+<li><b>The board's figure is the whole machine's.</b> It counts every cycle from the host's start to the last score reaching the host's memory, messages and all, divided over the rounds by the cycle each round was said at.</li>
+</ul>
+
+<h2 id="board">The Warp 11 run</h2>
+<div class="scroll"><table>
+<tr><th>Build</th><th>Traders</th><th class="n">Rounds</th><th class="n">Cycles</th><th class="n">Time</th><th class="n">Cycles a round</th><th>Held to the F# game</th></tr>
+<tr><td><code>forth-minority</code>, run 1</td><td>101</td><td class="n">100</td><td class="n">3,587,146</td><td class="n">35.9 ms</td><td class="n">35,406</td><td>every round and every score</td></tr>
+<tr><td>run 2</td><td>101</td><td class="n">100</td><td class="n">3,585,724</td><td class="n">35.9 ms</td><td class="n">35,392</td><td>every round and every score</td></tr>
+<tr><td>run 3</td><td>101</td><td class="n">100</td><td class="n">3,587,509</td><td class="n">35.9 ms</td><td class="n">35,410</td><td>every round and every score</td></tr>
+<tr><td><code>forth-minority-501</code>, run 1</td><td>501</td><td class="n">100</td><td class="n">17,804,688</td><td class="n">178.0 ms</td><td class="n">175,671</td><td>every round and every score</td></tr>
+<tr><td>run 2</td><td>501</td><td class="n">100</td><td class="n">17,799,995</td><td class="n">178.0 ms</td><td class="n">175,681</td><td>every round and every score</td></tr>
+<tr><td>run 3</td><td>501</td><td class="n">100</td><td class="n">17,806,134</td><td class="n">178.1 ms</td><td class="n">175,691</td><td>every round and every score</td></tr>
+</table></div>
+<p>One core of 4 slots with a table of 128 threads (512 for 501 traders): the observer and the traders are its threads, and a trader that is not running is put away (<a href="away.html">Threads put away</a>). The market is block ROM in the bitstream, the random draw's two units are hardware, and what the observer says goes to the host's memory. With 101 traders: 5,390 LUTs (4.6% of the part), 16.5 block RAM tiles, 10 DSPs; 131.3 MHz reached where 100 was asked; the same design in the simulator is 3,589,277 cycles. With 501: 5,590 LUTs, 43 block RAM tiles, 134.0 MHz. A trader's turn costs the same 351 cycles at either size, so on one core the rounds a second fall as the traders rise.</p>
+
+<h2 id="how">How each was measured</h2>
+<div class="scroll"><table>
+<tr><th>What</th><th>How</th></tr>
+<tr><td>NetLogo</td><td><code>reference/netlogo-minority.sh</code>: the Minority Game from NetLogo's models library, through BehaviorSpace with no window. For each population: <code>setup</code>, 2,000 ticks to warm the Java runtime up, then 10,000 ticks whose seconds NetLogo's own <code>timer</code> reports. Three times over, the middle one taken (101 traders: 2.018, 1.792, 1.788 s; 501: 8.82, 8.983, 8.962 s; 1,501: 30.89, 30.892, 31.003 s). Java 25 from the path, one thread.</td></tr>
+<tr><td>Plain F#</td><td><code>dotnet run -c Release --project Warp11.Forth -- minority-software</code>: 2,000 rounds first, then 10,000 timed, one run.</td></tr>
+<tr><td>Warp 11</td><td><code>-- minority-board &lt;directory&gt;</code> writes the build; <code>forth_minority</code> on the board arms the host's memory, starts the game, waits and writes the rounds and the scores to files; <code>-- minority-check</code> holds them to the F# game. The design counts its own cycles, and every round's record carries the cycle it was said at. The app is loaded afresh for each run.</td></tr>
+</table></div>
+
+<h2 id="next">What should move the Warp 11 figure, none of it built</h2>
+<ul>
+<li><b>Several cores.</b> A core runs one instruction a cycle, so on one core a round is the traders' turns one after another. Traders on sixteen cores take their turns sixteen at a time.</li>
+<li><b>The clock.</b> The one-core build reached 131 MHz.</li>
+<li><b>The trader's turn as a hardware unit,</b> the way the Mandelbrot example's arithmetic left Forth for a lane: a turn is about 335 cycles, most of them two passes over five strategies.</li>
+</ul>
+
+<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
+</main>
+</body>
+</html>

@@ -29,7 +29,7 @@ dotnet run --project Warp11.Forth -- emit-parent out/ 64    # a core in a parent
 | `LayerBench.fs` | what stands on a core's ports in the Sim, and the twin beside every completed instruction |
 | `Programs.fs`, `Cases.fs` | the check programs — gcd, a running sum of squares, every operation — with their inputs and what must come out |
 | `LayerChecks.fs`, `Main.fs` | the checks |
-| `Minority.fs` | the Minority Game, the first model on threads: the game in plain F#, a trader in Forth that keeps its state in cells of its own, traders on the twin held to the game, and twelve of them on a core with two slots |
+| `Minority.fs` | the Minority Game, the first model on threads: the game in plain F#; a trader in Forth that keeps its state in cells of its own; an observer in Forth that spawns the traders, runs each round and gathers what they choose; traders on the twin held to the game; and the whole game on one core with fewer slots than traders, every round and every score the game's |
 
 ## A core
 
@@ -332,11 +332,39 @@ second, on cores of 2 to 8 slots with a thread table.
 is sent a number and branches on it, and memory too large for the stack
 is a window the thread reads at a place it was spawned with.
 `Minority.fs` is the worked example, a trader of the Minority Game with
-14 cells. `dotnet run --project Warp11.Forth -- minority` prints what a
-trader's turn costs on the twin, and `-- checks <phrase>` runs the checks
+15 cells, and beside it the observer, whose list of the traders' names is
+a window and whose one variable is in `data`. `dotnet run --project
+Warp11.Forth -- minority` prints what a trader's turn costs on the twin
+and what a round of 101 traders costs on a core. `-- minority-board <dir>`
+writes the build directory for the KV260 (one core, the market in block
+ROM, the random draw's units in hardware, the rounds and scores in the
+host's memory), `-- minority-sim` runs that design in the simulator,
+`runtime/host/src/bin/forth_minority.rs` runs it on the board and
+`-- minority-check <cycles> <rounds> <scores>` holds the two files it
+writes to the game in F#. And `-- checks <phrase>` runs the checks
 whose name has the phrase. The checks share nothing and run on every
 processor at once, each printed in its place; `-- one-at-a-time` runs
 them in turn, for when one of them is to be watched.
+
+**A model's interface.** A program may say, outside any definition, how
+its variables are shown and which of its words are buttons:
+
+```forth
+1 501 2 101 slider number   \ a variable with a least, a most, a step and a start
+monitor history             \ a variable, shown
+plot ones                   \ a variable, drawn against `ticks`
+button setup                \ a word
+forever button go           \ a word run again and again
+```
+
+The compiler records them (`ForthProgram.widgets`, and `variables` with
+each one's word of the `data` window and what it starts as) and lays
+nothing for them: they are for whoever shows the model, which is
+`Warp11.ForthView`. A design that serves `data` with
+`OnBoard.variablesBehind` lets the host read and set the variables
+while the core runs. `Repl.Session` takes a declaration typed at the
+prompt, and `Begin`, `LinePassed` and `LineDone` run a line without
+waiting for it, which is what a button that runs `go` forever is.
 
 **More threads than slots.** A build may state `threads` beside `slots`,
 with a store for the stacks put away and how long a thread keeps a slot:
@@ -344,6 +372,13 @@ with a store for the stacks put away and how long a thread keeps a slot:
 ```fsharp
 let build = { ForthBuild.allBlock 4 with threads = 1024; store = 16384; stay = 1024 }
 ```
+
+A core may have a thread table and the debug port both. A thread the
+debugger has stopped, or that is at a break, keeps its slot until it is
+let go, so a break that many threads reach fills the slots and nothing
+else runs until one is let go. A read says which thread a slot holds
+(`ThreadSeen.number`), and `Session.OwnCells` gives a stopped thread's
+own cells by name.
 
 A thread is then known by its number in a table, which is what its name
 carries. A thread that is not running has its record and its stacks put
