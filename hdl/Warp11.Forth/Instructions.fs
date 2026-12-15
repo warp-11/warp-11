@@ -15,6 +15,13 @@ let literalWidth = 15
 /// Bits naming an external operation.
 let externalIndexWidth = 8
 
+/// External operations a core kind may have: an instruction with the top
+/// bit of that field set is an own cell's.
+let externalOperationsMost = 1 <<< (externalIndexWidth - 1)
+
+/// Bits of an own cell's place that its instruction carries.
+let ownPlaceWidth = 6
+
 /// What a compute instruction makes the new top of the data stack from the
 /// old top (`T`), the cell under it (`N`) and the top of the return stack
 /// (`R`). Declaration order is the encoding.
@@ -68,6 +75,18 @@ type External =
       takesResult: bool
       dataMove: int }
 
+/// An own cell, one of those under a thread's data stack, read or written.
+/// One instruction; a read may take the core two cycles.
+type Own =
+    { /// The cell is written from the stack; otherwise it is read onto it.
+      writes: bool
+      /// Where the cell is in the thread's data stack. `None` when the top
+      /// of the stack says: a read then puts the cell in its place, and a
+      /// write stores the cell under it and leaves that cell on top.
+      place: int option
+      /// `pc` := `R`, and the return stack drops one.
+      returns: bool }
+
 type Instruction =
     | Literal of value: int
     | Jump of address: int
@@ -75,6 +94,7 @@ type Instruction =
     | Call of address: int
     | Compute of Compute
     | External of External
+    | Own of Own
 
 let compute operation =
     { operation = operation
@@ -125,7 +145,18 @@ let encode (instruction: Instruction) : int =
         ||| bit e.returns 11
         ||| bit e.takesResult 10
         ||| (moveBits "the data stack" e.dataMove <<< 8)
-        ||| inRange "external operation" externalIndexWidth e.index
+        ||| inRange "external operation" (externalIndexWidth - 1) e.index
+    | Own o ->
+        let dataMove = if o.writes then -1 elif o.place.IsSome then 1 else 0
+
+        0x7000
+        ||| bit o.returns 11
+        ||| bit (not o.writes) 10
+        ||| (moveBits "the data stack" dataMove <<< 8)
+        ||| externalOperationsMost
+        ||| (match o.place with
+             | Some place -> inRange "own cell's place" ownPlaceWidth place
+             | None -> 1 <<< ownPlaceWidth)
 
 /// The instruction a word encodes, or `None` for a word that is not one: a
 /// free operation code, or a stack move of two.
@@ -152,6 +183,13 @@ let decode (word: int) : Instruction option =
                           returnMove = returnMove }
                 )
             | _ -> None
+        | _ when flag (externalIndexWidth - 1) ->
+            let own =
+                { writes = not (flag 10)
+                  place = if flag ownPlaceWidth then None else Some(word &&& ((1 <<< ownPlaceWidth) - 1))
+                  returns = flag 11 }
+
+            if encode (Own own) = word then Some(Own own) else None
         | _ ->
             moveOf ((word >>> 8) &&& 3)
             |> Option.map (fun dataMove ->

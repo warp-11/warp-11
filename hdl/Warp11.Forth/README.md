@@ -29,7 +29,7 @@ dotnet run --project Warp11.Forth -- emit-parent out/ 64    # a core in a parent
 | `LayerBench.fs` | what stands on a core's ports in the Sim, and the twin beside every completed instruction |
 | `Programs.fs`, `Cases.fs` | the check programs — gcd, a running sum of squares, every operation — with their inputs and what must come out |
 | `LayerChecks.fs`, `Main.fs` | the checks |
-| `Minority.fs` | the Minority Game, the first model on actors: the game in plain F#, a trader's handler in Forth, the handler on the twin held to the game |
+| `Minority.fs` | the Minority Game, the first model on threads: the game in plain F#, a trader in Forth that keeps its state in cells of its own, traders on the twin held to the game, and twelve of them on a core with two slots |
 
 ## A core
 
@@ -295,39 +295,48 @@ message to the core's `address` whose one cell is where the thread begins,
 is the smallest parent that does it; `BENCHMARKS.md` is the log of what
 the benchmarks there measured.
 
-**Actors, in the compiler and the twin so far.** An actor is a row of
-cells with a mailbox; a message for it borrows a thread slot and runs a
-handler to its end (`notes/ACTORS.md` is the plan). A kind states the
-cells an actor owns, and memory each actor owns that the parent serves:
-
-```fsharp
-OwnCells(16, unsignedInt 32)
-OwnWindow("says", 512, unsignedInt 1, ReadOnly)
-```
+**An actor is a thread that keeps cells of its own.** A program declares
+them outside any definition, and every thread it makes has them, under
+its data stack where nothing the thread pushes or drops reaches:
 
 ```forth
-own score                 \ one cell every actor owns
+own score                 \ one cell
 5 own scores              \ a run of five
 
 : turn ( history minority -- )
   score own@ 1+ score own!
+  0 scores 2 + own!       \ the third of the run: the place is worked out
   with score own@ tally send ;
-handler                   \ marks the word before it
 
-with 3 1 someone tell turn    \ a message that names its handler
-with 3 1 someone send         \ a plain one: the actor's default handler runs
-become turn                   \ in a handler: the default from now on
+: trader ( score -- )
+  score own!
+  begin receive ( history minority ) turn again ;
 ```
 
-The compiler refuses `receive` in a word a handler calls, `spawn` of a
-handler, a `tell` whose cells are not the handler's count, and an own
-cell reached from a thread. `forthCore` refuses a kind that states own
-cells. Rows of actors were built in the core on 2026-12-14 and taken out
-the same day for one kind of thing, a thread that is put away when it
-sleeps (`notes/SLEEPING_THREADS.md`); these words change with that plan's
-third increment. `dotnet run --project Warp11.Forth -- minority` prints
-what a trader's turn costs on the twin, and `-- checks <phrase>` runs the
-checks whose name has the phrase.
+`score own@` and `score own!` are one instruction each, which carries the
+cell's place. A name alone pushes the place, and then `own@` and `own!`
+take it from the stack, for a run. The cells start as whatever the
+thread's slot last held, so a thread sets its own, from what it was
+spawned with or otherwise. They go with the thread when it is put away
+and come back with it (see below), being cells of its stack. A program
+has up to 63.
+
+A write is a cycle. A read is two with the data stack's own read, or one
+where the build states `ownRead = Apart`, which reads each data stack in a
+second place and so needs it in LUT memory. On the KV260 part with 32-bit
+cells that is 54 to 156 LUTs a core for the first and 169 to 552 for the
+second, on cores of 2 to 8 slots with a thread table.
+
+`handler`, `tell` and `become` are gone, and with them the port kinds
+`OwnCells` and `OwnWindow`: a thread that takes several kinds of message
+is sent a number and branches on it, and memory too large for the stack
+is a window the thread reads at a place it was spawned with.
+`Minority.fs` is the worked example, a trader of the Minority Game with
+14 cells. `dotnet run --project Warp11.Forth -- minority` prints what a
+trader's turn costs on the twin, and `-- checks <phrase>` runs the checks
+whose name has the phrase. The checks share nothing and run on every
+processor at once, each printed in its place; `-- one-at-a-time` runs
+them in turn, for when one of them is to be watched.
 
 **More threads than slots.** A build may state `threads` beside `slots`,
 with a store for the stacks put away and how long a thread keeps a slot:

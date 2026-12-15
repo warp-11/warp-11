@@ -178,15 +178,22 @@ let forthKindOf (kind: Warp11.Forth.Ports.ForthKind) (depths: StackDepths) : For
             | StreamOut(portName, fields) -> k.streamOut portName fields |> ignore
             | Window(portName, words, word, access) -> k.window portName words word access |> ignore
             | Runs(portName, words, word, most) -> k.runs portName words word most |> ignore
-            | Destination portName -> k.destination portName |> ignore
-            | OwnCells _
-            | OwnWindow _ -> failwith $"core kind '{kind.name}' holds actors, which the core does not build yet")
+            | Destination portName -> k.destination portName |> ignore)
 
 /// Where one of the layer's memories lives. Either is read in the cycle
 /// after it is addressed, so a program and the turn cannot tell.
 type MemoryStorage =
     | InBlock
     | InLutMemory
+
+/// How a thread's own cells, which lie under its data stack, are read.
+type OwnRead =
+    /// With the read the data stack has, aimed a cycle ahead: two cycles a
+    /// read, and no memory added.
+    | WithTheStack
+    /// With a read of their own: one cycle, and each data stack read in two
+    /// places, which LUT memory does and a block does not.
+    | Apart
 
 /// How a core and its layer are built. The application states it.
 type ForthBuild =
@@ -206,6 +213,8 @@ type ForthBuild =
       records: MemoryStorage
       dataStack: MemoryStorage
       returnStack: MemoryStorage
+      /// How own cells are read, where the program has any.
+      ownRead: OwnRead
       answers: MemoryStorage
       code: MemoryStorage
       /// The ring of runnable slots and the ring of free ones.
@@ -248,6 +257,7 @@ type ForthBuild =
           records = InBlock
           dataStack = InBlock
           returnStack = InBlock
+          ownRead = WithTheStack
           answers = InBlock
           code = InBlock
           ring = InBlock
@@ -350,6 +360,24 @@ type private ThreadTable =
       wakes: Expr
       wakesSlot: Expr }
 
+/// A thread's own cells in the third stage, where the program has any.
+type private OwnPath =
+    { /// The instruction reads or writes an own cell.
+      is: Expr
+      reads: Expr
+      writes: Expr
+      /// Where the cell is in the thread's data stack.
+      place: Expr
+      /// The place is the top of the stack, not in the instruction.
+      onTop: Expr
+      /// The first of a read's two cycles: the stack's read is aimed at
+      /// the cell and nothing else happens.
+      aims: Expr
+      /// Set for the second of them, where a read has two.
+      aimed: Expr option
+      /// The cell read.
+      cell: Expr }
+
 let private memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) (wordBits: int) =
     match storage with
     | InBlock -> blockMem name addressBits wordBits
@@ -398,6 +426,9 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
     if tabled && build.stay < 1 then
         failwith $"core kind '{name}': a thread table needs `stay`, the cycles a thread has its slot before it may be put away"
+
+    if program.ownCells > 0 && build.ownRead = Apart && build.dataStack = InBlock then
+        failwith $"core kind '{name}': own cells read apart need the data stack in LUT memory, which is read in two places at once; a block is not"
 
     if build.mailPool < kind.depths.mailbox then
         failwith $"core kind '{name}': a thread may hold %d{kind.depths.mailbox} cells of messages and the core's pool is %d{build.mailPool}"
@@ -1193,8 +1224,52 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let isBound = wireBit "is_destination"
             bound |> List.fold (fun any (is, _) -> any ||| is) (lit 0UL 1) ==> isBound
+            // An own cell is an external instruction with bit 7 set, which
+            // no port's operation has. The place is its low bits, or the
+            // top of the stack when bit 6 says so; a read takes a result
+            // and a write does not.
+            let own =
+                if program.ownCells = 0 then
+                    None
+                else
+                    let isOwn = wireBit "is_own_cell"
+                    (isExternal &&& flag 7) ==> isOwn
+                    let reads = wireBit "own_reads"
+                    (isOwn &&& takesResult) ==> reads
+                    let writes = wireBit "own_writes"
+                    (isOwn &&& bnot takesResult) ==> writes
+                    let inInstruction = min dataBits 6
+                    let place = wire "own_place" dataBits
+                    mux (flag 6) (slice (dataBits - 1) 0 top) (pad dataBits (slice (inInstruction - 1) 0 instruction)) ==> place
+                    let aims = wireBit "own_aims"
+
+                    let aimed =
+                        match build.ownRead with
+                        | WithTheStack ->
+                            let aimed = regBit "own_aimed"
+                            (reads &&& bnot aimed) ==> aims
+                            Some aimed
+                        | Apart ->
+                            lit 0UL 1 ==> aims
+                            None
+
+                    Some
+                        { is = isOwn
+                          reads = reads
+                          writes = writes
+                          place = place
+                          onTop = flag 6
+                          aims = aims
+                          aimed = aimed
+                          cell = wire "own_cell" cellWidth }
+
+            let withOwn (pick: OwnPath -> Expr) (rest: Expr) =
+                match own with
+                | Some path -> pick path ||| rest
+                | None -> rest
+
             let isImmediate = wireBit "is_immediate"
-            (isOwnName ||| isOwnCore ||| isEnd ||| isBound) ==> isImmediate
+            withOwn (fun path -> path.is) (isOwnName ||| isOwnCore ||| isEnd ||| isBound) ==> isImmediate
             let sendSpills = wireBit "send_spills"
 
             let isPut = wireBit "is_put"
@@ -1990,7 +2065,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             ==> answerCell
 
             let more = wireBit "receive_more"
-            (isExternal &&& isReceive &&& bnot (slice (answerWidth - 1) (answerWidth - 1) answer)) ==> more
+            withOwn (fun path -> path.aims) (isExternal &&& isReceive &&& bnot (slice (answerWidth - 1) (answerWidth - 1) answer)) ==> more
 
             let nameOf (creator: bool) (slot: Expr) (count: Expr) =
                 messageAddress cellWidth node (cat (lit (if creator then 1UL else 0UL) 1) (cat slot count))
@@ -2060,6 +2135,11 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             let newTop = wire "new_top" cellWidth
 
+            let ownOr (pick: OwnPath -> Expr -> Expr) (rest: Expr) =
+                match own with
+                | Some path -> pick path rest
+                | None -> rest
+
             mux
                 isLiteral
                 (cat (lit 0UL (cellWidth - literalWidth)) (slice (literalWidth - 1) 0 instruction))
@@ -2067,11 +2147,13 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                     (isExternal &&& isOwnName)
                     ownName
                     (mux (isExternal &&& isOwnCore) ownCore (mux (isExternal &&& isBound) boundTo (mux (isExternal &&& takesResult) answerCell computed))))
+            |> ownOr (fun path rest -> mux path.reads (mux path.aims top path.cell) rest)
             ==> newTop
 
             let dataMove = wire "data_move" 2
 
             mux isLiteral (lit 1UL 2) (mux isBranch (lit 3UL 2) (mux isCompute (slice 8 7 instruction) (mux isExternal (slice 9 8 instruction) (lit 0UL 2))))
+            |> ownOr (fun path rest -> mux path.aims (lit 0UL 2) rest)
             ==> dataMove
 
             let returnMove = wire "return_move" 2
@@ -2134,7 +2216,15 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             ((valid2 &&& (spent ||| building2 ||| debugging2 ||| woke2)) ||| wakeWants ||| buildWants ||| debugWants ||| frozen)
             ==> givesWay
 
-            (if build.slice = 0 then lit 0UL 1 else completes &&& bnot ends &&& bnot givesWay) ==> stays
+            // A thread that has aimed the stack's read at an own cell keeps
+            // the stage for the cycle that takes it, whoever waits: what
+            // waits goes by `can_take`, which a kept stage holds off.
+            (if build.slice = 0 then lit 0UL 1 else completes &&& bnot ends &&& bnot givesWay)
+            |> withOwn (fun path -> completes &&& path.aims)
+            ==> stays
+
+            own
+            |> Option.iter (fun path -> path.aimed |> Option.iter (fun aimed -> (completes &&& path.aims) ==> aimed))
             // A debug turn for the very thread the third stage is running
             // waits a cycle, for that thread's record to be written.
             (valid2 &&& (stays ||| (debugging2 &&& turnThere &&& eq slot2 slot3))) ==> hold2
@@ -2146,11 +2236,29 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let writesNext = isLiteral ||| (isCompute &&& flag 10) ||| (isExternal &&& eq dataMove 1UL)
             let pushedPointer = wire "build_pointer" dataBits
             (dataPointer + 1UL) ==> pushedPointer
+            // An own cell is written through the stack's one write, which
+            // an instruction that drops a cell leaves free: the top, or the
+            // cell under it when the place is the top. While a thread is
+            // being made the instruction read is not one it is running,
+            // and the write is the thread creator's.
+            let dataWriteAt = mux stacks pushedPointer (dataPointerNext |> ownOr (fun path rest -> mux path.writes path.place rest))
+            let dataWritten = top |> ownOr (fun path rest -> mux (path.writes &&& path.onTop &&& bnot stacks) next rest)
+            let dataWrites = withOwn (fun path -> completes &&& path.writes) ((completes &&& writesNext) ||| stacks)
+
             match table, dataStack with
-            | Some threads, _ ->
-                writeApart threads "data" threads.dataBuffers dataBits (cat slot3 (mux stacks pushedPointer dataPointerNext)) top ((completes &&& writesNext) ||| stacks) threads.writesData
-            | None, Some stack -> memWrite stack (cat slot3 (mux stacks pushedPointer dataPointerNext)) top ((completes &&& writesNext) ||| stacks)
+            | Some threads, _ -> writeApart threads "data" threads.dataBuffers dataBits (cat slot3 dataWriteAt) dataWritten dataWrites threads.writesData
+            | None, Some stack -> memWrite stack (cat slot3 dataWriteAt) dataWritten dataWrites
             | None, None -> ()
+
+            // The cell read: what the stack's read brings a cycle after it
+            // was aimed, or a read of the slot's stack on its own.
+            own
+            |> Option.iter (fun path ->
+                match build.ownRead, table, dataStack with
+                | WithTheStack, _, _ -> next ==> path.cell
+                | Apart, Some threads, _ -> selectIndexed slot3 [ for memory in threads.dataBuffers -> memRead memory path.place ] ==> path.cell
+                | Apart, None, Some stack -> memRead stack (cat slot3 path.place) ==> path.cell
+                | Apart, None, None -> ())
 
             let returnCell = wire "return_cell" cellWidth
             mux isCall (pad cellWidth following) top ==> returnCell
@@ -2166,7 +2274,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             top ==> nextCell
             (stays &&& writesReturn) ==> returnKept
             returnCell ==> returnKeptCell
-            mux stays (cat slot3 dataPointerNext) (cat slot2 (mux debugRead2 debugIndex (dataPointerOf recordRead))) ==> nextAt
+            mux stays (cat slot3 (dataPointerNext |> ownOr (fun path rest -> mux path.aims path.place rest))) (cat slot2 (mux debugRead2 debugIndex (dataPointerOf recordRead))) ==> nextAt
             mux stays (cat slot3 returnPointerNext) (cat slot2 (mux debugRead2 debugReturnIndex (returnPointerOf recordRead))) ==> returnTopAt
             mux stays (slice (fetchBits - 1) 0 nextPc) (slice (fetchBits - 1) 0 recordRead) ==> fetch
             // With a thread table, the part of a record that says which
@@ -2199,7 +2307,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                      | Some threads -> cat threads.thread threads.record)
                  <| mux
                     starts
-                    (started (pack builtPc (zero cellWidth) (zero dataBits) (zero returnBits) (zero 1) startedAt))
+                    (started (pack builtPc (zero cellWidth) (lit (uint64 program.ownCells) dataBits) (zero returnBits) (zero 1) startedAt))
                     (mux
                         stacks
                         (kept (pack pc cell3 pushedPointer returnPointer (zero 1) generation))

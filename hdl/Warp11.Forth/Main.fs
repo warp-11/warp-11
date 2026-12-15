@@ -12,16 +12,18 @@ open Warp11.Forth.Bench
 open Warp11.Forth.Programs
 open Warp11.Forth.Cases
 
-let private check (name: string) (run: unit -> string option) : bool =
-    let outcome =
-        try
-            run ()
-        with
-        | ForthError message -> Some $"refused: {message}"
-        | StackFault message -> Some $"stack fault: {message}"
-        | Kernels.KernelError(line, message) -> Some $"refused: line %d{line}: {message}"
-        | Failure message -> Some $"failed: {message}"
+/// What is wrong, if anything, where a check that throws is a check that
+/// fails.
+let private outcomeOf (run: unit -> string option) : string option =
+    try
+        run ()
+    with
+    | ForthError message -> Some $"refused: {message}"
+    | StackFault message -> Some $"stack fault: {message}"
+    | Kernels.KernelError(line, message) -> Some $"refused: line %d{line}: {message}"
+    | Failure message -> Some $"failed: {message}"
 
+let private shown (name: string) (outcome: string option) : bool =
     match outcome with
     | None ->
         printfn $"  ok    {name}"
@@ -53,7 +55,7 @@ let private encodingRoundTrips () =
                                         writeReturn = writeReturn
                                         dataMove = dataMove
                                         returnMove = returnMove }
-          for index in [ 0; 1; 255 ] do
+          for index in [ 0; 1; externalOperationsMost - 1 ] do
               for returns in flags do
                   for takesResult in flags do
                       for dataMove in moves ->
@@ -61,7 +63,14 @@ let private encodingRoundTrips () =
                               { index = index
                                 returns = returns
                                 takesResult = takesResult
-                                dataMove = dataMove } ]
+                                dataMove = dataMove }
+          for writes in flags do
+              for place in [ None; Some 1; Some 63 ] do
+                  for returns in flags ->
+                      Own
+                          { writes = writes
+                            place = place
+                            returns = returns } ]
 
     every
     |> List.tryPick (fun instruction ->
@@ -71,18 +80,32 @@ let private encodingRoundTrips () =
         elif decode word <> Some instruction then Some $"%A{instruction} encodes to 0x%04x{word}, which decodes to %A{decode word}"
         else None)
 
-/// A kind whose cores hold actors, each owning two cells.
-let private actorsKind =
-    { name = "ForthActors"
+/// A kind with nothing to reach: its threads keep cells of their own.
+let private keepingKind =
+    { name = "ForthKeeping"
       cellWidth = 16
-      ports = [ OwnCells(2, unsignedInt 16) ] }
+      ports = [] }
 
-/// A handler started on the twin with `cells` and run to its end: how
-/// the thread was left, and its actor's own cells.
-let private handled (program: ForthProgram) (word: string) (cells: uint64 list) : TwinState * uint64[] =
-    let twin = twinOf actorsKind program
-    let bench = Bench(actorsKind, Prompt, [], [])
-    let handler = program.handlers |> List.find (fun handler -> handler.word = word)
+let private keepingSource =
+    """
+own total
+own last
+3 own each
+
+: add ( a b -- ) + dup last own!  total own@ + total own! ;
+: third ( n -- ) each 2 + own! ;
+: fetched ( -- n ) each 2 + own@ ;
+: keeper ( a b -- ) 0 total own!  2dup add add  5 third  fetched total own@ + total own! ;
+: main ( -- ) ;
+"""
+
+/// A thread on the twin keeps cells under its stack: named ones, and one
+/// reached at a place it works out.
+let private ownCellsOnTheTwin () =
+    let program = compileWith keepingKind keepingSource [ "keeper" ]
+    let twin = twinOf keepingKind program
+    let bench = Bench(keepingKind, Prompt, [], [])
+    let keeper = program.words |> List.find (fst >> (=) "keeper") |> snd
 
     let rec run (state: TwinState) (left: int) =
         if state.ended || left = 0 then
@@ -94,49 +117,19 @@ let private handled (program: ForthProgram) (word: string) (cells: uint64 list) 
             bench.Commit(drive, answer)
             run (step twin state answer) (left - 1)
 
-    run { startAt twin handler.address cells with name = 0x4000UL; named = 0x0800UL } 1000, bench.Memory ownCells
+    let ended = run (startAt twin keeper [ 3UL; 4UL ]) 1000
+    let cells = [ for place in 1 .. program.ownCells -> ended.dataStack[place] ]
 
-let private actorSource =
-    """
-own total
-own last
-
-: add ( a b -- ) + dup last own!  total own@ + total own! ;
-handler
-
-: pass ( a b -- ) with over over self tell add 2drop ;
-handler
-
-: plain ( n -- ) with dup self send drop ;
-handler
-
-: change ( -- ) become add ;
-handler
-
-: main ( -- ) ;
-"""
-
-/// What handlers do on the twin: keep their actor's cells, send a message
-/// that names its handler or one that does not, and replace the default.
-let private handlersOnTheTwin () =
-    let program = compile actorsKind actorSource
-    let address (word: string) = program.handlers |> List.find (fun handler -> handler.word = word) |> fun handler -> uint64 handler.address
-    let added, cells = handled program "add" [ 3UL; 4UL ]
-    let passed, _ = handled program "pass" [ 3UL; 4UL ]
-    let sentPlain, _ = handled program "plain" [ 9UL ]
-    let changed, _ = handled program "change" []
-
-    if program.owned <> [ "total", 0; "last", 1 ] then Some $"own cells are placed %A{program.owned}"
-    elif not added.ended || cells <> [| 7UL; 7UL |] then Some $"`add` of 3 and 4 ended %b{added.ended} and left its actor's cells %A{cells}"
-    elif passed.sent <> [ [ 0x4800UL; address "add"; 3UL; 4UL ] ] then Some $"`pass` sent %A{passed.sent}; a named message is its marked destination, the word and then its cells"
-    elif sentPlain.sent <> [ [ 0x4000UL; 9UL ] ] then Some $"`plain` sent %A{sentPlain.sent}; a plain message is its destination and its cells"
-    elif changed.became <> Some(address "add", 2UL) then Some $"`change` left %A{changed.became}; `become add` gives the word's address and the two cells it takes"
+    if program.owned <> [ "total", 1; "last", 2; "each", 3 ] || program.ownCells <> 5 then
+        Some $"own cells are placed %A{program.owned}, %d{program.ownCells} in all"
+    elif not ended.ended then Some "the thread did not end"
+    elif cells[0] <> 19UL || cells[1] <> 7UL || cells[4] <> 5UL then Some $"the thread left its cells %A{cells}; they must be 19, 7 and at the fifth 5"
+    elif ended.dataPointer <> program.ownCells then Some $"the thread ended with its stack at %d{ended.dataPointer}; its own cells are %d{program.ownCells}"
     else None
 
 /// A program the compiler must refuse, and a phrase its refusal must carry.
 let private refusals =
     let plain = operationsKind 16
-    let actors = actorsKind
 
     [ "a stack comment whose counts are wrong", plain, ": twice ( n -- n n n ) dup ; : main begin 1 twice 2drop again ;", "says"
       "an `if` whose sides leave different depths", plain, ": main begin 1 if 2 then again ;", "two sides"
@@ -150,20 +143,12 @@ let private refusals =
       "an entry word that takes cells", plain, ": main drop ;", "empty stack"
       "a word that returns with its own cells on the return stack", plain, ": keep ( n -- ) >r ; : main begin 1 keep again ;", "return stack"
       "a program with no entry word", plain, ": other ( -- ) ;", "main"
-      "own cells in a kind whose cores hold no actors", plain, "own x : main ;", "states none"
-      "more own cells than an actor owns", actors, "3 own x : main ;", "owns 2"
-      "an own cell with a word's name", actors, "own x : x ; : main ;", "another name"
-      "`handler` with no word before it", actors, "handler : main ;", "follows"
-      "a handler with no stack comment", actors, ": h drop ; handler : main ;", "stack comment"
-      "a handler that leaves a cell", actors, ": h ( a -- a ) ; handler : main ;", "empty stack"
-      "the entry word as a handler", actors, ": main ( -- ) ; handler", "cannot be a handler"
-      "`tell` of a word that is not a handler", actors, ": w ( a -- ) drop ; : main with 1 self tell w ;", "not marked"
-      "`tell` with the wrong number of cells", actors, ": h ( a b -- ) 2drop ; handler : main with 1 self tell h ;", "says it takes"
-      "`tell` in a kind whose cores hold no actors", plain, ": h ( -- ) ; handler : main with self tell h ;", "states no own cells"
-      "`spawn` of a handler", actors, ": h ( a -- ) drop ; handler : main with 1 this-core spawn h ;", "is a handler"
-      "`receive` in a word a handler runs", actors, ": wait ( -- n ) receive ; : h ( -- ) wait drop ; handler : main ;", "does not wait"
-      "an own cell reached from a thread", actors, "own x : peek ( -- n ) x own@ ; : main peek drop ;", "as a thread"
-      "`become` from a thread", actors, ": h ( -- ) ; handler : main become h ;", "as a thread" ]
+      "an own cell with a word's name", plain, "own x : x ; : main ;", "another name"
+      "an own cell declared twice", plain, "own x own x : main ;", "more than once"
+      "an own cell of no cells", plain, "0 own x : main ;", "one at least"
+      "more own cells than an instruction can place", plain, "64 own x : main ;", "63"
+      "`own@` in a program with no own cells", plain, ": main begin 1 own@ drop again ;", "declares none"
+      "`handler`, which is gone", plain, ": h ( -- ) ; handler : main ;", "handler" ]
 
 let private refuses (kind: ForthKind) (source: string) (phrase: string) () =
     try
@@ -217,35 +202,46 @@ let private depthsHold (case: Case) () =
         None
 
 /// Every check whose name has `only` in it, run; each whether it held.
-let private checks (only: string) =
-    let check (name: string) (run: unit -> string option) = if name.Contains only then [ check name run ] else []
+/// The checks whose name has `only`, each run and printed. They share
+/// nothing, so with `together` they run on every processor at once; each
+/// is still printed in its place, as soon as all before it are done.
+let private checks (together: bool) (only: string) =
+    let check (name: string) (run: unit -> string option) = if name.Contains only then [ name, run ] else []
 
-    [ yield! check "every instruction encodes to 16 bits and decodes to itself" encodingRoundTrips
+    let listed =
+      [ yield! check "every instruction encodes to 16 bits and decodes to itself" encodingRoundTrips
 
-      for label, kind, source, phrase in refusals do
-          yield! check $"refused: {label}" (refuses kind source phrase)
+        for label, kind, source, phrase in refusals do
+            yield! check $"refused: {label}" (refuses kind source phrase)
 
-      yield! check "handlers on the twin: own cells, a named message, a plain one, `become`" handlersOnTheTwin
+        yield! check "own cells on the twin: named ones and one at a place worked out" ownCellsOnTheTwin
 
-      for case in cases do
-          yield! check $"{case.label}: the twin computes it" (twinComputes case Prompt)
-          yield! check $"{case.label}: the twin computes it through stalls" (twinComputes case (Stalling 3))
-          yield! check $"{case.label}: derived stack depths are the depths reached" (depthsHold case)
+        for case in cases do
+            yield! check $"{case.label}: the twin computes it" (twinComputes case Prompt)
+            yield! check $"{case.label}: the twin computes it through stalls" (twinComputes case (Stalling 3))
+            yield! check $"{case.label}: derived stack depths are the depths reached" (depthsHold case)
 
-      for label, run in LayerChecks.checks do
-          yield! check label run
+        for label, run in LayerChecks.checks do
+            yield! check label run
 
-      for label, run in Benchmarks.recursionChecks do
-          yield! check label run
+        for label, run in Benchmarks.recursionChecks do
+            yield! check label run
 
-      for label, run in Mandelbrot.checks do
-          yield! check label run
+        for label, run in Mandelbrot.checks do
+            yield! check label run
 
-      for label, run in Minority.checks do
-          yield! check label run
+        for label, run in Minority.checks do
+            yield! check label run
 
-      for label, run in KernelChecks.checks do
-          yield! check label run ]
+        for label, run in KernelChecks.checks do
+            yield! check label run ]
+
+    if together then
+        listed
+        |> List.map (fun (name, run) -> name, System.Threading.Tasks.Task.Run(fun () -> outcomeOf run))
+        |> List.map (fun (name, outcome) -> shown name outcome.Result)
+    else
+        listed |> List.map (fun (name, run) -> shown name (outcomeOf run))
 
 let private report () =
     for case in cases do
@@ -572,14 +568,21 @@ let main argv =
         0
     | [ "checks"; only ] ->
         printfn $"Warp 11 Forth: the living checks named '{only}'"
-        let results = checks only
+        let results = checks true only
+        let failed = results |> List.filter not |> List.length
+        printfn ""
+        printfn $"%d{results.Length - failed} of %d{results.Length} checks hold"
+        if failed = 0 then 0 else 1
+    | [ "one-at-a-time" ] ->
+        printfn "Warp 11 Forth: the living checks, one at a time"
+        let results = checks false ""
         let failed = results |> List.filter not |> List.length
         printfn ""
         printfn $"%d{results.Length - failed} of %d{results.Length} checks hold"
         if failed = 0 then 0 else 1
     | _ ->
         printfn "Warp 11 Forth: the living checks"
-        let results = checks ""
+        let results = checks true ""
         printfn ""
         report ()
         LayerChecks.report ()

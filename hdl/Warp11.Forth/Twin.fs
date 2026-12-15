@@ -29,12 +29,6 @@ type TwinState =
       /// Messages let go and not yet collected by whoever runs the twin:
       /// each its destination and then its cells as written.
       sent: uint64 list list
-      /// The bit a destination carries when its message names its handler,
-      /// which whoever starts the thread states.
-      named: uint64
-      /// The default handler the thread last gave its actor, for whoever
-      /// runs the twin to keep: the word's address and the cells it takes.
-      became: (uint64 * uint64) option
       /// The thread has ended and runs nothing more.
       ended: bool }
 
@@ -84,7 +78,7 @@ let stackWords (depth: int) = 1 <<< bitsToHold (depth + 1)
 let start (twin: Twin) : TwinState =
     { top = 0UL
       dataStack = Array.zeroCreate (stackWords twin.program.dataDepth)
-      dataPointer = 0
+      dataPointer = twin.program.ownCells
       returnStack = Array.zeroCreate (stackWords twin.program.returnDepth)
       returnPointer = 0
       pc = 0
@@ -95,8 +89,6 @@ let start (twin: Twin) : TwinState =
       destination = 0UL
       making = []
       sent = []
-      named = 0UL
-      became = None
       ended = false }
 
 /// A thread about to run the word at `address` with `cells` on its stack,
@@ -150,9 +142,7 @@ let drive (twin: Twin) (state: TwinState) : Drive =
             Asking(port, List.map2 fieldOfCell formats cells, not state.issued)
         | WriteWord port ->
             match findPort twin.kind port with
-            | Some(Window(_, words, word, _))
-            | Some(OwnWindow(_, words, word, _))
-            | Some(OwnCells(words, word)) ->
+            | Some(Window(_, words, word, _)) ->
                 Writing(port, state.top &&& cellMask (indexWidthOf words), fieldOfCell word next)
             | _ -> failwith $"'{port}' is not a window"
         | Receive -> Receiving
@@ -161,8 +151,6 @@ let drive (twin: Twin) (state: TwinState) : Drive =
         | OwnName
         | OwnCore
         | SendTo
-        | TellTo
-        | Become
         | Break
         | EndThread -> Quiet
     | _ -> Quiet
@@ -227,6 +215,27 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
             c.returnMove
             (if c.writeReturn then Some state.top else None)
             (if c.returns then returnAddress else state.pc + 1)
+    | Own o ->
+        let ending = o.returns && state.returnPointer = 0
+
+        let place =
+            match o.place with
+            | Some place -> place
+            | None -> int (state.top &&& uint64 (state.dataStack.Length - 1))
+
+        if place >= state.dataStack.Length then
+            raise (StackFault $"own cell %d{place} at pc %d{state.pc}; the data stack has %d{state.dataStack.Length} words")
+
+        let finish newTop dataMove =
+            { advance newTop dataMove (dataMove = 1) (if o.returns && not ending then -1 else 0) None (if o.returns then returnAddress else state.pc + 1) with
+                ended = ending }
+
+        if o.writes then
+            let stack = Array.copy state.dataStack
+            stack[place] <- (if o.place.IsSome then state.top else next)
+            { finish next -1 with dataStack = stack }
+        else
+            finish state.dataStack[place] (if o.place.IsSome then 1 else 0)
     | External e ->
         let ending = e.returns && state.returnPointer = 0
 
@@ -258,8 +267,6 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
         | OwnCore -> finish state.core
         | PushDestination _ -> finish answer.result
         | SendTo -> { finish next with destination = state.top; making = [] }
-        | TellTo -> { finish next with destination = state.top ||| state.named; making = [] }
-        | Become -> { finish next with became = Some(state.top, next) }
         | SendCell false -> { finish next with making = state.top :: state.making }
         | SendCell true ->
             { finish next with

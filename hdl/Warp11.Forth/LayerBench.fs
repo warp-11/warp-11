@@ -46,9 +46,7 @@ type Outside(kind: ForthKind, feeds: (string * uint64 list list) list, served: (
             | Runs(name, _, _, _) -> collected[name] <- ResizeArray()
             | Window(name, words, _, _) -> memories[name] <- Array.zeroCreate words
             | Socket _
-            | Destination _
-            | OwnCells _
-            | OwnWindow _ -> ()
+            | Destination _ -> ()
 
     let arriving = ResizeArray<uint64 * uint64 list>()
     let mutable bindings: (string * uint64) list = []
@@ -239,6 +237,9 @@ let runLayer
         if wanted = actual then None else Some $"{what}: the twin has 0x%x{wanted} and the layer 0x%x{actual}"
 
     let trace = System.Collections.Generic.Queue<string>()
+    // The first cycle of an own cell's read aims the stack's read and
+    // completes nothing the twin can see.
+    let aims () = program.ownCells > 0 && up "own_aims"
 
     let turnInner () : string option =
         let slot = int (sim.Peek "slot_3")
@@ -246,7 +247,7 @@ let runLayer
         trace.Enqueue(String.concat " " (List.map show [ "valid_3"; "slot_3"; "pc"; "completes"; "stays"; "parks"; "retries"; "take"; "valid_2"; "slot_2"; "woke_2"; "wake_valid"; "stage_2_advances"; "ring_push"; "ring_pop"; "gives_way" ]))
         if trace.Count > 14 then trace.Dequeue() |> ignore
 
-        if up "completes" || up "overruns" then
+        if (up "completes" && not (aims ())) || up "overruns" then
             match threads.TryGetValue slot with
             | false, _ -> Some $"the layer runs slot %d{slot}, which holds no thread"
             | true, state ->
@@ -525,8 +526,17 @@ let runLayer
                           numberIn[slot] <- number
                           slotOf[number] <- slot
 
+                          // A thread's own cells start as whatever its slot's
+                          // stack last held, and the twin's are given the same.
+                          let begun = start twin
+                          let stack = Array.copy begun.dataStack
+
+                          for place in 1 .. program.ownCells do
+                              stack[place] <- if tabled then sim.PeekMem($"data_buffer_%d{slot}", place) else sim.PeekMem("data_stack", (slot <<< dataBits) + place)
+
                           threads[slot] <-
-                              { start twin with
+                              { begun with
+                                  dataStack = stack
                                   pc = int address
                                   core = coreName
                                   name = nameCell layout { node = benchNode; creator = false; slot = number; generation = generations[number] } }
@@ -578,7 +588,7 @@ let runLayer
 
             let taken = offering && up "messages_arriving_ready"
             if taken then atPort.Dequeue() |> ignore
-            let completes = up "completes"
+            let completes = up "completes" && not (aims ())
             let retries = up "retries"
 
             match List.tryHead wrong |> Option.orElse (List.tryHead messageWrong) |> Option.orElse (turn ()) with

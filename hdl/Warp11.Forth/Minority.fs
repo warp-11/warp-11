@@ -1,8 +1,9 @@
 /// The Minority Game (Challet and Zhang; NetLogo's model of that name) as
-/// the first model on actors: a trader is an actor, and a round is one
-/// message to every trader. Here so far: the game in plain F#, the
-/// trader's handler in Forth, and that handler on the twin held to the
-/// game. `notes/ACTORS.md` is the plan.
+/// the first model on threads: a trader is a thread that keeps what it
+/// knows in cells of its own and waits for a message a round. Here so
+/// far: the game in plain F#, the trader in Forth, that trader on the twin
+/// held to the game, and traders on a core that has fewer slots than
+/// traders. `notes/SLEEPING_THREADS.md` is the plan.
 module Warp11.Forth.Minority
 
 open Warp11
@@ -11,6 +12,8 @@ open Warp11.Forth.Ports
 open Warp11.Forth.Twin
 open Warp11.Forth.Compiler
 open Warp11.Forth.Bench
+open Warp11.Forth.Layer
+open Warp11.Forth.LayerBench
 
 /// Strategies a trader holds, and the rounds of history a strategy reads:
 /// NetLogo's defaults.
@@ -112,28 +115,32 @@ let marketOf (traders: int) (seed: int) : Market =
                  generator = scramble (uint32 seed ^^^ uint32 trader) } |] }
 
 // ---------------------------------------------------------------------------
-// A trader as an actor.
+// A trader as a thread.
 
 /// Places a history takes in a trader's table: one a strategy, rounded up
 /// to a power of two so that a place is found by doubling.
 let private placeBits = bitsToHold strategies
 let private places = 1 <<< placeBits
 
-/// Cells an actor of this kind owns. The compiler refuses a program that
-/// names more.
-let private cellsOwned = 16
+/// Words of `says` one trader's strategies take.
+let private tableWords = histories * places
 
-let kind: ForthKind =
+/// A core kind for `traders` of them: what every strategy says, a trader
+/// after another, behind a window that is only read.
+let kindFor (traders: int) : ForthKind =
     { name = "MinorityTrader"
       cellWidth = 32
       ports =
-        [ OwnCells(cellsOwned, unsignedInt 32)
-          OwnWindow("says", histories * places, unsignedInt 1, ReadOnly)
+        [ Window("says", traders * tableWords, unsignedInt 1, ReadOnly)
           Socket("scramble", [ "word", unsignedInt 32 ], ("scrambled", unsignedInt 32))
           Socket("scale", [ "word", unsignedInt 32; "below", unsignedInt 32 ], ("draw", unsignedInt 32))
           Destination "tally" ] }
 
-let source =
+/// The trader, and after it whatever `main` the program is to have. A
+/// trader is spawned with who to tell its name, where its strategies are
+/// in `says`, its choice, its strategy and its generator; it answers each
+/// round with where its strategies are and what it chooses next.
+let private traderSource (main: string) =
     let doublings = String.replicate placeBits "2* "
 
     $"""
@@ -141,17 +148,18 @@ $%x{stride} constant stride
 %d{strategies} constant strategies
 %d{histories - 1} constant history-mask
 
+own table                    \ where its strategies start in `says`
 own score                    \ rounds this trader was in the minority
 own choice                   \ what it last chose
 own chosen                   \ the strategy it is using
 own seed                     \ its random generator
 %d{strategies} own scores    \ what each strategy would have scored so far
-own origin                   \ scratch: where the history just played is in the table
+own origin                   \ scratch: where the history just played is in `says`
 own won                      \ scratch: the minority of that round
 own best                     \ scratch: the highest strategy score seen
 own ties                     \ scratch: how many strategies share it
 
-: by-places ( n -- n ) {doublings};
+: by-places ( n -- n ) {doublings}table own@ + ;
 : random ( n -- r ) seed own@ stride + dup seed own!  scramble swap scale ;
 
 : credit ( strategy -- )
@@ -171,6 +179,7 @@ own ties                     \ scratch: how many strategies share it
 
 : credit-all ( -- ) 0 begin dup credit 1+ dup strategies = until drop ;
 : consider-all ( -- ) 0 begin dup consider 1+ dup strategies = until drop ;
+: forget ( -- ) 0 begin 0 over scores + own! 1+ dup strategies = until drop ;
 
 : turn ( history minority -- )
   won own!
@@ -181,119 +190,150 @@ own ties                     \ scratch: how many strategies share it
   2* won own@ + history-mask and
   by-places chosen own@ + says@
   choice own!
-  with choice own@ tally send ;
-handler
+  with table own@ choice own@ tally send ;
 
-: main ( -- ) ;
+: trader ( parent table choice chosen seed -- )
+  seed own!  chosen own!  choice own!  table own!
+  0 score own!  forget
+  with self over send drop
+  begin receive ( history minority ) turn again ;
+
+{main}
 """
-
-let program = lazy (compile kind source)
 
 let private served: (string * Served) list =
     [ "scramble", (fun operands -> uint64 (scramble (uint32 operands[0])))
       "scale", (fun operands -> uint64 (scale (uint32 operands[0]) (uint32 operands[1]))) ]
 
-/// How one turn on the twin went.
-type TwinTurn =
-    { trader: Trader
-      /// The messages the handler sent, each its destination and cells.
-      sent: uint64 list list
-      instructions: int }
+let private unsigned (value: int) = uint64 (uint32 value)
 
-/// One trader's turn on the twin: its cells and its table put behind the
-/// handler, the handler run to its end, and its cells read back.
-let twinTurn (history: int) (minority: int) (trader: Trader) : TwinTurn =
-    let program = program.Value
-    let twin = twinOf kind program
-    let bench = Bench(kind, Prompt, [], served)
-    let own = bench.Memory ownCells
-    let cell (name: string) = program.owned |> List.find (fst >> (=) name) |> snd
-    let unsigned (value: int) = uint64 (uint32 value)
+/// What a trader is spawned with, after who to tell its name.
+let private spawnedWith (index: int) (trader: Trader) : uint64 list =
+    [ uint64 (index * tableWords); unsigned trader.choice; unsigned trader.chosen; uint64 trader.generator ]
 
-    own[cell "score"] <- unsigned trader.score
-    own[cell "choice"] <- unsigned trader.choice
-    own[cell "chosen"] <- unsigned trader.chosen
-    own[cell "seed"] <- uint64 trader.generator
+/// Every trader's strategies into the words of `says`.
+let private fillSays (says: uint64[]) (traders: Trader[]) =
+    for index, trader in Array.indexed traders do
+        for strategy in 0 .. strategies - 1 do
+            for past in 0 .. histories - 1 do
+                says[index * tableWords + past * places + strategy] <- uint64 trader.says[strategy, past]
 
-    for strategy in 0 .. strategies - 1 do
-        own[cell "scores" + strategy] <- unsigned trader.scores[strategy]
+// ---------------------------------------------------------------------------
+// On the twin: every trader a thread of its own, kept from round to round.
 
-        for past in 0 .. histories - 1 do
-            (bench.Memory "says")[past * places + strategy] <- uint64 trader.says[strategy, past]
+let private twinProgram = lazy (compileWith (kindFor 1) (traderSource ": main ( -- ) ;") [ "trader" ])
 
-    let handler = program.handlers |> List.find (fun handler -> handler.word = "turn")
+/// A market's traders as threads on the twin, each waiting in `receive`.
+type TwinMarket =
+    { twin: Twin
+      bench: Bench
+      threads: TwinState[]
+      history: int
+      /// Cycles the twin has spent, every thread's together.
+      cycles: int }
 
-    let rec run (state: TwinState) (instructions: int) =
+/// Run a thread until it waits for a message it has not got, handing it
+/// `mail` a cell at a time.
+let private untilItWaits (twin: Twin) (bench: Bench) (state: TwinState) (mail: uint64 list) : TwinState * int =
+    let rec run (state: TwinState) (mail: uint64 list) (cycles: int) =
         if state.ended then
-            state, instructions
-        elif instructions > 100_000 then
-            failwith "the handler did not end"
+            failwith "a trader ended"
+        elif cycles > 100_000 then
+            failwith "a trader did not come back to `receive`"
         else
-            bench.Prepare()
-            let drive = drive twin state
-            let answer = bench.Answer drive
-            bench.Commit(drive, answer)
-            run (step twin state answer) (instructions + 1)
+            match drive twin state, mail with
+            | Receiving, [] -> state, cycles
+            | Receiving, cell :: rest -> run (step twin state { quietAnswer with result = cell; more = not rest.IsEmpty }) rest (cycles + 1)
+            | drive, _ ->
+                bench.Prepare()
+                let answer = bench.Answer drive
+                bench.Commit(drive, answer)
+                run (step twin state answer) mail (cycles + 1)
 
-    let state, instructions = run (startAt twin handler.address [ uint64 history; uint64 minority ]) 0
+    run state mail 0
 
-    { trader =
-        { trader with
-            score = int own[cell "score"]
-            choice = int own[cell "choice"]
-            chosen = int own[cell "chosen"]
-            generator = uint32 own[cell "seed"]
-            scores = [| for strategy in 0 .. strategies - 1 -> int own[cell "scores" + strategy] |] }
-      sent = state.sent
-      instructions = instructions }
+let private twinMarketOf (market: Market) : TwinMarket =
+    let kind = kindFor market.traders.Length
+    let program = compileWith kind (traderSource ": main ( -- ) ;") [ "trader" ]
+    let twin = twinOf kind program
+    let bench = Bench(kind, Warp11.Forth.Bench.Manner.Prompt, [], served)
+    fillSays (bench.Memory "says") market.traders
+    let trader = program.words |> List.find (fst >> (=) "trader") |> snd
 
-/// The game with every trader's turn taken on the twin.
-let private twinRound (market: Market) : Market * string option * int =
-    let minority = minorityOf market.traders
-    let turns = market.traders |> Array.map (twinTurn market.history minority)
+    let started =
+        [| for index, one in Array.indexed market.traders -> untilItWaits twin bench (startAt twin trader (0UL :: spawnedWith index one)) [] |]
+
+    { twin = twin
+      bench = bench
+      threads = started |> Array.map (fun (state, _) -> { state with sent = [] })
+      history = market.history
+      cycles = started |> Array.sumBy snd }
+
+/// The cell of a thread's own that the program calls `name`, and `at`
+/// cells after it.
+let private ownCell (market: TwinMarket) (state: TwinState) (name: string) (at: int) : int =
+    let place = market.twin.program.owned |> List.find (fst >> (=) name) |> snd
+    int (int32 (uint32 state.dataStack[place + at]))
+
+/// One round on the twin: the round's message to every trader, each run
+/// until it waits again. With it, anything wrong in what the traders sent.
+let private twinRound (market: TwinMarket) (minority: int) : TwinMarket * string option =
+    let turns = market.threads |> Array.map (fun state -> untilItWaits market.twin market.bench state [ uint64 market.history; uint64 minority ])
 
     let wrong =
         turns
         |> Array.indexed
-        |> Array.tryPick (fun (index, turn) ->
-            match turn.sent with
-            | [ [ _; choice ] ] when int choice = turn.trader.choice -> None
-            | sent -> Some $"trader %d{index} chose %d{turn.trader.choice} and sent %A{sent}")
+        |> Array.tryPick (fun (index, (state, _)) ->
+            let chose = ownCell market state "choice" 0
 
-    { traders = turns |> Array.map (fun turn -> turn.trader)
-      history = historyAfter market.history minority },
-    wrong,
-    turns |> Array.sumBy (fun turn -> turn.instructions)
+            match state.sent with
+            | [ [ _; table; choice ] ] when int table = index * tableWords && int choice = chose -> None
+            | sent -> Some $"trader %d{index} chose %d{chose} and sent %A{sent}")
+
+    { market with
+        threads = turns |> Array.map (fun (state, _) -> { state with sent = [] })
+        history = historyAfter market.history minority
+        cycles = market.cycles + (turns |> Array.sumBy snd) },
+    wrong
 
 let private checkTraders = 101
 let private checkRounds = 20
 
 /// Every round on the twin leaves every trader as the game in F# leaves it.
 let private twinPlaysTheGame () : string option =
-    let rec play (modelled: Market) (onTwin: Market) (left: int) =
+    let rec play (modelled: Market) (onTwin: TwinMarket) (left: int) =
         if left = 0 then
             None
         else
+            let minority = minorityOf modelled.traders
             let modelled = round modelled
-            let onTwin, wrong, _ = twinRound onTwin
+            let onTwin, wrong = twinRound onTwin minority
 
             match wrong with
             | Some problem -> Some $"round %d{checkRounds - left + 1}: {problem}"
             | None ->
+                let cell = ownCell onTwin
+
                 let differs =
-                    Array.zip modelled.traders onTwin.traders
+                    Array.zip modelled.traders onTwin.threads
                     |> Array.indexed
                     |> Array.tryFind (fun (_, (wanted, got)) ->
-                        wanted.score <> got.score || wanted.choice <> got.choice || wanted.chosen <> got.chosen || wanted.scores <> got.scores || wanted.generator <> got.generator)
+                        wanted.score <> cell got "score" 0
+                        || wanted.choice <> cell got "choice" 0
+                        || wanted.chosen <> cell got "chosen" 0
+                        || wanted.generator <> uint32 (cell got "seed" 0)
+                        || wanted.scores <> [| for strategy in 0 .. strategies - 1 -> cell got "scores" strategy |])
 
                 match differs with
                 | Some(index, (wanted, got)) ->
+                    let score, choice, chosen = cell got "score" 0, cell got "choice" 0, cell got "chosen" 0
+
                     Some
-                        $"round %d{checkRounds - left + 1}, trader %d{index}: the game has score %d{wanted.score} choice %d{wanted.choice} strategy %d{wanted.chosen} scores %A{wanted.scores}; the twin has %d{got.score} %d{got.choice} %d{got.chosen} %A{got.scores}"
+                        $"round %d{checkRounds - left + 1}, trader %d{index}: the game has score %d{wanted.score} choice %d{wanted.choice} strategy %d{wanted.chosen} scores %A{wanted.scores}; the twin has %d{score} %d{choice} %d{chosen}"
                 | None -> play modelled onTwin (left - 1)
 
     let market = marketOf checkTraders 1
-    play market market checkRounds
+    play market (twinMarketOf market) checkRounds
 
 /// The game's own property: each round the traders who score are the
 /// smaller side, so fewer than half of them.
@@ -313,20 +353,88 @@ let private winnersAreTheMinority () : string option =
 
     play (marketOf 501 7) 200
 
-let private handlerIsListed () : string option =
-    match program.Value.handlers with
-    | [ { word = "turn"; cells = 2 } ] -> None
-    | handlers -> Some $"the program lists %A{handlers}"
+// ---------------------------------------------------------------------------
+// On a core: more traders than the core has slots, so that a trader is
+// put away between rounds and brought back with its cells for the next.
+
+/// Rounds a trader's mailbox holds at once, which is all of them: `main`
+/// sends a trader every round as soon as it knows the trader's name.
+let private coreRounds = 3
+
+let private coreDepths = { data = 47; returns = 15; mailbox = 4 * coreRounds; message = 8; outgoing = 128; incoming = 2 }
+
+/// `main` for a market whose rounds are known: it spawns each trader,
+/// waits for its name, and sends it every round's history and minority.
+let private coreMain (market: Market) (rounds: (int * int) list) =
+    let sends = String.concat "\n" [ for history, minority in rounds -> $"  with %d{history} %d{minority} r@ send" ]
+
+    let spawns =
+        String.concat
+            "\n"
+            [ for index, trader in Array.indexed market.traders ->
+                  let cells = spawnedWith index trader |> List.map string |> String.concat " "
+                  $"  with self {cells} this-core spawn trader  receive rounds" ]
+
+    $": rounds ( trader -- )\n  >r\n{sends}\n  r> drop ;\n\n: main ( -- )\n{spawns} ;\n"
+
+/// `traders` of them on `build`, three rounds: what each tells the tally,
+/// round after round, is what the game in F# has it choose.
+let private corePlaysTheGame (traders: int) (build: ForthBuild) () : string option =
+    let market = marketOf traders 3
+
+    let played =
+        (market, [ 1..coreRounds ])
+        ||> List.scan (fun before _ -> round before)
+
+    let rounds = [ for before in List.take coreRounds played -> before.history, minorityOf before.traders ]
+    let kind = kindFor traders
+    let program = compile kind (traderSource (coreMain market rounds))
+    let outside = Outside(kind, [], served)
+    fillSays (outside.Memory "says") market.traders
+    let tally = nameCell (build.names kind.cellWidth) { node = benchNode + 1; creator = false; slot = 0; generation = 0 }
+    outside.Bind("tally", tally)
+    let wanted = traders * coreRounds
+    let since = ref 0
+
+    let finished () =
+        if (outside.Delivered messagesOut).Length >= wanted then since.Value <- since.Value + 1
+        since.Value > 200
+
+    let run = runLayer build (forthKindOf kind coreDepths) program [ 0 ] outside Prompt 2_000_000 finished
+    let told = outside.Delivered messagesOut
+
+    let wrong =
+        [ for index in 0 .. traders - 1 do
+              let said = told |> List.filter (fun message -> message.Length = 3 && int message[1] = index * tableWords) |> List.map (fun message -> int message[2])
+              let chose = [ for after in List.tail played -> after.traders[index].choice ]
+              if said <> chose then yield $"trader %d{index} told the tally %A{said}; the game has it choose %A{chose}" ]
+
+    run.divergence
+    |> Option.orElse (if run.faulted then Some "the fault is up" else None)
+    |> Option.orElse (if run.undelivered then Some "a message was not delivered" else None)
+    |> Option.orElse (if told.Length <> wanted then Some $"%d{told.Length} messages reached the tally in %d{run.cycles} cycles; %d{wanted} were to" else None)
+    |> Option.orElse (List.tryHead wrong)
+    |> Option.orElse (if build.threads > build.slots && run.putAway = 0 then Some "no trader was put away" else None)
+
+let private stacksInLuts (build: ForthBuild) = { build with dataStack = InLutMemory; returnStack = InLutMemory }
+
+let private coreBuilds =
+    [ "sixteen slots, no table", ForthBuild.allBlock 16
+      "a table of 16 on 2 slots, a read of its own", { stacksInLuts (ForthBuild.allBlock 2) with threads = 16; store = 1024; stay = 200; mailPool = 256; ownRead = Apart }
+      "a table of 16 on 4 slots, the stack's read", { ForthBuild.allBlock 4 with threads = 16; store = 1024; stay = 200; mailPool = 256 } ]
 
 let checks: (string * (unit -> string option)) list =
-    [ "minority game: each round's winners are the smaller side", winnersAreTheMinority
-      "minority game: the program lists `turn` as its handler, taking two cells", handlerIsListed
-      $"minority game: %d{checkTraders} traders' handlers on the twin play %d{checkRounds} rounds as the game does", twinPlaysTheGame ]
+    [ yield "minority game: each round's winners are the smaller side", winnersAreTheMinority
+      yield $"minority game: %d{checkTraders} traders as threads on the twin play %d{checkRounds} rounds as the game does", twinPlaysTheGame
 
-/// What the handler costs on the twin, printed.
+      for label, build in coreBuilds do
+          yield $"minority game: 12 traders on a core play %d{coreRounds} rounds as the game does ({label})", corePlaysTheGame 12 build ]
+
+/// What a trader costs on the twin, printed.
 let report () =
     let market = marketOf 501 1
-    let _, _, first = twinRound market
-    let program = program.Value
-    printfn $"minority game: the program is %d{program.instructions.Length} instructions; stacks reach %d{program.dataDepth} data and %d{program.returnDepth} return cells"
-    printfn $"  a trader's turn on the twin: %.1f{float first / float market.traders.Length} instructions, over one round of %d{market.traders.Length} traders"
+    let started = twinMarketOf market
+    let played, _ = twinRound started (minorityOf market.traders)
+    let program = started.twin.program
+    printfn $"minority game: the program is %d{program.instructions.Length} instructions; a trader has %d{program.ownCells} cells of its own, and its data stack reaches %d{program.dataDepth} with them"
+    printfn $"  a trader's turn on the twin: %.1f{float (played.cycles - started.cycles) / float market.traders.Length} cycles, over one round of %d{market.traders.Length} traders"
