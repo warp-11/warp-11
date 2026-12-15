@@ -57,6 +57,9 @@
 </table></div>
 <p>One core of 4 slots with a table of 128 threads (512 for 501 traders): the observer and the traders are its threads, and a trader that is not running is put away (<a href="away.html">Threads put away</a>). The market is block ROM in the bitstream, the random draw's two units are hardware, and what the observer says goes to the host's memory. With 101 traders: 5,390 LUTs (4.6% of the part), 16.5 block RAM tiles, 10 DSPs; 131.3 MHz reached where 100 was asked; the same design in the simulator is 3,589,277 cycles. With 501: 5,590 LUTs, 43 block RAM tiles, 134.0 MHz. A trader's turn costs the same 351 cycles at either size, so on one core the rounds a second fall as the traders rise.</p>
 
+<h3 id="window">The same core behind a window</h3>
+<p>Since 2026-12-15 the game also runs on the board as a model: <code>setup</code> and <code>go</code> typed or pressed from a window on another computer, its variables read and set through the host's registers, the debug port beside them (<code>hdl/Warp11.ForthView</code>, <code>-- --board &lt;address&gt;</code>; build <code>forth-minority-model</code>, 3,999 LUTs, 17.5 block RAM tiles, 127 MHz reached). With <code>go</code> running forever the core plays <b>2,825 ticks a second</b> with 101 traders, the same as the build with no window, and 5,680 with 51. Stopped at tick 8,642, and again with 51 traders at tick 11,360, the history and the count of ones are the F# game's.</p>
+
 <h2 id="how">How each was measured</h2>
 <div class="scroll"><table>
 <tr><th>What</th><th>How</th></tr>

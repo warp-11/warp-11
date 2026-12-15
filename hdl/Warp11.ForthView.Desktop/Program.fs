@@ -1,6 +1,7 @@
-/// The Forth workbench by itself: a core in the simulator, and the window
-/// at it. A file named on the command line is the program it opens with;
-/// `--checks` runs the workbench's checks with no window.
+/// The window by itself. A file named on the command line is the program
+/// the first core opens with; `--board <address>` puts the Minority Game on
+/// a KV260 first among the cores; `--checks` runs the checks with no
+/// window.
 module Warp11.ForthView.Program
 
 open Avalonia
@@ -9,14 +10,14 @@ open Avalonia.FuncUI.Hosts
 open Avalonia.Themes.Fluent
 open Warp11.ForthView
 
-type MainWindow(opened: string option) as this =
+type MainWindow(cores: Workbench.Core list, opened: string option) as this =
     inherit HostWindow()
 
     do
         this.Title <- "Warp 11 models"
         this.Width <- 1100.0
         this.Height <- 760.0
-        this.Content <- View.view Workbench.cores opened
+        this.Content <- View.view cores opened
 
 type App() =
     inherit Application()
@@ -26,12 +27,14 @@ type App() =
     override this.OnFrameworkInitializationCompleted() =
         match this.ApplicationLifetime with
         | :? IClassicDesktopStyleApplicationLifetime as desktop ->
-            let opened =
-                match desktop.Args |> Option.ofObj |> Option.defaultValue [||] |> Array.tryHead with
-                | Some file -> Some(System.IO.File.ReadAllText file)
-                | None -> None
+            let cores, opened =
+                match desktop.Args |> Option.ofObj |> Option.defaultValue [||] |> List.ofArray with
+                | [ "--board"; address ] -> Workbench.boardCore address :: Workbench.cores, None
+                | [ "--board"; address; onCores ] -> Workbench.coresBoardCore address (int onCores) :: Workbench.boardCore address :: Workbench.cores, None
+                | [ file ] -> Workbench.cores, Some(System.IO.File.ReadAllText file)
+                | _ -> Workbench.cores, None
 
-            desktop.MainWindow <- MainWindow opened
+            desktop.MainWindow <- MainWindow(cores, opened)
         | _ -> ()
 
         base.OnFrameworkInitializationCompleted()

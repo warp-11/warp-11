@@ -1399,7 +1399,7 @@ let replSession (build: ForthBuild) : Sim * Repl.Session * Repl.Console =
     let sim = Sim((replInParent build).def, checkAsserts = true)
     sim.Reset()
     let link = Repl.DebugLink(Repl.MessageLink(Warp11.SimAxi.client sim, messageBridgeRegs))
-    let session = Repl.Session(link, replKind.kind, replBuild build, replSource, debugAddress build 1, debugAddress build 0, 0)
+    let session = Repl.Session(link, replKind.kind, replBuild build, replSource, [], debugAddress build 1, debugAddress build 0, 0)
     sim, session, Repl.Console(link, [ session ])
 
 /// A session at each core of `replGridInParent`, and the console over both.
@@ -1409,7 +1409,7 @@ let replGridSession (build: ForthBuild) : Sim * Repl.Session list * Repl.Console
     let link = Repl.DebugLink(Repl.MessageLink(Warp11.SimAxi.client sim, messageBridgeRegs))
 
     let sessions =
-        [ for core in 0..1 -> Repl.Session(link, replKind.kind, replBuild build, replSource, debugAddress build (core + 1), debugAddress build 0, core) ]
+        [ for core in 0..1 -> Repl.Session(link, replKind.kind, replBuild build, replSource, [], debugAddress build (core + 1), debugAddress build 0, core) ]
 
     sim, sessions, Repl.Console(link, sessions)
 

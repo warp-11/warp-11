@@ -10,7 +10,28 @@ all three a line typed at the observer. It is a component, as
 dotnet run --project Warp11.ForthView.Desktop                # opens with the Minority Game
 dotnet run --project Warp11.ForthView.Desktop -- my.fth      # opens the first core with a file
 dotnet run --project Warp11.ForthView.Desktop -- --checks    # the checks, no window
+dotnet run --project Warp11.ForthView.Desktop -- --board 192.168.1.172   # the Minority Game on a KV260
 ```
+
+## On a board
+
+`--board <address>` puts first among the cores the Minority Game's core
+on a KV260: 101 traders on 4 slots, about 2,800 ticks a second where the
+simulator plays two. What it needs, once:
+
+```sh
+dotnet run --project Warp11.Forth -- minority-model-board ../hardware/build/forth-minority-model
+../hardware/build/forth-minority-model/build.sh        # the bitstream; install its app/ as build.sh says
+(cd ../runtime && cargo build --release --target aarch64-unknown-linux-musl -p warp11-host --bin warp11_forward)
+# on the board, in ~/warp11-driver: warp11_forward, and forth-minority-model/ holding the build's
+# *_layout.rs and shell.json
+```
+
+Load and `setup` then load the app afresh over `ssh` (about five
+seconds), start `warp11_forward` on the board, and reach the core
+through it; the window reads the variables four times a second while
+the board runs by itself. `warp11_forward` lets whoever reaches its port
+read and write the design's registers, so it belongs on a bench network.
 
 ## A model's interface is words of its program
 
@@ -73,11 +94,12 @@ reaches as well as the core (`OnBoard.variablesBehind`); the plain one
 is the REPL design (`OnBoard.replDesignOf`), sixteen slots, 16-bit
 cells, no ports and no variables the host can reach.
 
-Not here yet: a board behind the window; a view of the world, since no
+Not here yet: a view of the world, since no
 model has agents with a place; `memory` and `strategies` as sliders
 (the market is the core's own); a thread that is put away, in the list
 of threads; breaks set from a line of the program; a word changed while
-the core runs; dragging a widget. A core in the simulator is moved on
+the core runs; dragging a widget; a board other than the KV260, or a
+model other than the game, on one. A core in the simulator is moved on
 from the window's own thread, so the game plays about two ticks a
-second and the window is a little slow to answer while it does.
+second there and the window is a little slow to answer while it does.
 `notes/ABM_WINDOW.md` and `notes/FORTH_WORKBENCH.md` are the plans.

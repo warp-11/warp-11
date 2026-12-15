@@ -62,7 +62,9 @@ type Reached =
       /// design lets the host reach them.
       variable: ((int -> uint64) * (int -> uint64 -> unit)) option
       /// What the design has to say for itself since it was last asked.
-      notes: unit -> string list }
+      notes: unit -> string list
+      /// Let go of the core, when another is made in its place.
+      close: unit -> unit }
 
 /// A kind of core the workbench can make: its name, a program to open it
 /// with, and how a core running a program is made and reached.
@@ -108,7 +110,8 @@ let plainCore: Core =
               numbered = false
               advance = fun cycles -> for _ in 1..cycles do sim.Tick()
               variable = None
-              notes = fun () -> [] } }
+              notes = fun () -> []
+              close = ignore } }
 
 /// The Minority Game's core in the simulator: an observer and its traders
 /// as threads, on fewer slots than there are traders. Start `main` to play.
@@ -144,10 +147,131 @@ let gameCore: Core =
                         told <- rounds
                         let history, ones = field "last_history", field "last_ones"
                         [ $"round %d{rounds}: the history is %d{history}, and %d{ones} chose one" ]
-                    | _ -> [] } }
+                    | _ -> []
+              close = ignore } }
 
-/// The cores the workbench offers.
-let cores: Core list = [ gameCore; plainCore ]
+/// The Minority Game on several cores in the simulator: a foreman a core,
+/// the observer on the first.
+let coresCore: Core =
+    let game = MinorityCores.simulatedGame
+
+    { name = $"the Minority Game on %d{game.cores} cores, %d{game.market.traders.Length} traders, in the simulator"
+      sample = MinorityCores.simulatedSource
+      start = "setup"
+      spend = 150
+      reach =
+        fun source ->
+            let top = MinorityCores.topOf game source
+            let sim = Sim(top.top, checkAsserts = true)
+            sim.Reset()
+            let client = Warp11.SimAxi.client sim
+
+            { console = MinorityCores.consoleOf client game source
+              numbered = true
+              advance = fun cycles -> for _ in 1..cycles do sim.Tick()
+              variable = Some(OnBoard.variablesReach client top)
+              notes = fun () -> []
+              close = ignore } }
+
+/// What a command on the board said, and whether it ended well.
+let private onBoard (address: string) (command: string) : bool * string =
+    let start = System.Diagnostics.ProcessStartInfo("ssh", RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
+
+    for argument in [ "-o"; "BatchMode=yes"; "-o"; "ConnectTimeout=5"; $"ubuntu@{address}"; command ] do
+        start.ArgumentList.Add argument
+
+    use running = System.Diagnostics.Process.Start start
+    let said = running.StandardOutput.ReadToEnd() + running.StandardError.ReadToEnd()
+    running.WaitForExit()
+    running.ExitCode = 0, said.Trim()
+
+/// A model's cores on a KV260 at `address`: the app a build installs,
+/// with `warp11_forward` and the build's seam, in a directory called
+/// `seam`, in `~/warp11-driver`. A fresh core is the app loaded again;
+/// the board then runs by itself, and the window only asks. `built` is
+/// the program the bitstream runs, and `consoleAt` the sessions at it.
+let private onKv260
+    (address: string)
+    (name: string)
+    (app: string)
+    (seam: string)
+    (built: string)
+    (top: unit -> BoardTop.BoardTop)
+    (consoleAt: AxiLiteClient -> Repl.Console)
+    : Core =
+    let mutable link: Warp11.Host.Network.NetworkLink option = None
+
+    { name = name
+      sample = built
+      start = "setup"
+      spend = 0
+      reach =
+        fun source ->
+            link |> Option.iter (fun open' -> (open' :> System.IDisposable).Dispose())
+            link <- None
+
+            let loaded, said =
+                onBoard
+                    address
+                    $"pkill -x warp11_forward; sudo -n xmutil unloadapp >/dev/null 2>&1; sudo -n xmutil loadapp {app} >/dev/null 2>&1 || exit 3; sleep 2; cd ~/warp11-driver || exit 4; nohup ./warp11_forward --board {seam} > forward.log 2>&1 < /dev/null & sleep 1"
+
+            if not loaded then
+                failwith $"the board at {address} did not load '{app}': {said}"
+
+            let top = top ()
+            let opened = Warp11.Host.Network.openForMap address Warp11.Host.Network.defaultPort top.map
+            link <- Some opened
+            let client = opened.Client
+            let console = consoleAt client
+
+            if source <> built then
+                console.Session.Replace source |> ignore
+
+            let get, set = OnBoard.variablesReach client top
+
+            for _, index, start in console.Session.Program.variables do
+                set index start
+
+            { console = console
+              numbered = true
+              advance = ignore
+              variable = Some(get, set)
+              notes = fun () -> []
+              close = fun () -> (opened :> System.IDisposable).Dispose() } }
+
+/// The Minority Game's one core on a KV260: the bitstream `Warp11.Forth
+/// -- minority-model-board` builds.
+let boardCore (address: string) : Core =
+    let game = Minority.modelGame
+    let built = Minority.modelGameSource
+
+    onKv260
+        address
+        $"the Minority Game on one core, %d{game.market.traders.Length} traders on %d{game.slots} slots, on the KV260 at {address}"
+        "forth-minority-workbench-axi"
+        "forth-minority-model"
+        built
+        (fun () -> Minority.workbenchTop game built)
+        (fun client ->
+            OnBoard.debugConsoleLaid client (Minority.workbenchTop game built) (Minority.kindFor game.market.traders.Length) (Minority.workbenchBuild game) built (Repl.definedIn built))
+
+/// The Minority Game on `cores` cores of a KV260: the bitstream
+/// `Warp11.Forth -- minority-cores-board <dir> <cores>` builds.
+let coresBoardCore (address: string) (cores: int) : Core =
+    let game = MinorityCores.boardGameOn cores
+    let built = MinorityCores.boardSourceOn cores
+
+    onKv260
+        address
+        $"the Minority Game on %d{cores} cores, %d{game.market.traders.Length} traders, on the KV260 at {address}"
+        "forth-minority-cores-axi"
+        "forth-minority-cores"
+        built
+        (fun () -> MinorityCores.topOf game built)
+        (fun client -> MinorityCores.consoleOf client game built)
+
+/// The cores the window offers.
+let cores: Core list = [ gameCore; coresCore; plainCore ]
 
 /// The workbench at one kind of core, made afresh each time a program is
 /// loaded. Until one is, there is no core and nothing to look at.
@@ -221,6 +345,7 @@ type Workbench(core: Core) =
         said (fun () ->
             let fresh = core.reach program
             let words = fresh.console.Session.LayAll()
+            reached |> Option.iter (fun old -> old.close ())
             reached <- Some fresh
             source <- program
             settings <- Map.empty

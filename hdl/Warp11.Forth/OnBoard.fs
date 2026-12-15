@@ -199,11 +199,16 @@ let bridgeRegs (top: BoardTop.BoardTop) : MessageBridgeRegs =
 /// The session and console at a design whose one core has its debug port
 /// behind the host's bridge (`debugBehind`), reached through `client`:
 /// a core of `kind` and `build`, built running `source`.
-let debugConsole (client: AxiLiteClient) (top: BoardTop.BoardTop) (kind: ForthKind) (build: ForthBuild) (source: string) : Repl.Console =
+let debugConsoleLaid (client: AxiLiteClient) (top: BoardTop.BoardTop) (kind: ForthKind) (build: ForthBuild) (source: string) (laid: string list) : Repl.Console =
     let link = Repl.DebugLink(Repl.MessageLink(client, bridgeRegs top))
     let address (node: int) = uint64 node <<< (kind.cellWidth - build.nodeBits)
-    let session = Repl.Session(link, kind, build, source, address 1, address 0, 0)
+    let session = Repl.Session(link, kind, build, source, laid, address 1, address 0, 0)
     Repl.Console(link, [ session ])
+
+/// As `debugConsoleLaid`, for a core built with what `main` reaches and
+/// no more.
+let debugConsole (client: AxiLiteClient) (top: BoardTop.BoardTop) (kind: ForthKind) (build: ForthBuild) (source: string) : Repl.Console =
+    debugConsoleLaid client top kind build source []
 
 /// The session and console at a `replDesign` reached through `client`.
 let replConsole (client: AxiLiteClient) (top: BoardTop.BoardTop) (build: ForthBuild) (depths: StackDepths) : Repl.Console =

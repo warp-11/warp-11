@@ -63,6 +63,7 @@ let view (cores: Core list) (opened: string option) : Component =
         let points = ctx.useState (Map.empty: Map<string, (int64 * int64) list>)
         let busy = ctx.useState false
         let going = ctx.useState false
+        let tab = ctx.useState 0
         let palette = Warp11.SimView.Theme.ofVariant (Warp11.SimView.Theme.currentVariant ())
 
         let say (lines: string list) =
@@ -76,8 +77,13 @@ let view (cores: Core list) (opened: string option) : Component =
         /// begin again.
         let look () =
             let now = benches.Current[at.Current]
-            threads.Set(now.Threads())
-            looked.Set(chosen.Current |> Option.bind now.Look)
+
+            // A look at the threads holds the core's controller off for its
+            // length, so they are looked at only while their tab is shown.
+            if tab.Current = 2 then
+                threads.Set(now.Threads())
+                looked.Set(chosen.Current |> Option.bind now.Look)
+
             busy.Set now.Busy
             going.Set now.Going
             let declared = now.Widgets
@@ -590,6 +596,8 @@ let view (cores: Core list) (opened: string option) : Component =
                   [ Border.create [ Grid.row 0; Border.child which ]
                     TabControl.create
                         [ Grid.row 1
+                          TabControl.selectedIndex tab.Current
+                          TabControl.onSelectedIndexChanged ((fun index -> if index >= 0 then tab.Set index), SubPatchOptions.Always)
                           TabControl.viewItems
                               [ TabItem.create [ TabItem.header "Interface"; TabItem.content interfaceTab ]
                                 TabItem.create [ TabItem.header "Info"; TabItem.content infoTab ]

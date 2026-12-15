@@ -197,6 +197,47 @@ let private modelPlays () =
     elif fewer <> (5, 0, List.head (played 5 0)) then Some $"set up again with five traders, the core has %A{fewer}; the game has %A{List.head (played 5 0)}"
     else None
 
+/// The same game on two cores, a foreman a core: `setup` and `go` play
+/// the game in F#, and with `number` set to 5, so that one core has three
+/// traders and the other two, it is that game.
+let private coresPlay () =
+    let game = Warp11.Forth.MinorityCores.simulatedGame
+    let bench = Workbench coresCore
+    bench.Load coresCore.sample |> ignore
+    let value (name: string) = bench.Value name |> Option.map int |> Option.defaultValue -1
+
+    let played (number: int) (rounds: int) =
+        ({ game.market with traders = game.market.traders[0 .. number - 1] }, [ 1..rounds ])
+        ||> List.fold (fun before _ -> Warp11.Forth.Minority.round before)
+        |> fun market -> market.history, market.traders |> Array.filter (fun trader -> trader.choice = 1) |> Array.length
+
+    let settle (most: int) (settled: unit -> bool) =
+        let rec go (left: int) = if settled () || left = 0 then () else (bench.Advance 500 |> ignore; go (left - 1))
+        go most
+
+    let run (number: int) =
+        bench.Set("number", int64 number) |> ignore
+        bench.Press("setup", false) |> ignore
+        settle 200 (fun () -> not bench.Busy)
+        let atSetup = value "history", value "ones"
+        bench.Press("go", true) |> ignore
+        settle 300 (fun () -> value "ticks" >= 4)
+        bench.Release() |> ignore
+        settle 200 (fun () -> not bench.Busy)
+        let ticks = value "ticks"
+        atSetup, ticks, (value "history", value "ones")
+
+    [ for number in [ game.market.traders.Length; 5 ] do
+          let atSetup, ticks, after = run number
+
+          if atSetup <> played number 0 then
+              yield $"%d{number} traders on %d{game.cores} cores: after setup the cores have %A{atSetup}; the game has %A{played number 0}"
+          elif ticks < 4 then
+              yield $"%d{number} traders on %d{game.cores} cores: go forever reached only tick %d{ticks}"
+          elif after <> played number ticks then
+              yield $"%d{number} traders on %d{game.cores} cores: after %d{ticks} ticks the cores have %A{after}; the game has %A{played number ticks}" ]
+    |> List.tryHead
+
 let checks: (string * (unit -> string option)) list =
     [ "workbench: a program is loaded into a fresh core", loads
       "workbench: a typed line runs, and a word defined at the prompt is kept", linesRun
@@ -204,4 +245,5 @@ let checks: (string * (unit -> string option)) list =
       "workbench: a thread reaches a break, is stepped an instruction at a time, and goes on", breaksAndSteps
       "workbench: a stopped thread stays where it is", stops
       "workbench: the Minority Game's core plays, a trader is stopped at its turn with its own cells named, stepped and let go", gameIsDebugged
-      "model: the Minority Game's buttons, slider and variables play the game in F#, and go forever ends at a tick when released", modelPlays ]
+      "model: the Minority Game's buttons, slider and variables play the game in F#, and go forever ends at a tick when released", modelPlays
+      "model: the Minority Game on two cores, a foreman a core, plays the game in F# with eleven traders and with five", coresPlay ]

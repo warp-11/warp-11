@@ -159,16 +159,33 @@ type ThreadSeen =
       /// Which thread, in a core with a thread table; zero in one without.
       number: int }
 
+/// The words a source defines, in order: what follows each `:`.
+let definedIn (source: string) : string list =
+    [ for line in source.Split '\n' do
+          let code =
+              match line.IndexOf "\\ " with
+              | -1 when line.TrimEnd().EndsWith "\\" -> line.Substring(0, line.LastIndexOf '\\')
+              | -1 -> line
+              | at -> line.Substring(0, at)
+
+          let tokens = code.Split([| ' '; '\t'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
+
+          for at in 0 .. tokens.Length - 2 do
+              if tokens[at] = ":" then yield tokens[at + 1].ToLowerInvariant() ]
+
 /// One session at a core: `source` is what the core was built running,
 /// `core` and `host` their addresses among the debug ports, and `node` the
 /// core's number among the messages, which its threads' names carry.
-type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string, core: uint64, host: uint64, node: int) =
+///
+/// `laid` is the words the core was built with laid in its code beside
+/// what `main` reaches: none, for a core built running `compile source`.
+type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string, laid: string list, core: uint64, host: uint64, node: int) =
     let names = build.names kind.cellWidth
     let lineWord = "repl-line"
     let startWord = "repl-start"
     let mutable text = source
-    let mutable kept: string list = []
-    let mutable program = compileWith kind source []
+    let mutable kept: string list = laid
+    let mutable program = compileWith kind source laid
     let held = ResizeArray<uint64>(program.instructions |> Array.map (encode >> uint64))
     let originals = System.Collections.Generic.Dictionary<int, uint64>()
     let mutable thread: int option = None
@@ -211,20 +228,6 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
         lay first
         text <- newText
         kept <- wanted
-
-    /// The words a source defines, in order: what follows each `:`.
-    let definedIn (source: string) : string list =
-        [ for line in source.Split '\n' do
-              let code =
-                  match line.IndexOf "\\ " with
-                  | -1 when line.TrimEnd().EndsWith "\\" -> line.Substring(0, line.LastIndexOf '\\')
-                  | -1 -> line
-                  | at -> line.Substring(0, at)
-
-              let tokens = code.Split([| ' '; '\t'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
-
-              for at in 0 .. tokens.Length - 2 do
-                  if tokens[at] = ":" then yield tokens[at + 1].ToLowerInvariant() ]
 
     let addressOf (word: string) =
         match program.words |> List.tryFind (fst >> (=) word) with
@@ -315,6 +318,17 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
     member _.Load(source: string) : string list =
         let words = definedIn source
         keepAll (text + "\n" + source) words
+        words
+
+    /// The core's source put in place of what it was, every word it
+    /// defines laid: what differs in the code is written, and the
+    /// session's own thread is begun anew. Returns the words.
+    member _.Replace(source: string) : string list =
+        let words = definedIn source
+        kept <- []
+        thread <- None
+        threadNamed <- None
+        keepAll source words
         words
 
     /// Every word the core's source defines, laid in its code for good,

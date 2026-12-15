@@ -119,25 +119,25 @@ let marketOf (traders: int) (seed: int) : Market =
 
 /// Places a history takes in a trader's table: one a strategy, rounded up
 /// to a power of two so that a place is found by doubling.
-let private placeBits = bitsToHold strategies
-let private places = 1 <<< placeBits
+let placeBits = bitsToHold strategies
+let places = 1 <<< placeBits
 
 /// Words of `says` one trader's strategies take.
-let private tableWords = histories * places
+let tableWords = histories * places
 
 /// Words of `setup` a trader is spawned from: where its strategies are,
 /// its choice, its strategy and its generator.
-let private setupWords = 4
+let setupWords = 4
 
 /// What a thread of the game needs of its core. The observer's mailbox
 /// takes every trader's answer at once, two cells each at the end.
 let private gameDepths (traders: int) =
     { data = 47; returns = 15; mailbox = 2 * traders; message = 8; outgoing = 128; incoming = 2 }
 
-let private cell = unsignedInt 32
+let cell = unsignedInt 32
 
 /// Words of the `data` window: the variables a game's program may have.
-let private variableWords = 16
+let variableWords = 16
 
 /// What a core of the game reaches.
 type GamePorts =
@@ -176,7 +176,7 @@ let kindFor (traders: int) : ForthKind = (gameKind traders).kind
 /// the observer its name and its choice. A round is a message of the
 /// history and the minority, answered with its next choice; a history of
 /// -1 asks what it has scored.
-let private traderSource =
+let traderSource =
     let doublings = String.replicate placeBits "2* "
 
     $"""
@@ -289,25 +289,25 @@ variable history
   enlist-all play collect ;
 """
 
-let private served: (string * Served) list =
+let served: (string * Served) list =
     [ "scramble", (fun operands -> uint64 (scramble (uint32 operands[0])))
       "scale", (fun operands -> uint64 (scale (uint32 operands[0]) (uint32 operands[1]))) ]
 
-let private unsigned (value: int) = uint64 (uint32 value)
+let unsigned (value: int) = uint64 (uint32 value)
 
 /// What a trader is spawned with, after who runs the game.
-let private spawnedWith (index: int) (trader: Trader) : uint64 list =
+let spawnedWith (index: int) (trader: Trader) : uint64 list =
     [ uint64 (index * tableWords); unsigned trader.choice; unsigned trader.chosen; uint64 trader.generator ]
 
 /// Every trader's strategies into the words of `says`.
-let private fillSays (says: uint64[]) (traders: Trader[]) =
+let fillSays (says: uint64[]) (traders: Trader[]) =
     for index, trader in Array.indexed traders do
         for strategy in 0 .. strategies - 1 do
             for past in 0 .. histories - 1 do
                 says[index * tableWords + past * places + strategy] <- uint64 trader.says[strategy, past]
 
 /// What every trader starts with into the words of `setup`.
-let private fillSetup (setup: uint64[]) (traders: Trader[]) =
+let fillSetup (setup: uint64[]) (traders: Trader[]) =
     for index, trader in Array.indexed traders do
         for at, word in List.indexed (spawnedWith index trader) do
             setup[index * setupWords + at] <- word
@@ -529,14 +529,14 @@ let private corePlaysTheGame (traders: int) (rounds: int) (build: ForthBuild) (m
 
 /// `scramble` as hardware: a fold, a multiply by a constant, a fold, a
 /// multiply, a fold, with a register after each multiply.
-let private scrambleUnit (requests: Stream<Expr list>) : Stream<Expr list> =
+let scrambleUnit (prefix: string) (requests: Stream<Expr list>) : Stream<Expr list> =
     let folded (name: string) (by: int) (value: Expr) =
-        let whole = wire name 32
+        let whole = wire (prefix + name) 32
         value ==> whole
         whole ^^^ pad 32 (slice 31 by whole)
 
     let times (name: string) (constant: uint32) (value: Expr) =
-        let product = wire name 64
+        let product = wire (prefix + name) 64
         mul (asUInt value) (lit (uint64 constant) 32) ==> product
         slice 31 0 product
 
@@ -550,12 +550,12 @@ let private scrambleUnit (requests: Stream<Expr list>) : Stream<Expr list> =
     |> streamMapTo (layoutOfList [ "scrambled", cell ]) (fun cells -> [ folded "scramble_twice" 16 cells.Head ])
 
 /// `scale` as hardware: the high half of a product, registered.
-let private scaleUnit (requests: Stream<Expr list>) : Stream<Expr list> =
+let scaleUnit (prefix: string) (requests: Stream<Expr list>) : Stream<Expr list> =
     requests
     |> streamMapTo (layoutOfList [ "draw", cell ]) (fun cells ->
         match cells with
         | [ word; below ] ->
-            let product = wire "scale_product" 64
+            let product = wire (prefix + "scale_product") 64
             mul (asUInt word) (asUInt below) ==> product
             [ slice 63 32 product ]
         | _ -> failwith "`scale` takes a word and what the draw is below")
@@ -598,7 +598,7 @@ let private scoreRecord = pins4 ("table", cell) ("score", cell) ("cycle", cell) 
 
 /// The words of a window that is only read, as a memory's contents: the
 /// values, and zeros to the size the window's index reaches.
-let private romWords (words: int) (fill: uint64[] -> unit) : uint64[] =
+let romWords (words: int) (fill: uint64[] -> unit) : uint64[] =
     let values = Array.zeroCreate (1 <<< indexWidthOf words)
     fill values
     values
@@ -614,8 +614,8 @@ let private serveCore (core: ForthCore<GamePorts>) (market: Market) (serveData: 
     let names = blockMem "names_words" (indexWidthOf traders) 32
     serveWindow core.ports.names (blockReadWindow "names" names) (memWriteWindow names)
     serveData core.ports.data
-    serveSocket core.ports.scramble scrambleUnit
-    serveSocket core.ports.scale scaleUnit
+    serveSocket core.ports.scramble (scrambleUnit "")
+    serveSocket core.ports.scale (scaleUnit "")
 
 /// One core that plays `game`. `start` starts the observer; the count runs
 /// until everything it says has reached memory. The market is the
@@ -802,7 +802,7 @@ let workbenchGame = { market = marketOf 21 3; rounds = 1000; slots = 2 }
 /// and `go` plays one round, both run by the observer, which is whichever
 /// thread they are typed at. What is between them is in variables, and the
 /// model's interface is the words after them.
-let private modelSource (game: BoardGame) : string =
+let private modelSource (game: BoardGame) (start: int) : string =
     let most = game.market.traders.Length
 
     $"""
@@ -816,7 +816,7 @@ let private modelSource (game: BoardGame) : string =
 """
     + traderSource
     + $"""
-1 %d{most} 2 %d{min most 11} slider number   \ how many traders play
+1 %d{most} 2 %d{start} slider number   \ how many traders play
 variable history                 \ the last rounds' outcomes, a bit each
 variable minority                \ the side fewer chose last round
 variable ones                    \ how many chose 1
@@ -857,8 +857,15 @@ forever button go
 : main ( -- ) ;
 """
 
-/// The program the workbench opens the game with.
-let workbenchSource (game: BoardGame) : string = modelSource game
+/// The program the workbench opens the game with: in the simulator, where
+/// a round is slow, with eleven of its traders playing.
+let workbenchSource (game: BoardGame) : string = modelSource game (min game.market.traders.Length 11)
+
+/// The game a board's model plays: 101 traders on 4 slots.
+let modelGame = { market = marketOf 101 1; rounds = 0; slots = 4 }
+
+/// The program a board's model is built running, every trader playing.
+let modelGameSource: string = modelSource modelGame modelGame.market.traders.Length
 
 /// The core's build: the game's, with the debug port and code that can be
 /// written.
@@ -884,7 +891,9 @@ let workbenchDesign (game: BoardGame) (source: string) : BoardTop.Design =
     let traders = game.market.traders.Length
     let build = workbenchBuild game
     let kind = gameKind traders
-    let program = compile kind.kind source
+    // Every word the source defines is in the core's code from the start,
+    // so that a host with the same source has nothing to write.
+    let program = compileWith kind.kind source (Repl.definedIn source)
     let cellWidth = kind.kind.cellWidth
 
     BoardTop.design
@@ -936,7 +945,7 @@ let workbenchTop (game: BoardGame) (source: string) : BoardTop.BoardTop =
 
 /// The console at a `workbenchTop` reached through `client`.
 let workbenchConsole (client: AxiLiteClient) (game: BoardGame) (source: string) : Repl.Console =
-    OnBoard.debugConsole client (workbenchTop game source) (kindFor game.market.traders.Length) (workbenchBuild game) source
+    OnBoard.debugConsoleLaid client (workbenchTop game source) (kindFor game.market.traders.Length) (workbenchBuild game) source (Repl.definedIn source)
 
 let checks: (string * (unit -> string option)) list =
     [ yield "minority game: each round's winners are the smaller side", winnersAreTheMinority

@@ -42,6 +42,16 @@ game's threads do not end. The count differs by a few hundred cycles in
 3.6 million between runs; the only thing in the design whose timing is
 not its own is the write to the host's memory.
 
+### The game as a model, behind a window (2026-12-15)
+
+`hardware/build/forth-minority-model` (`-- minority-model-board`): the
+same core with the debug port and its variables behind the host's
+registers, `setup` and `go` run from `Warp11.ForthView` on another
+computer. WNS met at 100 MHz (127.0 MHz reached), 3,999 LUTs, 17.5
+block RAM tiles, 10 DSPs. `go` forever: 2,825 ticks a second with 101
+traders, 5,680 with 51. Stopped at tick 8,642 (101 traders) and at
+tick 11,360 (51), the history and the count are the F# game's.
+
 ### 501 traders, and NetLogo beside it (2026-12-14)
 
 `hardware/build/forth-minority-501` (`-- minority-board <dir> 501 100 4`):

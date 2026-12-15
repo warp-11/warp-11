@@ -272,6 +272,27 @@ let main argv =
         printfn $"build with: {out.run}"
         printfn $"Warp 11 Forth: the Minority Game, %d{game.market.traders.Length} traders, %d{game.rounds} rounds, one core of %d{game.slots} slots"
         0
+    | [ "minority-cores-board"; directory; cores ] ->
+        let game = MinorityCores.boardGameOn (int cores)
+        let out = Warp11.Build.write directory (MinorityCores.topOf game (MinorityCores.boardSourceOn (int cores)))
+
+        for file in out.files do
+            printfn $"wrote {file}"
+
+        printfn $"build with: {out.run}"
+        let build = MinorityCores.buildOf game
+        printfn $"Warp 11 Forth: the Minority Game as a model on %d{game.cores} cores, %d{game.market.traders.Length} traders, %d{MinorityCores.berths game} a core at most; each core %d{build.slots} slots and a table of %d{build.threads} threads"
+        0
+    | [ "minority-model-board"; directory ] ->
+        let game = Minority.modelGame
+        let out = Warp11.Build.write directory (Minority.workbenchTop game Minority.modelGameSource)
+
+        for file in out.files do
+            printfn $"wrote {file}"
+
+        printfn $"build with: {out.run}"
+        printfn $"Warp 11 Forth: the Minority Game as a model, %d{game.market.traders.Length} traders on one core of %d{game.slots} slots, its debug port and its variables behind the host's registers"
+        0
     | "minority-sim" :: shape ->
         let game = Minority.boardGameOf shape
         let run = Minority.runInSimulator game 100_000_000
