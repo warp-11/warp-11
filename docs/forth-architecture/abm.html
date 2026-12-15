@@ -15,7 +15,7 @@
 <p class="source">Source: <code>hdl/Warp11.Forth/Minority.fs</code> (the game in F#, the trader and the observer in Forth, the board design), <code>hdl/Warp11.Forth/reference/netlogo-minority.sh</code> and <code>netlogo-minority.xml</code> (the NetLogo run), <code>runtime/host/src/bin/forth_minority.rs</code> (the board run). The log with every run is <code>hdl/Warp11.Forth/BENCHMARKS.md</code>.</p>
 
 <h2 id="state">Where this stands</h2>
-<p>As of 2026-12-14 one Forth core on the KV260 runs the Minority Game at about half the speed of NetLogo on a laptop processor, at 101 traders and at 501, and at about a twelfth to a sixteenth of the same game written directly in F#. That is one soft core at 100 MHz running one instruction a cycle. Nothing that should make it faster is built yet: several cores, a faster clock, or the trader's turn as a hardware unit.</p>
+<p>As of 2026-12-15 sixteen Forth cores on the KV260 run the Minority Game with 101 traders at 23,170 rounds a second: about four times NetLogo on a laptop processor, and about two thirds of the same game written directly in F# on one thread of it. One core runs it at about half NetLogo's speed, at 101 traders and at 501. Every core is a soft core at 100 MHz running one instruction a cycle, and every trader's turn is still Forth. Not built: a faster clock, and the trader's turn as a hardware unit.</p>
 
 <h2 id="minority">The Minority Game</h2>
 <p>An odd number of traders each choose 0 or 1 every round, and those on the smaller side score. A trader holds 5 strategies, each a table over the last 6 rounds' outcomes, and plays whichever has done best. These are NetLogo's defaults for the model (<code>memory</code> 6, <code>strategies-per-agent</code> 5), and its default population is 501.</p>
@@ -26,6 +26,7 @@
 <tr><td>NetLogo 7.0.3, headless, one thread of an i7-11800H</td><td class="n">5,580</td><td class="n">1,120</td><td class="n">324</td></tr>
 <tr><td>The game as plain F#, one thread of the same processor</td><td class="n">33,700</td><td class="n">9,200</td><td class="n">2,940</td></tr>
 <tr><td>Warp 11: one Forth core on the KV260, 100 MHz, traders as threads</td><td class="n">2,820</td><td class="n">569</td><td class="n">not built</td></tr>
+<tr><td>Warp 11: sixteen Forth cores on the KV260, 100 MHz, a foreman a core</td><td class="n">23,170</td><td class="n">not built</td><td class="n">not built</td></tr>
 </table></div>
 
 <h3>Time for one trader's turn</h3>
@@ -60,6 +61,21 @@
 <h3 id="window">The same core behind a window</h3>
 <p>Since 2026-12-15 the game also runs on the board as a model: <code>setup</code> and <code>go</code> typed or pressed from a window on another computer, its variables read and set through the host's registers, the debug port beside them (<code>hdl/Warp11.ForthView</code>, <code>-- --board &lt;address&gt;</code>; build <code>forth-minority-model</code>, 3,999 LUTs, 17.5 block RAM tiles, 127 MHz reached). With <code>go</code> running forever the core plays <b>2,825 ticks a second</b> with 101 traders, the same as the build with no window, and 5,680 with 51. Stopped at tick 8,642, and again with 51 traders at tick 11,360, the history and the count of ones are the F# game's.</p>
 
+<h3 id="cores">Sixteen cores</h3>
+<p>Since 2026-12-15 (<code>hdl/Warp11.Forth/MinorityCores.fs</code>; build <code>forth-minority-cores-16</code>). The traders are spread over the cores, trader i on core i mod 16, so a core has six or seven. Each core has a <b>foreman</b>, a thread that makes its core's traders, tells them each round and answers with how many chose 1; the observer, on the first core, tells the sixteen foremen and adds up their sixteen answers. So nothing one thread does grows with the traders. The trader is the one-core game's, unchanged. The cores are on a grid for the program's messages, and their debug ports are on a second grid with the host.</p>
+<div class="table-wrap"><table>
+<tr><th>What</th><th class="n">Measured</th></tr>
+<tr><td>Ticks a second, 101 traders, <code>go</code> forever from the window</td><td class="n">23,167</td></tr>
+<tr><td>Cycles a tick</td><td class="n">4,316</td></tr>
+<tr><td>Against one core (2,825)</td><td class="n">8.2 times</td></tr>
+<tr><td>Held to the F# game</td><td class="n">at tick 70,483, and with 51 traders at tick 74,664</td></tr>
+<tr><td>LUTs</td><td class="n">73,689 (62.9% of the part)</td></tr>
+<tr><td>Block RAM tiles</td><td class="n">32 of 144</td></tr>
+<tr><td>DSPs</td><td class="n">160</td></tr>
+<tr><td>Clock reached, 100 MHz asked</td><td class="n">105.0 MHz</td></tr>
+</table></div>
+<p>Sixteen cores give 8.2 times and not sixteen. A core's seven turns are about 2,350 of a tick's 4,316 cycles; the rest is each foreman telling and gathering its crew, the observer telling and gathering the foremen, and the messages' way across the grid. In the simulator with 31 traders the same design is 6,000 cycles a tick on two cores, 3,333 on four and 2,143 on eight. The first build of this did not fit: with every memory of a core in block RAM it asked for 320 half-blocks of the part's 288, each small memory taking one of its own, so the records, rings and mailboxes of these cores are in LUT memory.</p>
+
 <h2 id="how">How each was measured</h2>
 <div class="scroll"><table>
 <tr><th>What</th><th>How</th></tr>
@@ -70,12 +86,12 @@
 
 <h2 id="next">What should move the Warp 11 figure, none of it built</h2>
 <ul>
-<li><b>Several cores.</b> A core runs one instruction a cycle, so on one core a round is the traders' turns one after another. Traders on sixteen cores take their turns sixteen at a time.</li>
-<li><b>The clock.</b> The one-core build reached 131 MHz.</li>
+<li><b>What is not a turn.</b> On sixteen cores nearly half of a tick is the foremen's and the observer's telling and gathering.</li>
+<li><b>The clock.</b> The one-core build reached 131 MHz; the sixteen-core build 105.</li>
 <li><b>The trader's turn as a hardware unit,</b> the way the Mandelbrot example's arithmetic left Forth for a lane: a turn is about 335 cycles, most of them two passes over five strategies.</li>
 </ul>
 
-<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-15. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

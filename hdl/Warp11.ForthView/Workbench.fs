@@ -152,11 +152,11 @@ let gameCore: Core =
 
 /// The Minority Game on several cores in the simulator: a foreman a core,
 /// the observer on the first.
-let coresCore: Core =
-    let game = MinorityCores.simulatedGame
+let private coresCoreOf (game: MinorityCores.CoresGame) (sample: string) : Core =
+    let how = if game.turns = MinorityCores.ByUnit then ", a unit for the turns" else ""
 
-    { name = $"the Minority Game on %d{game.cores} cores, %d{game.market.traders.Length} traders, in the simulator"
-      sample = MinorityCores.simulatedSource
+    { name = $"the Minority Game on %d{game.cores} cores{how}, %d{game.market.traders.Length} traders, in the simulator"
+      sample = sample
       start = "setup"
       spend = 150
       reach =
@@ -257,21 +257,27 @@ let boardCore (address: string) : Core =
 
 /// The Minority Game on `cores` cores of a KV260: the bitstream
 /// `Warp11.Forth -- minority-cores-board <dir> <cores>` builds.
-let coresBoardCore (address: string) (cores: int) : Core =
-    let game = MinorityCores.boardGameOn cores
-    let built = MinorityCores.boardSourceOn cores
+let coresBoardCore (address: string) (cores: int) (turns: MinorityCores.Turns) : Core =
+    let game = MinorityCores.boardGameOn cores turns
+    let built = MinorityCores.boardSourceOn cores turns
+    let how = if turns = MinorityCores.ByUnit then ", a unit for the turns" else ""
 
     onKv260
         address
-        $"the Minority Game on %d{cores} cores, %d{game.market.traders.Length} traders, on the KV260 at {address}"
-        "forth-minority-cores-axi"
-        "forth-minority-cores"
+        $"the Minority Game on %d{cores} cores{how}, %d{game.market.traders.Length} traders, on the KV260 at {address}"
+        (if turns = MinorityCores.ByUnit then "forth-minority-cores-unit-axi" else "forth-minority-cores-axi")
+        (if turns = MinorityCores.ByUnit then "forth-minority-cores-unit" else "forth-minority-cores")
         built
         (fun () -> MinorityCores.topOf game built)
         (fun client -> MinorityCores.consoleOf client game built)
 
+let coresCore: Core = coresCoreOf MinorityCores.simulatedGame MinorityCores.simulatedSource
+
+/// The same with a unit beside each core that works out the turns.
+let coresUnitCore: Core = coresCoreOf MinorityCores.simulatedUnitGame MinorityCores.simulatedUnitSource
+
 /// The cores the window offers.
-let cores: Core list = [ gameCore; coresCore; plainCore ]
+let cores: Core list = [ gameCore; coresCore; coresUnitCore; plainCore ]
 
 /// The workbench at one kind of core, made afresh each time a program is
 /// loaded. Until one is, there is no core and nothing to look at.

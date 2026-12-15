@@ -200,10 +200,9 @@ let private modelPlays () =
 /// The same game on two cores, a foreman a core: `setup` and `go` play
 /// the game in F#, and with `number` set to 5, so that one core has three
 /// traders and the other two, it is that game.
-let private coresPlay () =
-    let game = Warp11.Forth.MinorityCores.simulatedGame
-    let bench = Workbench coresCore
-    bench.Load coresCore.sample |> ignore
+let private coresPlayOn (game: Warp11.Forth.MinorityCores.CoresGame) (core: Core) () =
+    let bench = Workbench core
+    bench.Load core.sample |> ignore
     let value (name: string) = bench.Value name |> Option.map int |> Option.defaultValue -1
 
     let played (number: int) (rounds: int) =
@@ -238,6 +237,9 @@ let private coresPlay () =
               yield $"%d{number} traders on %d{game.cores} cores: after %d{ticks} ticks the cores have %A{after}; the game has %A{played number ticks}" ]
     |> List.tryHead
 
+let private coresPlay = coresPlayOn Warp11.Forth.MinorityCores.simulatedGame coresCore
+let private coresUnitPlay = coresPlayOn Warp11.Forth.MinorityCores.simulatedUnitGame coresUnitCore
+
 let checks: (string * (unit -> string option)) list =
     [ "workbench: a program is loaded into a fresh core", loads
       "workbench: a typed line runs, and a word defined at the prompt is kept", linesRun
@@ -246,4 +248,5 @@ let checks: (string * (unit -> string option)) list =
       "workbench: a stopped thread stays where it is", stops
       "workbench: the Minority Game's core plays, a trader is stopped at its turn with its own cells named, stepped and let go", gameIsDebugged
       "model: the Minority Game's buttons, slider and variables play the game in F#, and go forever ends at a tick when released", modelPlays
-      "model: the Minority Game on two cores, a foreman a core, plays the game in F# with eleven traders and with five", coresPlay ]
+      "model: the Minority Game on two cores, a foreman a core, plays the game in F# with eleven traders and with five", coresPlay
+      "model: the same with a unit among the messages working out each turn plays the game in F#", coresUnitPlay ]

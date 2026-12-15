@@ -13,19 +13,33 @@ open Warp11.Forth.Compiler
 open Warp11.Forth.Layer
 open Warp11.Forth.Minority
 
+/// What works out a trader's turn.
+type Turns =
+    /// The trader's own Forth, as on one core.
+    | InForth
+    /// A unit that is a node among the messages, one beside each core. A
+    /// trader sends it the round, what its strategies say and its scores,
+    /// and receives the scores, the strategy it now plays and its choice.
+    /// The unit keeps nothing between two turns.
+    | ByUnit
+
 /// A game on several cores: the market, whose traders are the most that
-/// may play; how many cores, a power of two; and the slots of each.
+/// may play; how many cores, a power of two; the slots of each; and what
+/// works out a turn.
 type CoresGame =
     { market: Market
       cores: int
-      slots: int }
+      slots: int
+      turns: Turns }
 
 /// The most traders one core holds: trader i lives on core i mod cores.
 let berths (game: CoresGame) : int = (game.market.traders.Length + game.cores - 1) / game.cores
 
 /// What a core of the game reaches.
 type CoresPorts =
-    { /// What the strategies of this core's traders say. Only read.
+    { /// What the strategies of this core's traders say. Only read. A bit
+      /// a word where the trader works out its turn; where a unit does, a
+      /// word a history, a bit of it a strategy.
       says: ForthWindow
       /// What each of this core's traders starts with. Only read.
       setup: ForthWindow
@@ -38,25 +52,188 @@ type CoresPorts =
       /// Each core as somewhere to start a thread, by its number.
       cores: ForthWindow
       scramble: SocketPorts<Expr list, Expr list>
-      scale: SocketPorts<Expr list, Expr list> }
+      scale: SocketPorts<Expr list, Expr list>
+      /// Where a trader sends its turn, where a unit works it out.
+      turner: Input option }
+
+/// The cells a trader sends the unit, in order, and those it receives.
+let private scoreNames = [ for strategy in 0 .. strategies - 1 -> $"score_%d{strategy}" ]
+let private turnOperands = [ "asker"; "won"; "before"; "after"; "seed" ] @ scoreNames
+let private turnResults = scoreNames @ [ "seed"; "chosen"; "choice" ]
 
 let private depthsOf (game: CoresGame) =
     { data = 47
       returns = 15
-      mailbox = 2 * max (berths game) game.cores + 4
-      message = 8
+      mailbox =
+        2 * max (berths game) game.cores + 4
+        + (match game.turns with
+           | InForth -> 0
+           | ByUnit -> turnResults.Length)
+      message =
+        match game.turns with
+        | InForth -> 8
+        | ByUnit -> turnOperands.Length
       outgoing = 128
       incoming = 2 }
 
 let coresKind (game: CoresGame) : ForthKind<CoresPorts> =
     forthKind "MinorityCores" 32 (depthsOf game) (fun k ->
-        { says = k.window "says" (berths game * tableWords) (unsignedInt 1) ReadOnly
+        { says =
+            match game.turns with
+            | InForth -> k.window "says" (berths game * tableWords) (unsignedInt 1) ReadOnly
+            | ByUnit -> k.window "says" (berths game * histories) (unsignedInt strategies) ReadOnly
           setup = k.window "setup" (berths game * setupWords) cell ReadOnly
           names = k.window "names" (berths game + game.cores) cell ReadWrite
           data = k.window dataWindow variableWords cell ReadWrite
           cores = k.window "cores" game.cores cell ReadOnly
           scramble = k.socket "scramble" [ "word", cell ] ("scrambled", cell)
-          scale = k.socket "scale" [ "word", cell; "below", cell ] ("draw", cell) })
+          scale = k.socket "scale" [ "word", cell; "below", cell ] ("draw", cell)
+          turner =
+            match game.turns with
+            | InForth -> None
+            | ByUnit -> Some(k.destination "turner") })
+
+/// The trader whose turn a unit works out. It keeps what the Forth trader
+/// keeps; its turn reads what its strategies said of the round played and
+/// say of the one to come, sends those with its scores, and puts away
+/// what comes back.
+let private unitTraderSource =
+    let halvings = String.replicate placeBits "2/ "
+    let scores = scoreNames |> List.map (fun name -> name.Replace("_", ""))
+    let owned = scores |> List.map (fun name -> $"own {name}") |> String.concat "  "
+    let reads = scores |> List.map (fun name -> $"{name} own@") |> String.concat " "
+    let writes = scores |> List.rev |> List.map (fun name -> $"{name} own!") |> String.concat " "
+    let received = String.concat " " turnResults
+    let zeroes = scores |> List.map (fun name -> $"0 {name} own!") |> String.concat " "
+
+    $"""
+%d{histories - 1} constant history-mask
+
+own boss                     \ who runs the game
+own table                    \ where its strategies start in `says`
+own score                    \ rounds this trader was in the minority
+own choice                   \ what it last chose
+own chosen                   \ the strategy it is using
+own seed                     \ its random generator
+{owned}    \ what each strategy would have scored so far
+own won                      \ scratch: the minority of the round played
+own before                   \ scratch: what the strategies said of that round
+own after                    \ scratch: what they say of the round to come
+
+: turn ( history minority -- )
+  dup won own!
+  dup choice own@ = if score own@ 1+ score own! then
+  over table own@ + says@ before own!
+  swap 2* + history-mask and  table own@ + says@ after own!
+  with self  won own@  before own@  after own@  seed own@  {reads}  turner send
+  receive ( {received} )
+  choice own!  chosen own!  seed own!  {writes}
+  with choice own@ boss own@ send ;
+
+: trader ( boss table choice chosen seed -- )
+  seed own!  chosen own!  choice own!  {halvings}table own!  boss own!
+  0 score own!  {zeroes}
+  with self choice own@ boss own@ send
+  begin receive ( history minority ) turn again ;
+"""
+
+/// A trader's turn as a unit: what `Minority.turn` does to a trader's
+/// scores, strategy, generator and choice, from the cells a trader sends.
+/// Stages with a register between: the scores credited; the best found
+/// and each tie given the generator its draw uses; those scrambled, in
+/// two multiplies; the draws taken and the choice read. It keeps nothing.
+let private turnWork (requests: Stream<Expr list>) : Stream<Expr list> =
+    let named (name: string) (bits: int) (value: Expr) : Expr =
+        let held = wire name bits
+        value ==> held
+        held
+
+    let rest = [ 1 .. strategies - 1 ]
+    let countBits = bitsToHold (strategies + 1)
+    let fields (formats: (string * int) list) = layoutOfList [ for name, bits in formats -> name, unsignedInt bits ]
+    let scoreFields = [ for name in scoreNames -> name, 32 ]
+    let rankFields = [ for at in rest do yield! [ $"new_%d{at}", 1; $"tie_%d{at}", 1; $"ties_%d{at}", countBits; $"draw_%d{at}", 32 ] ]
+    let carried = [ "asker", 32; "after", strategies ] @ scoreFields
+
+    let folded (name: string) (by: int) (value: Expr) =
+        let whole = named name 32 value
+        whole ^^^ pad 32 (slice 31 by whole)
+
+    let times (name: string) (constant: uint32) (value: Expr) =
+        let product = named name 64 (mul (asUInt value) (lit (uint64 constant) 32))
+        slice 31 0 product
+
+    /// A stage that changes the four draws and carries the rest.
+    let draws (stage: string) (change: int -> Expr -> Expr) (cells: Expr list) : Expr list =
+        let kept, ranked = List.splitAt (carried.Length + 1) cells
+
+        kept
+        @ [ for at, group in List.zip rest (List.chunkBySize 4 ranked) do
+                match group with
+                | [ isNew; isTie; ties; draw ] -> yield! [ isNew; isTie; ties; change at draw ]
+                | _ -> failwith $"turn unit, {stage}: a strategy's four cells" ]
+
+    requests
+    |> streamMapTo (fields (carried @ [ for step in 0 .. strategies - 1 -> $"seed_%d{step}", 32 ])) (fun cells ->
+        match cells with
+        | asker :: won :: before :: after :: seed :: scores ->
+            let won = named "won_cell" 32 won
+            let before = named "before_cell" 32 before
+            let after = named "after_cell" 32 after
+
+            [ asker; slice (strategies - 1) 0 after ]
+            @ [ for strategy, score in List.indexed scores -> score + pad 32 (eq (slice strategy strategy before) (slice 0 0 won)) ]
+            @ [ for step in 0 .. strategies - 1 -> seed + lit (uint64 (uint32 step * stride)) 32 ]
+        | _ -> failwith "turn unit: a trader's cells")
+    |> connectAs Connection.Forward
+    |> streamMapTo (fields (carried @ [ "seed", 32 ] @ rankFields)) (fun cells ->
+        let kept, seeds = List.splitAt carried.Length cells
+        let scores = kept |> List.skip 2 |> List.mapi (fun strategy score -> named $"credited_%d{strategy}" 32 score)
+        let seeds = seeds |> List.mapi (fun step seed -> named $"seed_after_%d{step}" 32 seed)
+        let seedAfter (drawn: Expr) = selectIndexed drawn (seeds @ List.replicate ((1 <<< countBits) - seeds.Length) seeds.Head)
+
+        let (_, _, drawn), ranked =
+            ((scores.Head, (lit 1UL countBits: Expr), (lit 0UL countBits: Expr)), rest)
+            ||> List.mapFold (fun (best, ties, drawn) at ->
+                let isNew = named $"is_new_%d{at}" 1 (lt best scores[at])
+                let isTie = named $"is_tie_%d{at}" 1 (eq scores[at] best)
+                let best = named $"best_%d{at}" 32 (mux isNew scores[at] best)
+                let ties = named $"ties_so_far_%d{at}" countBits (mux isNew (lit 1UL countBits) (mux isTie (ties + 1UL) ties))
+                let drawn = named $"drawn_%d{at}" countBits (mux isTie (drawn + 1UL) drawn)
+                [ isNew; isTie; ties; seedAfter drawn ], (best, ties, drawn))
+            |> fun (ranked, state) -> state, List.concat ranked
+
+        kept @ [ seedAfter drawn ] @ ranked)
+    |> connectAs Connection.Forward
+    |> streamMapTo (fields (carried @ [ "seed", 32 ] @ rankFields)) (draws "the first multiply" (fun at draw -> times $"first_%d{at}" 0x7FEB352Du (folded $"asked_%d{at}" 16 draw)))
+    |> connectAs Connection.Forward
+    |> streamMapTo (fields (carried @ [ "seed", 32 ] @ rankFields)) (draws "the second multiply" (fun at draw -> times $"second_%d{at}" 0x846CA68Bu (folded $"once_%d{at}" 15 draw)))
+    |> connectAs Connection.Forward
+    |> streamMapTo (layoutOfList [ for name in "asker" :: turnResults -> name, cell ]) (fun cells ->
+        let kept, ranked = List.splitAt (carried.Length + 1) cells
+        let after = named "after_held" strategies kept[1]
+
+        let chosen =
+            ((lit 0UL countBits: Expr), List.zip rest (List.chunkBySize 4 ranked))
+            ||> List.fold (fun chosen (at, group) ->
+                match group with
+                | [ isNew; isTie; ties; draw ] ->
+                    let scaled = named $"scaled_%d{at}" (32 + countBits) (mul (asUInt (folded $"twice_%d{at}" 16 draw)) (asUInt ties))
+                    let taken = isTie &&& eq (slice (32 + countBits - 1) 32 scaled) 0UL
+                    named $"chosen_%d{at}" countBits (mux (isNew ||| taken) (lit (uint64 at) countBits) chosen)
+                | _ -> failwith "turn unit: a strategy's four cells")
+
+        let saysNext = [ for strategy in 0 .. strategies - 1 -> slice strategy strategy after ]
+        let choice = selectIndexed chosen (saysNext @ List.replicate ((1 <<< countBits) - strategies) saysNext.Head)
+
+        [ kept[0] ] @ (kept |> List.skip 2 |> List.take strategies) @ [ kept[carried.Length]; pad 32 chosen; pad 32 choice ])
+
+/// The unit as a node among the messages: a message of a trader's cells
+/// in, a message to that trader back.
+let private turnNode (cellWidth: int) (nodeBits: int) : TypedModule<MessageNodePorts> =
+    defModule "MinorityTurnNode" (fun p -> messageNodePorts p cellWidth nodeBits) (fun io ->
+        messageServe io (layoutOfList [ for name in turnOperands -> name, cell ]) (layoutOfList [ for name in "asker" :: turnResults -> name, cell ]) turnWork
+        |> ignore)
 
 /// The model's program: the trader as it is on one core; a foreman, one a
 /// core, that makes its core's traders and passes each round on to them;
@@ -79,7 +256,9 @@ let sourceOf (game: CoresGame) (start: int) : string =
 \ core, which makes its own traders; go tells the foremen the round, and
 \ each tells its traders and answers with how many chose 1.
 """
-    + traderSource
+    + (match game.turns with
+       | InForth -> traderSource
+       | ByUnit -> unitTraderSource)
     + $"""
 %d{game.cores} constant cores-count
 %d{berths game} constant berths
@@ -154,6 +333,13 @@ forever button go
 : main ( -- ) ;
 """
 
+/// Nodes among the program's messages: the cores, and a unit beside each
+/// where a unit works out the turns.
+let private nodesOf (game: CoresGame) : int =
+    match game.turns with
+    | InForth -> game.cores
+    | ByUnit -> 2 * game.cores
+
 /// Each core's build: a thread table with room for its traders, its
 /// foreman, and on the first core the observer; the debug port; code that
 /// can be written.
@@ -161,14 +347,18 @@ let buildOf (game: CoresGame) : ForthBuild =
     let threads = 1 <<< bitsToHold (berths game + 3)
 
     { ForthBuild.allBlock game.slots with
+        records = InLutMemory
         dataStack = InLutMemory
         returnStack = InLutMemory
+        answers = InLutMemory
+        ring = InLutMemory
+        mailboxes = InLutMemory
         ownRead = Apart
         threads = max threads (1 <<< bitsToHold game.slots)
         store = 32 * threads
         stay = 1024
         mailPool = max (4 * threads) (2 * (depthsOf game).mailbox)
-        nodeBits = max 4 (bitsToHold (game.cores + 1))
+        nodeBits = max 4 (bitsToHold (max (game.cores + 1) (nodesOf game)))
         debug = true
         codeWords = 1024 }
 
@@ -207,14 +397,29 @@ let designOf (game: CoresGame) (source: string) : BoardTop.Design =
     let columns = max 1 (min 4 game.cores)
 
     BoardTop.design
-        "ForthMinorityCores"
+        (match game.turns with
+         | InForth -> "ForthMinorityCores"
+         | ByUnit -> "ForthMinorityCoresUnit")
         (fun n ->
             { debug = OnBoard.debugNeeds n cellWidth
               variables = OnBoard.variablesNeeds n cellWidth variableWords
               undelivered = n.valueOut ("undelivered", unsignedInt 1) })
         (fun io ->
             let all = [ for core in 0 .. game.cores - 1 -> forthCore build kind program |> instanceNamed $"core_%d{core}" ]
-            let grid = messageGrid "grid" columns 1 [ for core in all -> core.messages ]
+            let turners =
+                match game.turns with
+                | InForth -> []
+                | ByUnit -> [ for core in 0 .. game.cores - 1 -> turnNode cellWidth build.nodeBits |> instanceNamed $"turner_%d{core}" ]
+
+            // A core and its unit are at one router.
+            let grid =
+                match turners with
+                | [] -> messageGrid "grid" columns 1 [ for core in all -> core.messages ]
+                | _ ->
+                    for core, turner in List.zip all turners do
+                        core.ports.turner |> Option.iter (fun wanted -> turner.address ==> wanted)
+
+                    messageGrid "grid" columns 2 [ for core, turner in List.zip all turners do yield! [ core.messages; turner.messages ] ]
 
             // The debug ports and the host's bridge, the host node zero.
             let network, tapSend, tapReceive = hostTap cellWidth build.nodeBits |> instanceNamed "tap"
@@ -239,12 +444,23 @@ let designOf (game: CoresGame) (source: string) : BoardTop.Design =
                 let living = livingOn game at
                 let room = berths game
 
-                let says = blockRom $"says_words_%d{at}" 1 (romWords (room * tableWords) (fun values -> fillSays values living))
+                let says =
+                    match game.turns with
+                    | InForth -> blockRom $"says_words_%d{at}" 1 (romWords (room * tableWords) (fun values -> fillSays values living))
+                    | ByUnit ->
+                        blockRom
+                            $"says_words_%d{at}"
+                            strategies
+                            (romWords (room * histories) (fun values ->
+                                for index, trader in Array.indexed living do
+                                    for past in 0 .. histories - 1 do
+                                        values[index * histories + past] <-
+                                            [ 0 .. strategies - 1 ] |> List.sumBy (fun strategy -> uint64 trader.says[strategy, past] <<< strategy)))
                 serveReadWindow core.ports.says (blockReadWindow $"says_%d{at}" says)
                 let setup = blockRom $"setup_words_%d{at}" 32 (romWords (room * setupWords) (fun values -> fillSetup values living))
                 serveReadWindow core.ports.setup (blockReadWindow $"setup_%d{at}" setup)
-                let names = blockMem $"names_words_%d{at}" (indexWidthOf (room + game.cores)) 32
-                serveWindow core.ports.names (blockReadWindow $"names_%d{at}" names) (memWriteWindow names)
+                let names = distributedMem $"names_words_%d{at}" (indexWidthOf (room + game.cores)) 32
+                serveWindow core.ports.names (lutReadWindow names) (memWriteWindow names)
 
                 // Any core as somewhere to start a thread: its address,
                 // chosen by its number.
@@ -287,16 +503,22 @@ let consoleOf (client: AxiLiteClient) (game: CoresGame) (source: string) : Repl.
     Repl.Console(link, [ for core in 0 .. game.cores - 1 -> Repl.Session(link, kind, build, source, laid, address (core + 1), address 0, core) ])
 
 /// A game for the simulator: eleven traders on two cores.
-let simulatedGame = { market = marketOf 11 3; cores = 2; slots = 2 }
+let simulatedGame = { market = marketOf 11 3; cores = 2; slots = 2; turns = InForth }
+
+/// The same game with a unit beside each core for the turns.
+let simulatedUnitGame = { simulatedGame with turns = ByUnit }
+
+/// The program that game opens with, every trader playing.
+let simulatedUnitSource: string = sourceOf simulatedUnitGame simulatedUnitGame.market.traders.Length
 
 /// The program the simulator's game opens with, every trader playing.
 let simulatedSource: string = sourceOf simulatedGame simulatedGame.market.traders.Length
 
 /// The game a board plays on several cores: the 101 traders the one-core
 /// builds have, spread over `cores`.
-let boardGameOn (cores: int) : CoresGame = { market = marketOf 101 1; cores = cores; slots = 4 }
+let boardGameOn (cores: int) (turns: Turns) : CoresGame = { market = marketOf 101 1; cores = cores; slots = 4; turns = turns }
 
 /// The program a board's cores are built running, every trader playing.
-let boardSourceOn (cores: int) : string =
-    let game = boardGameOn cores
+let boardSourceOn (cores: int) (turns: Turns) : string =
+    let game = boardGameOn cores turns
     sourceOf game game.market.traders.Length
