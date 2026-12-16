@@ -133,7 +133,7 @@ note s : the storer says ready again
 <div class="scroll">
 <table>
 <tr><th>Source</th><th>What happens</th><th class="n">Instructions</th></tr>
-<tr><td><code>receive ( place bits )</code>, four times</td><td>Each is one instruction that runs twice. The thread parks, the mailbox machine takes a cell of its oldest message from the pool, and the thread is woken with it; the instruction repeats for the second cell, which carries the last mark.</td><td class="n">4</td></tr>
+<tr><td><code>receive ( place bits )</code>, four times</td><td>Each is one instruction, <code>ReceiveCells 2</code>, and one park. The mailbox machine takes the thread's oldest message from the pool, writes its first cell onto the thread's stack, and wakes the thread with the second.</td><td class="n">4</td></tr>
 <tr><td><code>nip</code>, three times</td><td>Drops the place of the second, third and fourth cells. The first cell's place is the place of the run.</td><td class="n">3</td></tr>
 <tr><td><code>picture store</code></td><td>Four instructions pop the four cells into the port's registers, a literal and one more give it the count, and the last takes the place, offers the run and parks the thread until the design has taken it.</td><td class="n">7</td></tr>
 <tr><td><code>1 - dup 0= until</code></td><td>Counts the row's 125 writes down and goes round.</td><td class="n">as written</td></tr>
@@ -143,13 +143,13 @@ note s : the storer says ready again
 <div class="scroll">
 <table>
 <tr><th>Source</th><th>What happens</th></tr>
-<tr><td><code>receive ( storer group )</code></td><td>One instruction that runs twice: the storer's name, then its group's address on top.</td></tr>
+<tr><td><code>receive ( storer group )</code></td><td>One instruction and one park: the storer's name, and its group's address on top.</td></tr>
 <tr><td><code>>r >r with over over r> r></code></td><td>The two cells wait on the return stack while <code>cy</code> and <code>first</code> are copied above the mark; then the storer's name and the group's address come back, the address on top.</td></tr>
-<tr><td><code>send</code></td><td>The address is the destination; <code>cy</code>, <code>first</code> and the storer's name are the message's cells: one instruction for the destination and one a cell.</td></tr>
+<tr><td><code>send</code></td><td>The address is the destination; <code>cy</code>, <code>first</code> and the storer's name are the message's cells. It is one instruction, <code>SendCells 3</code>: the asker parks while a sender beside the core reads the four cells from its stack into the core's queue, and is woken when they are in.</td></tr>
 <tr><td><code>swap step + swap row-cells +</code></td><td>The next row: one step down, 500 cells on.</td></tr>
 </table>
 </div>
-<p>A <code>receive</code> was counted at about six cycles a cell from the registers (<a href="mail.html">the mailboxes page</a>). How many cycles either loop takes has not been measured. Parking and waking are on <a href="core.html">the core page</a>.</p>
+<p>A <code>receive</code> of a message of two cells is counted at seven cycles from the source, and a send of three cells at ten (<a href="mail.html#receive">the mailboxes page</a>, <a href="sending.html#sender">the sending page</a>). Until 2026-12-15 a <code>receive</code> took about six cycles for each cell and a send was an instruction for the destination and one for each cell. How many cycles either loop takes has not been measured. Parking and waking are on <a href="core.html">the core page</a>.</p>
 
 <h2 id="writing">From the core to memory</h2>
 <p>Outside the cores the run is the design's (<code>designOf</code>). Each core's <code>picture</code> port is a stream of six fields: the place, the count and four cells. Each stream passes a register, the sixteen merge into one, and the merged stream is written to the <code>picture</code> region.</p>
@@ -170,6 +170,7 @@ picture port :: place, count, 4 cells; one a core -> a register :: one a core ->
 <p>The design, not the program, decides when the run is over (<code>designOf</code>). A register <code>picture_stored</code> counts cells landing in the picture region, four for each write. <code>program_answered</code> is set when any core's <code>answer</code> stream has a beat. While <code>picture_running</code> is up, <code>picture_cycles</code> counts; when the program has answered and <code>picture_stored</code> equals the picture's cells, <code>picture_finished</code> goes up and the count stops. The program answers when the asker has asked for the last row, while the last rows are still being worked out. No thread ends: the storers wait in <code>receive</code> for a row that does not come, parked, and the asker drops the readys that arrive after its last row.</p>
 
 <h2 id="measured">What a run was measured to cost</h2>
+<div class="note"><p>Every run in this table was made before 2026-12-15, on cores of 32 slots with no thread table, a send that was an instruction a cell and a <code>receive</code> that took a cell a park. The core has changed since: every core has a thread table, sending and receiving happen beside the core, and <code>boardBuild</code> now states 8 slots a core and a table of 64 threads. No run has been measured for this page with the core as it is, in the simulator or on the board. "As the source stands" in the table is the Forth program, which has not changed.</p></div>
 <div class="scroll">
 <table>
 <tr><th>Run</th><th>Design</th><th class="n">Cycles</th><th>Lanes working</th></tr>
@@ -262,7 +263,7 @@ picture port :: place, count, 4 cells; one a core -> a register :: one a core ->
 <p>The pictures differ in size, depth and what is kept, the lanes are of different kinds, and the clocks differ, so the speeds say nothing about each other. What does compare is how near each comes to what its own lanes could do if they never waited: 90.8% for the all-HDL example, and for this one 99.8% on one clock and 98.4% with the lanes at 250 MHz. With the lanes at 250 MHz this example's lanes run at a higher clock than the all-HDL example's 166.67 MHz; the pictures still differ, so points a second are not compared. The fabric does compare: with the same multipliers in the lanes, the sixteen cores, the grid and the placing unit cost this example about 14,000 more LUTs and 67 more block RAM tiles than the all-HDL example's farm and row buffers.</p>
 <p>In short: this example carries about half the hand-written hardware of the all-HDL one (310 lines against 654, 6 registers against 42, no memories or state machines of its own), states its scheduling in 21 lines of Forth where the other fixes it in a hardware farm, keeps its lanes working 99.8% of the time on one clock, and 98.4% with the lanes on their own clock at 250 MHz, where the other reaches 90.8% at 166.67 MHz, and pays for that with a much larger library beneath it and more of the chip.</p>
 
-<p class="stamp">Describes the source as of 2026-12-13. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-15. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

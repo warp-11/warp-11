@@ -158,10 +158,8 @@ let runLayer
 
     let layout = build.names kind.kind.cellWidth
     let coreName = nameCell layout { node = benchNode; creator = true; slot = 0; generation = 0 }
-    // A thread is known by its number: its slot, or with a thread table
-    // the number the layer gives it, which the twin follows from slot to
-    // slot.
-    let tabled = build.threads > 0
+    // A thread is known by its number, which the layer gives it and the
+    // twin follows from slot to slot.
     let numbers = max build.slots build.threads
     let generations: int[] = Array.zeroCreate numbers
     let mail = Array.init numbers (fun _ -> System.Collections.Generic.Queue<uint64 * bool>())
@@ -260,10 +258,15 @@ let runLayer
                         match twin.operations[e.index] with
                         | Exchange _ -> { quietAnswer with accepted = true; result = answered[slot] }
                         | TakeField(port, field, _) -> { quietAnswer with result = beats[(slot, port)][field] }
-                        | Receive when mail[numberIn[slot]].Count > 0 ->
-                            let cell, last = mail[numberIn[slot]].Dequeue()
-                            { quietAnswer with result = cell; more = not last }
-                        | Receive -> { quietAnswer with complete = false }
+                        | ReceiveCells _ when mail[numberIn[slot]].Count > 0 ->
+                            let waiting = mail[numberIn[slot]]
+
+                            let rec whole (cells: uint64 list) =
+                                let cell, last = waiting.Dequeue()
+                                if last || waiting.Count = 0 then List.rev (cell :: cells) else whole (cell :: cells)
+
+                            { quietAnswer with message = whole [] }
+                        | ReceiveCells _ -> { quietAnswer with complete = false }
                         | PushDestination port -> { quietAnswer with result = outside.Bound port }
                         | _ -> quietAnswer
                     | _ -> quietAnswer
@@ -287,9 +290,6 @@ let runLayer
                     let says = if after.ended then "ends" else "goes on"
                     Some $"slot %d{slot}, pc %d{state.pc}: the twin says the thread {says} and the layer does not"
                 | None, Ok after when after.ended ->
-                    for message in after.sent do
-                        enqueue (if (nameOfCell layout message.Head).node = benchNode then fromThreads else toOthers) message
-
                     let number = numberIn[slot]
                     threads.Remove slot |> ignore
                     numberIn.Remove slot |> ignore
@@ -300,9 +300,6 @@ let runLayer
                     endedCount <- endedCount + 1
                     None
                 | None, Ok after ->
-                    for message in after.sent do
-                        enqueue (if (nameOfCell layout message.Head).node = benchNode then fromThreads else toOthers) message
-
                     let after = { after with sent = [] }
                     threads[slot] <- after
 
@@ -330,6 +327,9 @@ let runLayer
                     expected[$"{port}_write"] <- [ index; word ]
                     None
                 | Receiving -> None
+                | Sending message ->
+                    enqueue (if (nameOfCell layout message.Head).node = benchNode then fromThreads else toOthers) message
+                    None
                 | Quiet -> Some $"slot %d{slot}, pc %d{state.pc}: the layer parks a thread the twin has nothing to wait for"
             | false, _ -> Some $"the layer parks slot %d{slot}, which holds no thread"
         else
@@ -484,7 +484,7 @@ let runLayer
                   // A thread put away: its slot's twin goes with its number,
                   // and must be the thread the layer has taken. A thread
                   // brought back must be that thread still, cell for cell.
-                  if tabled && up "away_commits" then
+                  if up "away_commits" then
                       let slot = int (sim.Peek "away_slot")
                       let number = int (sim.Peek "away_thread")
 
@@ -498,7 +498,7 @@ let runLayer
                           putAwayCount <- putAwayCount + 1
                       | _ -> yield $"the layer puts away thread %d{number} from slot %d{slot}, which does not hold it"
 
-                  if tabled && up "debug_resumed" then
+                  if up "debug_resumed" then
                       let slot = int (sim.Peek "slot_3")
                       let number = int (sim.Peek "away_thread")
 
@@ -517,7 +517,7 @@ let runLayer
                       | None -> yield "the layer starts a thread and no message asked for one"
                       | Some address ->
                           let slot = int (sim.Peek "slot_3")
-                          let number = if tabled then int (sim.Peek "build_number") else slot
+                          let number = int (sim.Peek "build_number")
 
                           if there.Contains number then
                               yield $"the layer gives a new thread the number %d{number}, which a thread that is there has"
@@ -532,7 +532,7 @@ let runLayer
                           let stack = Array.copy begun.dataStack
 
                           for place in 1 .. program.ownCells do
-                              stack[place] <- if tabled then sim.PeekMem($"data_buffer_%d{slot}", place) else sim.PeekMem("data_stack", (slot <<< dataBits) + place)
+                              stack[place] <- sim.PeekMem($"data_buffer_%d{slot}", place)
 
                           threads[slot] <-
                               { begun with

@@ -47,7 +47,7 @@ let cluster
     : Cluster<'ports> =
     let cellWidth = kind.kind.cellWidth
     let all = [ for at in 0 .. cores - 1 -> forthCore build kind program |> instanceNamed $"core_%d{at}" ]
-    let placing = Placer.placer cellWidth build.nodeBits cores build.slots |> instanceNamed "placing"
+    let placing = Placer.placer cellWidth build.nodeBits cores build.threads |> instanceNamed "placing"
     let starter, send = starterNode cellWidth build.nodeBits |> instanceNamed "starter"
 
     for core, wired in List.zip all placing.cores do

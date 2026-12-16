@@ -19,9 +19,10 @@ type PlacerPorts =
       /// The threads alive on each core, as the reports say.
       alive: Expr list }
 
-/// A placing unit over `cores` cores of `slots` threads each.
-let placer (cellWidth: int) (nodeBits: int) (cores: int) (slots: int) : TypedModule<PlacerPorts> =
-    let countBits = bitsToHold (2 * slots + 1)
+/// A placing unit over `cores` cores that hold `threads` threads each at
+/// most.
+let placer (cellWidth: int) (nodeBits: int) (cores: int) (threads: int) : TypedModule<PlacerPorts> =
+    let countBits = bitsToHold (2 * threads + 1)
     let indexBits = bitsToHold cores
 
     defModule

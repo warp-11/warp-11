@@ -51,7 +51,7 @@ type Benchmark =
       threads: int
       slots: int
       /// Threads the core's table holds, when it has more than slots; zero
-      /// for a core with no table.
+      /// for the table the build has by default.
       table: int
       depths: StackDepths
       fixedPoint: bool
@@ -545,19 +545,26 @@ let boardCellWidth = 32
 
 /// Cores on the board, and threads each holds.
 let boardCores = 16
-let boardSlots = 32
+let boardSlots = 8
 
 /// The board's build: node numbers of five bits, for the cores, the
 /// placing unit and the host's tap; reports, which the placing unit
-/// spreads threads by; the small memories in LUTs, the block RAM left for
-/// the stacks, the code and the mailboxes.
+/// spreads threads by; eight slots, each with stacks of its own in LUT
+/// memory, and a table of 64 threads for a program with more than run at
+/// once; the small memories in LUTs, the block RAM left for the code, the
+/// mailboxes and the store of stacks put away.
 let boardBuild =
     { ForthBuild.allBlock boardSlots with
         nodeBits = 5
         reports = 8
+        threads = 64
+        store = 1024
         records = InLutMemory
+        dataStack = InLutMemory
+        returnStack = InLutMemory
         answers = InLutMemory
-        ring = InLutMemory }
+        ring = InLutMemory
+        tables = InLutMemory }
 
 /// Bits after the point in a board cell's fixed-point number.
 let boardFractionBits = 28

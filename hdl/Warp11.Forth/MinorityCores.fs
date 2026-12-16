@@ -253,8 +253,10 @@ let sourceOf (game: CoresGame) (start: int) : string =
 \ whichever has done best.
 \
 \ The traders are spread over the cores. setup starts a foreman on each
-\ core, which makes its own traders; go tells the foremen the round, and
-\ each tells its traders and answers with how many chose 1.
+\ core, which makes its own traders, and tells each foreman which two
+\ foremen are under it. go tells the first foreman the round; a foreman
+\ passes it on to the two under it, then tells its traders, and answers
+\ the one above with how many chose 1 on its core and under it.
 """
     + (match game.turns with
        | InForth -> traderSource
@@ -270,6 +272,9 @@ variable ones                    \ how many chose 1
 variable ticks                   \ rounds played
 variable crew                    \ a foreman's: how many traders its core has
 variable chief                   \ a foreman's: who to answer
+variable left                    \ a foreman's: a foreman under it, 0 for none
+variable right                   \ a foreman's: the other under it, 0 for none
+variable under                   \ a foreman's: how many are under it
 
 monitor history
 monitor minority
@@ -291,13 +296,23 @@ forever button go
     >r  with over over r@ names@ send  r> 1+
   repeat drop 2drop ;
 
-: gather-crew ( -- ones ) 0 crew @ begin dup while swap receive + swap 1- repeat drop ;
+\ The foremen under this one hear before its own traders do: they are
+\ on cores that stand idle until then.
+: pass-on ( history minority -- history minority )
+  left @ if  with over over left @ send  then
+  right @ if  with over over right @ send  then ;
+
+\ A trader answers with its choice and a foreman under this one with its
+\ count, a cell each, and they are added as they come.
+: gather-crew ( -- ones ) 0 crew @ under @ + begin dup while swap receive + swap 1- repeat drop ;
 
 : foreman ( chief count -- )
   crew !  chief !
   with self enlist-crew chief @ send
+  receive ( chief left right )  right !  left !  chief !
+  0  left @ if 1+ then  right @ if 1+ then  under !
   begin
-    receive ( history minority ) tell-crew
+    receive ( history minority ) pass-on tell-crew
     with gather-crew chief @ send
   again ;
 
@@ -311,18 +326,27 @@ forever button go
 
 : hire-all ( -- ones ) 0 0 begin dup hire rot + swap 1+ dup cores-count = until drop ;
 
-: tell-foremen ( history minority -- )
-  0 begin
-    >r  with over over r@ berths + names@ send  r> 1+ dup cores-count =
-  until drop 2drop ;
+\ The foremen are a tree by their cores' numbers: under the foreman of
+\ core k are those of cores 2k+1 and 2k+2, and the first answers the
+\ observer.
+: foreman-of ( core -- name ) berths + names@ ;
+: under-of ( core -- name ) dup cores-count < if foreman-of else drop 0 then ;
+: over-of ( core -- name ) dup if 1- 2/ foreman-of else drop self then ;
 
-: gather ( -- ones ) 0 cores-count begin swap receive + swap 1- dup 0= until drop ;
+: place ( core -- )
+  >r  with r@ over-of  r@ 2* 1+ under-of  r@ 2* 2 + under-of  r@ foreman-of send  r> drop ;
+
+: place-all ( -- ) 0 begin dup place 1+ dup cores-count = until drop ;
+
+: tell-foremen ( history minority -- ) >r >r  with r> r> 0 foreman-of send ;
+
+: gather ( -- ones ) receive ( ones ) ;
 
 : minority-of ( ones -- minority ) number @ swap -  number @ 1- 2/  > if 1 else 0 then ;
 
 : setup ( -- )
   %d{game.market.history} history !  0 ticks !
-  hire-all dup ones !  minority-of minority ! ;
+  hire-all dup ones !  minority-of minority !  place-all ;
 
 : go ( -- )
   history @ minority @ tell-foremen
@@ -352,7 +376,7 @@ let buildOf (game: CoresGame) : ForthBuild =
         returnStack = InLutMemory
         answers = InLutMemory
         ring = InLutMemory
-        mailboxes = InLutMemory
+        tables = InLutMemory
         ownRead = Apart
         threads = max threads (1 <<< bitsToHold game.slots)
         store = 32 * threads
@@ -514,11 +538,10 @@ let simulatedUnitSource: string = sourceOf simulatedUnitGame simulatedUnitGame.m
 /// The program the simulator's game opens with, every trader playing.
 let simulatedSource: string = sourceOf simulatedGame simulatedGame.market.traders.Length
 
-/// The game a board plays on several cores: the 101 traders the one-core
-/// builds have, spread over `cores`.
-let boardGameOn (cores: int) (turns: Turns) : CoresGame = { market = marketOf 101 1; cores = cores; slots = 4; turns = turns }
+/// The game a board plays on several cores: `traders` of them, 101 being
+/// what the one-core builds have, spread over `cores`.
+let boardGameOf (traders: int) (cores: int) (turns: Turns) : CoresGame =
+    { market = marketOf traders 1; cores = cores; slots = 4; turns = turns }
 
 /// The program a board's cores are built running, every trader playing.
-let boardSourceOn (cores: int) (turns: Turns) : string =
-    let game = boardGameOn cores turns
-    sourceOf game game.market.traders.Length
+let boardSourceOf (game: CoresGame) : string = sourceOf game game.market.traders.Length

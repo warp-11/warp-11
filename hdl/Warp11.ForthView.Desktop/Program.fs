@@ -30,9 +30,9 @@ type App() =
             let cores, opened =
                 match desktop.Args |> Option.ofObj |> Option.defaultValue [||] |> List.ofArray with
                 | [ "--board"; address ] -> Workbench.boardCore address :: Workbench.cores, None
-                | "--board" :: address :: onCores :: how when how = [] || how = [ "unit" ] ->
+                | "--board" :: address :: onCores :: traders :: how when how = [] || how = [ "unit" ] ->
                     let turns = if how.IsEmpty then Warp11.Forth.MinorityCores.InForth else Warp11.Forth.MinorityCores.ByUnit
-                    Workbench.coresBoardCore address (int onCores) turns :: Workbench.boardCore address :: Workbench.cores, None
+                    Workbench.coresBoardCore address (int onCores) (int traders) turns :: Workbench.boardCore address :: Workbench.cores, None
                 | [ file ] -> Workbench.cores, Some(System.IO.File.ReadAllText file)
                 | _ -> Workbench.cores, None
 

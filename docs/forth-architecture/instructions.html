@@ -98,7 +98,7 @@
 <p>An ordinary Forth word is one compute instruction: an operation with the three flags and the two moves that give it its stack effect. For example <code>drop</code> is <code>TakeNext</code> with a data move of one fewer, and a word's exit is <code>KeepTop</code> with the returns bit and a return move of one fewer. There is no multiply or divide: an operation of that size is a socket the parent serves, reached by an external instruction.</p>
 
 <h2 id="external">External operations</h2>
-<p>What a core can reach beyond its stacks is its kind's ports, and each port becomes one or more numbered external operations. The numbering is the same list for the compiler, the software twin and the hardware (<code>externalOperations</code>): the kind's ports in the order they are declared, then eight that every kind has, then two more for a kind whose cores hold actors.</p>
+<p>What a core can reach beyond its stacks is its kind's ports, and each port becomes one or more numbered external operations. The numbering is the same list for the compiler, the software twin and the hardware (<code>externalOperations</code>): the kind's ports in the order they are declared, then fifty-two that every kind has: four, and forty-eight for messages, one for each count of cells.</p>
 <div class="scroll"><table>
 <tr><th>From</th><th>Operations, in order</th></tr>
 <tr><td>A stream in of <i>f</i> fields</td><td><code>TakeField</code> for each field, 0 to <i>f</i> &minus; 1. The first waits for a beat; the last takes it.</td></tr>
@@ -107,8 +107,9 @@
 <tr><td>A window</td><td><code>Exchange</code> with one operand if it can be read, then <code>WriteWord</code> if it can be written.</td></tr>
 <tr><td>A memory that takes runs of up to <i>m</i> words</td><td>The same as a stream out of <i>m</i> + 2 fields: <code>PutField</code> for the count and for each word, fields 1 to <i>m</i> + 1, then <code>Offer</code>, whose own top is the place.</td></tr>
 <tr><td>A destination</td><td><code>PushDestination</code>.</td></tr>
-<tr><td>Every kind, after its ports</td><td><code>OwnName</code>, <code>OwnCore</code>, <code>SendTo</code>, <code>SendCell</code> (more to come), <code>SendCell</code> (whole), <code>Receive</code>, <code>EndThread</code>, <code>Break</code>.</td></tr>
+<tr><td>Every kind, after its ports</td><td><code>OwnName</code>, <code>OwnCore</code>, <code>EndThread</code>, <code>Break</code>; then <code>ReceiveCells</code> for each count from 1 to 16, <code>SendCells</code> for each count from 1 to 16, and <code>SpawnCells</code> for each count from 0 to 15.</td></tr>
 </table></div>
+<p>The most cells a message may have is 16 (<code>messageCellsMost</code>). The count of a message's cells is in the operation and not on the stack, so a send, a spawn or a receive of any length is one instruction. The forty-eight message operations leave a kind 76 of the 128 for its ports.</p>
 
 <h3 id="shapes">The shape of each</h3>
 <p>An operation's kind fixes the instruction's two shape fields (<code>externalInstruction</code>).</p>
@@ -122,14 +123,14 @@
 <tr><td><code>Exchange</code>, two operands</td><td>yes</td><td>&minus;1</td><td>Parks until the result comes.</td></tr>
 <tr><td><code>WriteWord</code></td><td>no</td><td>&minus;1</td><td>Parks until the write is taken. The compiler follows it with a drop for the second cell.</td></tr>
 <tr><td><code>PushDestination</code>, <code>OwnName</code>, <code>OwnCore</code></td><td>yes</td><td>+1</td><td>No.</td></tr>
-<tr><td><code>SendTo</code>, <code>SendCell</code></td><td>no</td><td>&minus;1</td><td>Retries while another thread is making a message.</td></tr>
-<tr><td><code>Receive</code></td><td>yes</td><td>+1</td><td>Parks until a cell is given. Runs again for each cell of the message.</td></tr>
+<tr><td><code>SendCells</code>, <code>SpawnCells</code></td><td>yes</td><td>&minus;1 in the instruction; the pointer drops by the count and one, and by the count and two for a spawn</td><td>Always parks, until a sender beside the core has put the message into the queue that leaves the core. The result is the cell under the message, which becomes the top.</td></tr>
+<tr><td><code>ReceiveCells</code></td><td>yes</td><td>0 in the instruction; the pointer rises by the count</td><td>Parks until the mailbox machine has written a whole message onto the stack. The result is the message's last cell. Retries while the mailbox machine is busy.</td></tr>
 <tr><td><code>EndThread</code></td><td>no</td><td>0</td><td>No, unless there is no room for the report of the end.</td></tr>
 <tr><td><code>Break</code></td><td>no</td><td>0</td><td>Parks until the debug port resumes the thread.</td></tr>
 </table></div>
 
 <h3 id="mandelbrot">The Mandelbrot kind's list</h3>
-<p>The kind declares four ports in this order (<code>kindOf</code> in <code>Mandelbrot.fs</code>): the stream out <code>answer</code> with one field, the destinations <code>workers</code> and <code>lanes</code>, and <code>picture</code>, a memory that takes runs of up to four cells (<code>k.runs</code>). So its external operations are these seventeen.</p>
+<p>The kind declares four ports in this order (<code>kindOf</code> in <code>Mandelbrot.fs</code>): the stream out <code>answer</code> with one field, the destinations <code>workers</code> and <code>lanes</code>, and <code>picture</code>, a memory that takes runs of up to four cells (<code>k.runs</code>). So its external operations are these sixty-one: nine from its ports and the fifty-two every kind has.</p>
 <div class="scroll"><table>
 <tr><th class="n">Index</th><th>Operation</th><th>Word in a program</th><th>Encoded</th><th>What it does here</th></tr>
 <tr><td class="n">0</td><td><code>Offer answer</code></td><td><code>answer out</code></td><td class="mono">0x7300</td><td>Offers the top on the answer stream. The design counts this as the program having answered.</td></tr>
@@ -143,12 +144,11 @@
 <tr><td class="n">8</td><td><code>Offer picture</code></td><td>part of <code>picture store</code></td><td class="mono">0x7308</td><td>Pops the place of the run's first cell, offers the run and parks the thread until the design has taken it.</td></tr>
 <tr><td class="n">9</td><td><code>OwnName</code></td><td><code>self</code></td><td class="mono">0x7509</td><td>Pushes the running thread's name.</td></tr>
 <tr><td class="n">10</td><td><code>OwnCore</code></td><td><code>this-core</code></td><td class="mono">0x750A</td><td>Pushes this core's thread creator as a destination.</td></tr>
-<tr><td class="n">11</td><td><code>SendTo</code></td><td>part of <code>send</code>, <code>spawn</code></td><td class="mono">0x730B</td><td>Pops the destination of the message that follows.</td></tr>
-<tr><td class="n">12</td><td><code>SendCell</code>, more to come</td><td>part of <code>send</code>, <code>spawn</code></td><td class="mono">0x730C</td><td>Pops a cell into the message.</td></tr>
-<tr><td class="n">13</td><td><code>SendCell</code>, whole</td><td>part of <code>send</code>, <code>spawn</code></td><td class="mono">0x730D</td><td>Pops the message's first cell and lets the message go.</td></tr>
-<tr><td class="n">14</td><td><code>Receive</code></td><td><code>receive</code></td><td class="mono">0x750E</td><td>Pushes the cells of the thread's oldest waiting message.</td></tr>
-<tr><td class="n">15</td><td><code>EndThread</code></td><td><code>end-thread</code></td><td class="mono">0x700F</td><td>Ends the thread and frees its slot.</td></tr>
-<tr><td class="n">16</td><td><code>Break</code></td><td><code>break</code></td><td class="mono">0x7010</td><td>Stops the thread for the debug port. The Mandelbrot build has no debug port, so nothing would resume it.</td></tr>
+<tr><td class="n">11</td><td><code>EndThread</code></td><td><code>end-thread</code></td><td class="mono">0x700B</td><td>Ends the thread and frees its slot and its number.</td></tr>
+<tr><td class="n">12</td><td><code>Break</code></td><td><code>break</code></td><td class="mono">0x700C</td><td>Stops the thread for the debug port. The Mandelbrot build has no debug port, so nothing would resume it.</td></tr>
+<tr><td class="n">13 to 28</td><td><code>ReceiveCells</code> 1 to 16</td><td><code>receive</code></td><td class="mono">0x740D to 0x741C</td><td>Pushes the thread's oldest waiting message, whole. The program's <code>receive ( place bits )</code> and <code>receive ( storer group )</code> are both <code>ReceiveCells 2</code>, index 14, <span class="mono">0x740E</span>.</td></tr>
+<tr><td class="n">29 to 44</td><td><code>SendCells</code> 1 to 16</td><td><code>send</code></td><td class="mono">0x771D to 0x772C</td><td>Sends the cells under the top to the destination on top, and drops them all. The storer's ready is <code>SendCells 2</code>, index 30, <span class="mono">0x771E</span>; the asker's row is <code>SendCells 3</code>, index 31, <span class="mono">0x771F</span>.</td></tr>
+<tr><td class="n">45 to 60</td><td><code>SpawnCells</code> 0 to 15</td><td><code>spawn</code></td><td class="mono">0x772D to 0x773C</td><td>Sends a message that makes a thread: the word's address is on top, the core that makes it under that, and the cells handed over under that. <code>with self workers spawn storer</code> is <code>SpawnCells 1</code>, index 46, <span class="mono">0x772E</span>.</td></tr>
 </table></div>
 <p>The encoded column is worked out by hand from <code>encode</code> and the shapes above, with the returns bit clear. It has not been checked against a compiled program.</p>
 
@@ -156,9 +156,9 @@
 <p>The compiler writes each of these as plain instructions in the word's body. Nothing is expanded on the core.</p>
 <div class="scroll"><table>
 <tr><th>Source</th><th>Instructions, in order</th><th>Stack before, and the message that leaves</th></tr>
-<tr><td><code>with a b dest send</code></td><td><code>SendTo</code>, then one <code>SendCell</code> for each cell, the last of them whole</td><td>Stack: a, b, dest. <code>SendTo</code> pops dest. The cells are popped from the top, b then a, and the message leaves as [dest; a; b], in the order written.</td></tr>
-<tr><td><code>with a b where spawn word</code></td><td><code>SendTo</code>; a <code>SendCell</code> (more to come) for each cell; the literal of the word's address; <code>SendCell</code> (whole)</td><td>Stack: a, b, where. The message leaves as [where; address of word; a; b]. The core it reaches starts a thread at that address with a and b on its stack, b on top.</td></tr>
-<tr><td><code>receive ( x y )</code></td><td>one <code>Receive</code></td><td>The comment's names say how many cells the message has, for the compiler's stack count. The one instruction runs once for each cell and pushes them in the order they were sent, so y is on top.</td></tr>
+<tr><td><code>with a b dest send</code></td><td>one <code>SendCells 2</code></td><td>Stack: a, b, dest. The thread parks with all three where they are. A sender beside the core reads dest and then a and b from the thread's stack, and the message leaves as [dest; a; b], in the order written. When the thread is woken all three are dropped.</td></tr>
+<tr><td><code>with a b where spawn word</code></td><td>the literal of the word's address, then one <code>SpawnCells 2</code></td><td>Stack: a, b, where, and then the address on top. The message leaves as [where; address of word; a; b], and all four are dropped. The core it reaches starts a thread at that address with a and b on its stack, b on top.</td></tr>
+<tr><td><code>receive ( x y )</code></td><td>one <code>ReceiveCells 2</code></td><td>The comment's names are the count of the message's cells; a <code>receive</code> with no comment is <code>ReceiveCells 1</code>. The thread parks once and is woken with the whole message pushed in the order it was sent, so y is on top. A message with another number of cells stops the thread with a fault.</td></tr>
 <tr><td><code>self</code></td><td>one <code>OwnName</code></td><td>Pushes [node; slot; generation] of the running thread. See <a href="network.html">The message network</a> for the layout of a name.</td></tr>
 <tr><td><code>this-core</code></td><td>one <code>OwnCore</code></td><td>Pushes this core's address with the creator bit set.</td></tr>
 <tr><td><code>name</code> of a destination port</td><td>one <code>PushDestination</code></td><td>Pushes the address the parent wired to that port.</td></tr>
@@ -166,12 +166,12 @@
 <tr><td><code>name!</code>, a window</td><td><code>WriteWord</code>, then a drop</td><td>Stack: word, index. Both are gone afterwards.</td></tr>
 <tr><td><code>with place w0 w1 name store</code>, a memory that takes runs</td><td><code>PutField</code> for each word, the last written first; the literal of how many words; <code>PutField</code> for the count; <code>Offer</code></td><td>Stack: place, w0, w1. The run leaves as the place, the count and the words, and the thread parks until the design has taken it. A run of <i>n</i> words is <i>n</i> + 3 instructions: seven for the picture's four cells. The compiler refuses a run of no words or of more than the port was declared to take.</td></tr>
 </table></div>
-<p><code>with</code> itself compiles to nothing. It marks the stack depth so that <code>send</code>, <code>spawn</code> and <code>store</code> can count the cells written since, and the compiler refuses a <code>spawn</code> that hands over a different number of cells than the word's stack comment says it takes.</p>
+<p><code>with</code> itself compiles to nothing. It marks the stack depth so that <code>send</code>, <code>spawn</code> and <code>store</code> can count the cells written since, and the compiler refuses a <code>spawn</code> that hands over a different number of cells than the word's stack comment says it takes. It also refuses a <code>send</code> of more than 16 cells, a <code>spawn</code> that hands over more than 15, and a <code>receive</code> whose comment names more than 16.</p>
 <h3 id="store">A run of words to a memory</h3>
 <p>A window's <code>name!</code> writes one word at an index. A port declared with <code>k.runs name words word most</code> takes a run instead: from one to <code>most</code> words that sit one after another in the memory, with the place of the first. In a program that is <code>with</code>, the place, the words in order, and <code>name store</code>. On the core it is a stream out whose fields are <code>place</code>, <code>count</code> and <code>word0</code> to the last (<code>runFields</code> in <code>Ports.fs</code>), so it has a stream's registers and a stream's rules: the first <code>PutField</code> claims the port for the thread, another thread's <code>PutField</code> retries until the run has gone, and <code>Offer</code> parks the thread until the run is taken.</p>
 <p>A run shorter than the longest leaves the word registers past its count as they were; whatever takes the run reads the count. What the run becomes outside the core is the design's: the Mandelbrot design writes each run of four cells as one record of its picture (<a href="program.html">a run, end to end</a>).</p>
 
-<p>The cells of a message are popped last first, and the message being made is emptied from the cell written last, so the cells leave in source order. The registers that hold the message, and what happens when two threads send at once, are on <a href="sending.html">Sending</a>. What a core does with a message that starts a thread is on <a href="threads.html">Threads and scheduling</a>.</p>
+<p>Until 2026-12-15 a send was an instruction for the destination and one for each cell, and a receive ran once for each cell. The message words are now an instruction each: the thread is handed to a machine beside the core and brought back when the machine is done, so the core's turns are not spent a cell at a time. The sender, and what happens when several threads of a core send at once, are on <a href="sending.html">Sending</a>; how a whole message is written onto a parked thread's stack is on <a href="mail.html#receive">Receiving and mailboxes</a>. What a core does with a message that starts a thread is on <a href="threads.html">Threads and scheduling</a>.</p>
 
 <h2 id="own">Own cells</h2>
 <p>An actor is a thread, and what it keeps from one message to the next is in cells of its own. A program declares them, and every thread it makes has them at the bottom of its data stack: cells 1 to <i>n</i> of the stack's memory, with the thread's stack pointer starting at <i>n</i>, so that nothing the thread pushes or drops reaches them. They are the thread's alone and go wherever its stack goes, which is what <a href="away.html">Threads put away</a> needs of them.</p>
@@ -186,7 +186,7 @@
 <p>The cells start as whatever the slot's stack last held. A thread sets its own, from what it was spawned with or otherwise. The compiler refuses a program with more than 63, an own cell with the name of a word, and <code>own@</code> or <code>own!</code> in a program that declares none.</p>
 
 <h3 id="own-core">In the core</h3>
-<p>A program with no own cells builds the core it built before, to the byte. With own cells the third stage of the turn gains this (<code>OwnPath</code> in <code>Layer.fs</code>):</p>
+<p>A program with no own cells builds a core with none of this. With own cells the third stage of the turn gains this (<code>OwnPath</code> in <code>Layer.fs</code>):</p>
 <ul>
 <li><b>The write</b> goes through the data stack's one write port. An instruction that drops a cell does not use that port, so the write and the drop are one cycle: the address is the place where it would have been the stack pointer, and the cell written is the top, or the cell under it when the place is on top.</li>
 <li><b>The read with the stack's own read</b> (<code>ownRead = WithTheStack</code>, the build's choice) takes two cycles. The data stack is read a cycle ahead of its use. In the first cycle (<code>own_aims</code>) the read is aimed at the cell and nothing else changes; in the second (<code>own_aimed</code>) the cell that arrived becomes the top. The thread keeps the stage between the two whoever waits, since everything that waits goes by <code>can_take</code>, which a kept stage holds off.</li>
@@ -210,7 +210,7 @@
 </table></div>
 <p>A program's variables are words of its <code>data</code> window. A design that serves that window with <code>OnBoard.variablesBehind</code> keeps them in LUT memory that the host reaches too, by four registers (<code>variable_at</code>, <code>variable_word</code>, <code>variable_write</code>, <code>variable_read</code>); a write of the host's goes first and the core's waits a cycle. The observer of a model is the thread typed lines run on: <code>setup</code> and <code>go</code> are run by it, so the traders it makes have one name to answer to.</p>
 
-<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-15. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

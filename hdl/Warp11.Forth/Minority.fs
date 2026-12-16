@@ -325,7 +325,7 @@ type TwinMarket =
       cycles: int }
 
 /// Run a thread until it waits for a message it has not got, handing it
-/// `mail` a cell at a time.
+/// `mail` as one message.
 let private untilItWaits (twin: Twin) (bench: Bench) (state: TwinState) (mail: uint64 list) : TwinState * int =
     let rec run (state: TwinState) (mail: uint64 list) (cycles: int) =
         if state.ended then
@@ -335,7 +335,7 @@ let private untilItWaits (twin: Twin) (bench: Bench) (state: TwinState) (mail: u
         else
             match drive twin state, mail with
             | Receiving, [] -> state, cycles
-            | Receiving, cell :: rest -> run (step twin state { quietAnswer with result = cell; more = not rest.IsEmpty }) rest (cycles + 1)
+            | Receiving, message -> run (step twin state { quietAnswer with message = message }) [] (cycles + 1)
             | drive, _ ->
                 bench.Prepare()
                 let answer = bench.Answer drive

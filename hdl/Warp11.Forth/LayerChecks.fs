@@ -52,7 +52,9 @@ let private builds =
             answers = InLutMemory
             code = InLutMemory
             ring = InLutMemory
-            mailboxes = InLutMemory }
+            mailboxes = InLutMemory
+            tables = InLutMemory
+            stackStore = InLutMemory }
 
     [ "every memory in block", ForthBuild.allBlock 16
       "every memory in LUTs", lutMemory 16
@@ -93,8 +95,8 @@ let private sums (build: ForthBuild) (threads: int) (manner: Manner) () : string
 
     let outside = Outside(kind.kind, [], served)
     let run = runLayer build kind program (List.replicate threads 0) outside manner 200000 (fun () -> reports.Count >= wanted)
-    // With a thread table more threads than slots all get their turns.
-    let held = if build.threads > 0 then min threads build.threads else min threads build.slots
+    // More threads than slots all get their turns.
+    let held = min threads build.threads
 
     match run.divergence with
     | Some difference -> Some difference
@@ -494,7 +496,7 @@ let private crowded (build: ForthBuild) (manner: Manner) () : string option =
         [ if answered <> [ [ 7UL ] ] then Some $"the answer is %A{answered}" else None
           if run.ended <> 5 then Some $"%d{run.ended} threads ended; five ran" else None
           if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None
-          if build.threads > 0 && build.slots = 4 && run.putAway = 0 then Some "no thread was put away to make room" else None
+          if build.threads > build.slots && build.slots = 4 && run.putAway = 0 then Some "no thread was put away to make room" else None
           if run.undelivered then Some "undelivered is up" else None ]
 
 let private repliesSource =
@@ -645,12 +647,12 @@ let private ownProgram (kind: ForthKind<CheckPorts>) : ForthProgram =
       widgets = [] }
 
 /// Threads that keep own cells and threads that ask a socket, on one
-/// core, held to the twin at every instruction; with a table, threads are
-/// put away with their cells and brought back with them.
+/// core, held to the twin at every instruction; threads are put away
+/// with their cells and brought back with them.
 let private ownCellsKept (build: ForthBuild) (manner: Manner) () : string option =
     let kind = checkKind 16
     let outside = Outside(kind.kind, [], [ for name in [ "multiply"; "sample"; "report" ] -> name, (fun (_: uint64 list) -> 5UL) ])
-    let starts = if build.threads > 0 then [ 0; 16; 0; 0; 16; 0 ] else [ 0; 16; 0; 16 ]
+    let starts = [ 0; 16; 0; 0; 16; 0 ]
     let run = runLayer build kind (ownProgram kind) starts outside manner 6000 (fun () -> false)
 
     run.divergence
@@ -1134,7 +1136,7 @@ let private placedCores = 3
 let placedInParent (build: ForthBuild) (source: string) =
     let build = { build with reports = 8 }
     let program = compile placedKind.kind source
-    let aliveBits = bitsToHold (2 * build.slots + 1)
+    let aliveBits = bitsToHold (2 * build.threads + 1)
 
     defModule
         "ForthPlacedInParent"
@@ -1148,7 +1150,7 @@ let placedInParent (build: ForthBuild) (source: string) =
             let network, tapSend, tapReceive, host = farmTap build.nodeBits |> instanceNamed "tap"
             streamSource send |> streamToInputPorts tapSend
             streamOfOutputPorts tapReceive |> streamSink receive
-            let placing = Placer.placer 16 build.nodeBits placedCores build.slots |> instanceNamed "placing"
+            let placing = Placer.placer 16 build.nodeBits placedCores build.threads |> instanceNamed "placing"
             let multiplying, multiplier = multiplyNode build.nodeBits |> instanceNamed "multiplying"
             let cores = [ for at in 0 .. placedCores - 1 -> forthCore build placedKind program |> instanceNamed $"core_%d{at}" ]
 
@@ -1268,7 +1270,7 @@ let private reportsOf (build: ForthBuild) (source: string) (deaf: int) (cycles: 
 
         if tracing && not faulted then
             let show (name: string) = name.Substring 5 + "=" + string (sim.Peek name)
-            lines.Enqueue(String.concat " " (List.map show [ "core_valid_3"; "core_slot_3"; "core_pc"; "core_instruction"; "core_completes"; "core_stays"; "core_parks"; "core_retries"; "core_overruns"; "core_send_spills"; "core_pushes"; "core_ends"; "core_data_pointer"; "core_return_pointer"; "core_report_event"; "core_report_pushing" ]))
+            lines.Enqueue(String.concat " " (List.map show [ "core_valid_3"; "core_slot_3"; "core_pc"; "core_instruction"; "core_completes"; "core_stays"; "core_parks"; "core_retries"; "core_overruns"; "core_pushes"; "core_ends"; "core_data_pointer"; "core_return_pointer"; "core_report_event"; "core_report_pushing" ]))
             if lines.Count > 16 then lines.Dequeue() |> ignore
 
             if sim.Peek "core_fault_held" = 1UL then
@@ -1823,7 +1825,9 @@ let private lutMemory (slots: int) =
         answers = InLutMemory
         code = InLutMemory
         ring = InLutMemory
-        mailboxes = InLutMemory }
+        mailboxes = InLutMemory
+        tables = InLutMemory
+        stackStore = InLutMemory }
 
 /// Every check program's core, every memory in block.
 let designs () =
@@ -1923,7 +1927,7 @@ let checks: (string * (unit -> string option)) list =
               yield $"layer: seventy threads come and go, and a child made after them is reached by its name ({label}, {describe manner})", wraps build manner
               yield $"layer: a thread is made while three sit asleep, and each sitter is still reached by its name ({label}, {describe manner})", crowded build manner
 
-              if build.threads > 0 || build.slots >= 16 then
+              if build.threads >= 16 then
                   yield $"layer: twelve threads keep a count on their own stacks while a token goes round them ({label}, {describe manner})", keepers build manner
                   yield $"layer: six tokens at once round twelve threads, none missing a visit ({label}, {describe manner})", busy build manner
               yield $"layer: a message to a thread that has ended is dropped and shown ({label}, {describe manner})", stale build manner

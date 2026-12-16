@@ -18,12 +18,12 @@
 <p>A message is a run of beats on a ready/valid stream. A beat is one cell and one mark, <code>messageLayout</code>: the field <code>cell</code>, which is 32 bits in the board build, and the field <code>last</code>, which is 1 bit and is up on the message's final beat. The first cell of a message is its destination. The cells after it are the message's content. A message has no length field and no sender field: its end is the <code>last</code> mark, and a sender that wants an answer puts its own name among the cells.</p>
 <p>The top <code>nodeBits</code> bits of a destination are the number of the node the message is for. The network reads only those bits. What the bits beneath them mean is the business of the node that takes the message.</p>
 
-<pre class="bits" data-title="A destination that names a thread on a core (32-bit cell, board build)">
+<pre class="bits" data-title="A destination that names a thread on a core (32-bit cell, a table of 32 threads)">
 31:27 | node | The core's number among the nodes. The only field the grid reads.
 26:10 | - |
 9 | creator | Up when the message is for the core's thread creator and no thread: the message starts a thread.
-8:4 | slot | Which of the core's 32 thread slots.
-3:0 | generation | How often that slot has been reused. A message for an earlier thread of the slot does not match and is dropped.
+8:4 | number | The thread's number in the core's thread table. It was the thread's slot until 2026-12-15, when every core was given a table.
+3:0 | generation | How often that number has been used again. A message for an earlier thread with the number does not match and is dropped.
 </pre>
 
 <pre class="bits" data-title="A destination that names a lane or a group of lanes (board build: 26 lanes a group)">
@@ -194,6 +194,10 @@ b -> d : the second message's first beat
 </ul>
 <div class="note open"><p><strong>Measured, simulator, 2026-12-11.</strong> With the lanes in eight groups, a request for a group whose lanes were all busy parked in the grid and blocked requests for another group that shared its column. Lanes stood with no row 25.2% of the time. A queue of 1,024 beats in front of each group brought that to 1.9%, and so did giving each group a column of its own (1.7%); a queue of 16 beats did nothing. Wider grids on their own were slower, not faster.</p></div>
 
+<h2 id="tried">Tried and taken out: the address on every beat</h2>
+<p>Built in the simulator on 2026-12-15 and taken out the same day. Between the grid's routers every beat carried its destination and the node that sent it, and a router decided on each beat and held nothing, so that a send to a group could be forked in the routers a beat at a time. A node was handed whole messages by a stage in front of it with a row for every sending node, or, for a core, took the beats itself with a chain of its pool for each sending node. It was correct: 888 checks held. It was taken out for four reasons, each measured. <b>It did not fit:</b> the Minority Game's sixteen cores with 501 traders came to 122,755 LUTs after synthesis (105% of the KV260's) and 129 block RAM tiles, against 96,764 and 96 for the same design on the grid that holds a message's way, and placement stopped. <b>It could stop for good:</b> with fifteen cores each sending three-cell messages to one core whose pool was 16 cells, the core took none, because its pool had filled with the first parts of messages and none could finish; handed whole messages the same core went on at 0.043 messages a cycle. <b>It was slower:</b> a node that wants whole messages cannot be passed one as it arrives (that also stops for good), so each waits to be whole: 4,135 cycles a tick against 3,945 on two cores, 16,030 against 15,783 for the Mandelbrot example. <b>It did not scale:</b> the stage in front of a node kept 17 cells for every node there is. The source as it was is kept as <code>notes/attic/address-on-every-beat.patch</code>. In its place a group is an actor with others under it, in Forth: the Minority Game's foremen are a tree since 2026-12-16 (<a href="abm.html#tree">the agent model</a>).</p>
+<p>What it showed about any grid that mixes the beats of different messages: a beat at the head of a link cannot be stepped over, so whoever puts messages together again needs room for every sender at once, and a small table of messages in progress, given out as they begin, stops for good when it is full. A message that holds its way from its first beat to its last needs nothing put together and nothing kept for each sender.</p>
+
 <h2 id="leaves">Leaves: several units sharing one place</h2>
 <p><code>messageLeaves name leaves</code> makes a list of nodes look like one node to whatever connects the nodes. It hands back a <code>MessagePorts</code> for the group and a bit, <code>undelivered</code>. A leaf's number is the group's number with the leaf's own beneath it, counted from one, so each leaf is told <code>cat node (index + 1)</code> as its <code>node</code>.</p>
 
@@ -309,7 +313,7 @@ b -> d : the second message's first beat
 <h2 id="open">Open</h2>
 <div class="note"><p>Senders choose destinations with no knowledge of who is busy, and the network does not steer. That is decided (2026-12-12): choosing among actors by load is not done on a message's path. A program that has a great deal of work shares it out itself, as the Mandelbrot program does by having each thread ask for one row at a time. A monitor that is told how the cores are doing and repoints destinations may come later; nothing of it is designed.</p></div>
 
-<p class="stamp">Describes the source as of 2026-12-13. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-15. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

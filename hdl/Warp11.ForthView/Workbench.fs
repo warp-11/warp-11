@@ -257,9 +257,9 @@ let boardCore (address: string) : Core =
 
 /// The Minority Game on `cores` cores of a KV260: the bitstream
 /// `Warp11.Forth -- minority-cores-board <dir> <cores>` builds.
-let coresBoardCore (address: string) (cores: int) (turns: MinorityCores.Turns) : Core =
-    let game = MinorityCores.boardGameOn cores turns
-    let built = MinorityCores.boardSourceOn cores turns
+let coresBoardCore (address: string) (cores: int) (traders: int) (turns: MinorityCores.Turns) : Core =
+    let game = MinorityCores.boardGameOf traders cores turns
+    let built = MinorityCores.boardSourceOf game
     let how = if turns = MinorityCores.ByUnit then ", a unit for the turns" else ""
 
     onKv260

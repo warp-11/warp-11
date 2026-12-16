@@ -22,10 +22,6 @@ type TwinState =
       /// starts it states.
       name: uint64
       core: uint64
-      /// Where the message being made is going, and its cells so far, the
-      /// last cell first.
-      destination: uint64
-      making: uint64 list
       /// Messages let go and not yet collected by whoever runs the twin:
       /// each its destination and then its cells as written.
       sent: uint64 list list
@@ -45,6 +41,9 @@ type Drive =
     | Writing of port: string * index: uint64 * word: uint64
     /// Waiting for a cell of a message.
     | Receiving
+    /// Waiting off the core while a message is taken from the stack: its
+    /// destination and then its cells.
+    | Sending of message: uint64 list
 
 /// What the outside did about a `Drive` in the same cycle.
 type Answer =
@@ -54,10 +53,10 @@ type Answer =
       accepted: bool
       /// The field taken, or the exchange's result, as the port's own bits.
       result: uint64
-      /// A received cell is not its message's last.
-      more: bool }
+      /// The cells of the message received, in the order they were sent.
+      message: uint64 list }
 
-let quietAnswer = { complete = true; accepted = false; result = 0UL; more = false }
+let quietAnswer = { complete = true; accepted = false; result = 0UL; message = [] }
 
 /// A stack fault: something the compiler's derived depths say cannot happen.
 exception StackFault of string
@@ -86,8 +85,6 @@ let start (twin: Twin) : TwinState =
       held = Map.empty
       name = 0UL
       core = 0UL
-      destination = 0UL
-      making = []
       sent = []
       ended = false }
 
@@ -117,6 +114,18 @@ let private operationAt (twin: Twin) (index: int) =
 
     twin.operations[index]
 
+/// The message a `SendCells` takes from the stack: the top is where it
+/// goes, and the cells under it follow, the deepest first.
+let private sentMessage (state: TwinState) (cells: int) : uint64 list =
+    state.top :: [ for place in state.dataPointer - cells + 1 .. state.dataPointer -> state.dataStack[place] ]
+
+/// The message a `SpawnCells` takes: the maker under the top, the address
+/// on it, then the cells.
+let private spawnMessage (state: TwinState) (cells: int) : uint64 list =
+    state.dataStack[state.dataPointer]
+    :: state.top
+    :: [ for place in state.dataPointer - cells .. state.dataPointer - 1 -> state.dataStack[place] ]
+
 let drive (twin: Twin) (state: TwinState) : Drive =
     let next = state.dataStack[state.dataPointer]
 
@@ -145,12 +154,14 @@ let drive (twin: Twin) (state: TwinState) : Drive =
             | Some(Window(_, words, word, _)) ->
                 Writing(port, state.top &&& cellMask (indexWidthOf words), fieldOfCell word next)
             | _ -> failwith $"'{port}' is not a window"
-        | Receive -> Receiving
-        | SendCell _
+        | ReceiveCells _ -> Receiving
+        | SendCells cells when state.dataPointer >= cells + 1 -> Sending(sentMessage state cells)
+        | SpawnCells cells when state.dataPointer >= cells + 2 -> Sending(spawnMessage state cells)
+        | SendCells _
+        | SpawnCells _
         | PushDestination _
         | OwnName
         | OwnCore
-        | SendTo
         | Break
         | EndThread -> Quiet
     | _ -> Quiet
@@ -239,9 +250,17 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
     | External e ->
         let ending = e.returns && state.returnPointer = 0
 
-        let finish newTop =
-            { advance newTop e.dataMove (e.dataMove = 1) (if e.returns && not ending then -1 else 0) None (if e.returns then returnAddress else state.pc + 1) with
+        let finishBy newTop dataMove =
+            { advance newTop dataMove (dataMove = 1) (if e.returns && not ending then -1 else 0) None (if e.returns then returnAddress else state.pc + 1) with
                 ended = ending }
+
+        let finish newTop = finishBy newTop e.dataMove
+
+        let dropped (under: int) =
+            if under < 0 then
+                raise (StackFault $"a message at pc %d{state.pc} takes more cells than the data stack holds")
+
+            state.dataStack[under]
 
         match operationAt twin e.index with
         | TakeField(port, field, _) ->
@@ -266,21 +285,30 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
         | OwnName -> finish state.name
         | OwnCore -> finish state.core
         | PushDestination _ -> finish answer.result
-        | SendTo -> { finish next with destination = state.top; making = [] }
-        | SendCell false -> { finish next with making = state.top :: state.making }
-        | SendCell true ->
-            { finish next with
-                making = []
-                sent = state.sent @ [ state.destination :: state.top :: state.making ] }
-        | Receive ->
+        | SendCells cells ->
+            let newTop = dropped (state.dataPointer - cells)
+
+            { finishBy newTop -(cells + 1) with
+                sent = state.sent @ [ sentMessage state cells ] }
+        | SpawnCells cells ->
+            let newTop = dropped (state.dataPointer - cells - 1)
+
+            { finishBy newTop -(cells + 2) with
+                sent = state.sent @ [ spawnMessage state cells ] }
+        | ReceiveCells cells ->
             if not answer.complete then
                 state
-            elif answer.more then
-                { finish answer.result with
-                    pc = state.pc
-                    returnPointer = state.returnPointer
-                    ended = false }
+            elif answer.message.Length <> cells then
+                raise (StackFault $"a message of %d{answer.message.Length} cells at pc %d{state.pc}, where `receive` says %d{cells}")
             else
-                finish answer.result
+                let pointer = moved "data" twin.program.dataDepth state.dataPointer cells
+                let stack = Array.copy state.dataStack
+
+                for place, cell in List.indexed (state.top :: List.take (cells - 1) answer.message) do
+                    stack[state.dataPointer + 1 + place] <- cell
+
+                { finishBy (List.last answer.message) 0 with
+                    dataStack = stack
+                    dataPointer = pointer }
         | EndThread -> { state with ended = true }
         | Break -> state

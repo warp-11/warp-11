@@ -649,11 +649,11 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                     if cells < 1 then
                         refuse line "`send` needs `with`, the message's cells and then its destination: `with 10 20 friend send`"
 
-                    longestMessage.Value <- max longestMessage.Value cells
-                    let b = b |> emit [ builtIn line SendTo ] |> apply line "send" (simple 1 0) 0
+                    if cells > messageCellsMost then
+                        refuse line $"`send` has %d{cells} cells; a message has %d{messageCellsMost} at most"
 
-                    (b, [ 1..cells ])
-                    ||> List.fold (fun b cell -> b |> emit [ builtIn line (SendCell(cell = cells)) ] |> apply line "send" (simple 1 0) 0)
+                    longestMessage.Value <- max longestMessage.Value cells
+                    b |> emit [ builtIn line (SendCells cells) ] |> apply line "send" (simple (cells + 1) 0) 0
                 | _ -> mismatch "send" "with"
             | text when text.EndsWith " store" ->
                 let port = text.Substring(0, text.Length - 6)
@@ -700,15 +700,12 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                         refuse line $"`spawn {name}` hands over %d{cells} cells and '{name}' takes %d{word.effect.consumes}"
                     | _ -> ()
 
+                    if cells + 1 > messageCellsMost then
+                        refuse line $"`spawn {name}` hands over %d{cells} cells; a thread is made with %d{messageCellsMost - 1} at most"
+
                     longestMessage.Value <- max longestMessage.Value (cells + 1)
-                    let b = b |> emit [ builtIn line SendTo ] |> apply line "spawn" (simple 1 0) 0
-
-                    let b =
-                        (b, [ 1..cells ])
-                        ||> List.fold (fun b _ -> b |> emit [ builtIn line (SendCell false) ] |> apply line "spawn" (simple 1 0) 0)
-
                     let b = b |> emit [ AddressOf name ] |> apply line "spawn" (simple 0 1) 0
-                    let b = b |> emit [ builtIn line (SendCell true) ] |> apply line "spawn" (simple 1 0) 0
+                    let b = b |> emit [ builtIn line (SpawnCells cells) ] |> apply line "spawn" (simple (cells + 2) 0) 0
 
                     spawnedDepths.Add(cells + word.effect.peak, word.effect.returnPeak)
                     { b with calls = name :: b.calls }
@@ -734,7 +731,10 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
             | text when text.StartsWith "receive" && (text = "receive" || text.StartsWith "receive ") ->
                 let cells = if text = "receive" then 1 else int (text.Substring 8)
 
-                b |> emit [ builtIn line Receive ] |> apply line "receive" (simple 0 cells) 0
+                if cells < 1 || cells > messageCellsMost then
+                    refuse line $"`receive` takes a message of 1 to %d{messageCellsMost} cells; this says %d{cells}"
+
+                b |> emit [ builtIn line (ReceiveCells cells) ] |> apply line "receive" (simple 0 cells) 0
             | "@" -> b |> emit [ operationIndex line $"`@` reads the '{dataWindow}' window, which core kind '{kind.name}' does not have" ((=) (Exchange(dataWindow, 1))) ] |> apply line "@" (simple 1 1) 0
             | "!" ->
                 b

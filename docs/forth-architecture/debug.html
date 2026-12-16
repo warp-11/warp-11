@@ -12,7 +12,7 @@
 <main data-page="debug">
 <h1>Host and debug port</h1>
 <p class="lead">How a program on the host reaches the design: plain registers for the Mandelbrot example, and for a REPL build a bridge that carries messages to a core's debug port, which can write code, start, stop, step and read threads.</p>
-<p class="source">Source: <code>hdl/Warp11.Forth/Mandelbrot.fs</code> (<code>MandelbrotIo</code>), <code>OnBoard.fs</code>, <code>Repl.fs</code>, <code>Layer.fs</code> (the debug port, lines 662 to 869), <code>hdl/Warp11/Messages.fs</code> (<code>messageBridge</code>).</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Mandelbrot.fs</code> (<code>MandelbrotIo</code>), <code>OnBoard.fs</code>, <code>Repl.fs</code>, <code>Layer.fs</code> (the debug port: the block that begins "The debug port: one command at a time, each a message"), <code>hdl/Warp11/Messages.fs</code> (<code>messageBridge</code>).</p>
 
 <h2 id="two">Two kinds of build</h2>
 <div class="scroll">
@@ -139,8 +139,8 @@ note t : runs as before
 </figure>
 <p>A breakpoint is set by the host alone: it remembers the instruction at an address and writes <code>break</code> over it (operation 1). When a thread stops there, continuing it is operation 8 with the remembered instruction, so the break stays in place for the next thread. Clearing the breakpoint writes the instruction back.</p>
 
-<h2 id="table">With a thread table</h2>
-<p>A core that holds more threads than it has slots has a controller that puts threads away and brings them back (<a href="away.html">Threads put away</a>), and the controller borrows the same turn the debug port borrows. Since 2026-12-14 a core may have both. Decided that day: <b>a thread the debugger has stopped keeps its slot until it is let go.</b></p>
+<h2 id="table">With the thread table and its controller</h2>
+<p>Every core has a thread table, and a controller that puts threads away and brings them back when the table holds more threads than the core has slots (<a href="away.html">Threads put away</a>). The controller borrows the same turn the debug port borrows, so a core with the debug port has two borrowers. Decided on 2026-12-14: <b>a thread the debugger has stopped keeps its slot until it is let go.</b></p>
 <ul>
 <li><b>One borrower at a time.</b> Each has wires of its own (<code>debugger_take</code>, <code>away_borrow_take</code> and the rest), and the turn's <code>debug_take</code>, <code>debug_slot</code>, <code>debug_kind</code> and <code>debug_stop_held</code> are made of the two. <code>borrowed_by_away</code> remembers whose the turn in flight is, so that its end is told to the right one.</li>
 <li><b>A command that touches a slot waits for the controller to be idle, and holds it off until the command is done</b> (<code>debug_of_slot</code>, <code>debugger_busy</code>, <code>away_is_idle</code>): a read, a stop, a step, a resume, a continue. A command that starts a thread does neither, since the thread creator may need the controller to make room for it. A command that writes code does neither.</li>
@@ -150,14 +150,14 @@ note t : runs as before
 <li><b>A read says which thread a slot holds</b>, above the two bits of its last cell, and whether the slot holds one comes from the controller's own record of its slots. The debugger still names a thread by its slot; the host finds a thread's slot by asking each.</li>
 <li><b>So a break that many threads reach fills the slots</b> with stopped threads, and nothing else runs until one is let go.</li>
 </ul>
-<p>A core without a table, and a core with a table and no debug port, are built to the byte as they were. Checked: every debugger check on two cores with a table; and five threads on two slots, where two at a break keep their slots, one is stepped there, the one continued is the only thread the controller may take and runs its instruction before it is taken, and all five take turns again afterwards. With that last rule taken out, the check finds another thread running the instruction. Not measured: what the pair costs in LUTs.</p>
+<p>In a core with no debug port the borrowed turn is the controller's alone. Checked: every debugger check on two cores with a table; and five threads on two slots, where two at a break keep their slots, one is stepped there, the one continued is the only thread the controller may take and runs its instruction before it is taken, and all five take turns again afterwards. With that last rule taken out, the check finds another thread running the instruction. Not measured: what the pair costs in LUTs.</p>
 <p>On the host, a core that is telling of a break takes no command until the break has been taken from it, so <code>MessageLink.Send</code> takes and keeps whatever arrives while a cell of its own waits (<code>Repl.fs</code>). Two breaks close together used to leave the host and the core each waiting for the other.</p>
 
 <h2 id="state">The debug port's own state</h2>
 <div class="scroll">
 <table>
 <tr><th>Name</th><th class="n">Size</th><th>Made of</th><th>Holds</th></tr>
-<tr><td><code>debug_stops</code></td><td class="n">slots × 1</td><td>as the build's <code>mailboxes</code> setting says</td><td>A stop bit a slot.</td></tr>
+<tr><td><code>debug_stops</code></td><td class="n">slots × 1</td><td>as the build's <code>tables</code> setting says</td><td>A stop bit a slot.</td></tr>
 <tr><td><code>debug_dropped</code></td><td class="n">slots × 2</td><td>the same</td><td>Whether the slot holds a thread, and whether it fell out of the run queue while stopped.</td></tr>
 <tr><td><code>debug_reply_to</code>, <code>debug_operation</code>, <code>debug_first</code>, <code>debug_second</code></td><td class="n">4 cells</td><td><span class="k regs">Registers</span></td><td>The command being acted on.</td></tr>
 <tr><td><code>debug_out_0</code> to <code>debug_out_7</code></td><td class="n">8 cells</td><td><span class="k regs">Registers</span></td><td>The answer being sent.</td></tr>
@@ -167,7 +167,7 @@ note t : runs as before
 </div>
 <p>The debug port's cost was last measured on 2026-12-09, before the mailbox pool. The figure is not given here because it has not been measured since.</p>
 
-<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-15. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

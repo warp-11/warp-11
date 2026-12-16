@@ -70,16 +70,19 @@ type ExternalOperation =
     | OwnCore
     /// A declared destination's address, pushed.
     | PushDestination of port: string
-    /// The top popped as the destination of the message that follows, the
-    /// core's sending held for this thread until that message is whole.
-    | SendTo
-    /// The top popped into the message being made, which is filled from
-    /// its last cell to its first; `whole` on the first, which lets it go.
-    | SendCell of whole: bool
-    /// One cell of the thread's oldest waiting message, pushed. The
-    /// instruction is done at the message's last cell and repeats until
-    /// then.
-    | Receive
+    /// A message sent from the stack: the top is its destination and the
+    /// `cells` under it are its cells, the deepest first. The thread waits
+    /// off the core while a sender beside it takes them, and all are
+    /// dropped.
+    | SendCells of cells: int
+    /// A thread made from the stack: the top is the address its word
+    /// starts at, the cell under it the core that makes it, and the
+    /// `cells` under that are handed to it. Sent as `SendCells` is.
+    | SpawnCells of cells: int
+    /// The thread's oldest waiting message, pushed whole: `cells` cells,
+    /// the first deepest. The thread waits off the core until it has one
+    /// and while the mailbox machine writes it onto the stack.
+    | ReceiveCells of cells: int
     /// The thread ends and its slot is free.
     | EndThread
     /// The thread stops where it is and whoever is debugging is told.
@@ -137,6 +140,10 @@ let private checkKind (kind: ForthKind) =
             runFields words word most |> List.iter (checkField name)
         | Destination _ -> ()
 
+/// The most cells a message may have, its destination not counted: each
+/// count is an external operation of every kind.
+let messageCellsMost = 16
+
 /// The external operations of a core kind, in the order their index counts.
 let externalOperations (kind: ForthKind) : ExternalOperation list =
     checkKind kind
@@ -166,7 +173,16 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
                   yield Offer name
               | Destination name -> yield PushDestination name
 
-          yield! [ OwnName; OwnCore; SendTo; SendCell false; SendCell true; Receive; EndThread; Break ] ]
+          yield! [ OwnName; OwnCore; EndThread; Break ]
+
+          for cells in 1..messageCellsMost do
+              yield ReceiveCells cells
+
+          for cells in 1..messageCellsMost do
+              yield SendCells cells
+
+          for cells in 0 .. messageCellsMost - 1 do
+              yield SpawnCells cells ]
 
     if operations.Length > externalOperationsMost then
         failwith
@@ -187,13 +203,13 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
     | TakeField _
     | PushDestination _
     | OwnName
-    | OwnCore
-    | Receive -> shaped true 1
+    | OwnCore -> shaped true 1
+    | ReceiveCells _ -> shaped true 0
     | PutField _
     | Offer _
-    | SendTo
-    | SendCell _
     | WriteWord _ -> shaped false -1
+    | SendCells _
+    | SpawnCells _ -> shaped true -1
     | EndThread
     | Break -> shaped false 0
     | Exchange(_, 2) -> shaped true -1

@@ -76,17 +76,18 @@ type Bench(kind: ForthKind, manner: Manner, feeds: (string * uint64 list list) l
     /// What the outside does about what the core drives.
     member _.Answer(drive: Drive) : Answer =
         match drive with
-        | Quiet -> quietAnswer
+        | Quiet
+        | Sending _ -> quietAnswer
         | Receiving -> failwith "a message needs a layer; the twin alone has nobody to send to"
         | Taking(port, _) ->
             { complete = offered[port]
               accepted = false
-              result = 0UL; more = false }
+              result = 0UL; message = [] }
         | Offering(port, _)
         | Writing(port, _, _) ->
             { complete = ready[port]
               accepted = false
-              result = 0UL; more = false }
+              result = 0UL; message = [] }
         | Asking(port, operands, requesting) ->
             let accepted = requesting && ready[port]
 
@@ -94,19 +95,19 @@ type Bench(kind: ForthKind, manner: Manner, feeds: (string * uint64 list list) l
             | true, waiting when waiting.wait = 0 ->
                 { complete = true
                   accepted = false
-                  result = waiting.result; more = false }
+                  result = waiting.result; message = [] }
             | true, _ ->
                 { complete = false
                   accepted = false
-                  result = 0UL; more = false }
+                  result = 0UL; message = [] }
             | _ when accepted && prompt[port] ->
                 { complete = true
                   accepted = true
-                  result = serve port operands; more = false }
+                  result = serve port operands; message = [] }
             | _ ->
                 { complete = false
                   accepted = accepted
-                  result = 0UL; more = false }
+                  result = 0UL; message = [] }
 
     /// The field a `Taking` reads, once the answer says it is there.
     member _.Field(port: string, field: int) = queues[port].Head[field]
@@ -153,7 +154,7 @@ let private answerFor (twin: Twin) (bench: Bench) (state: TwinState) (drive: Dri
     let answer = bench.Answer drive
 
     match drive with
-    | Taking(port, _) when answer.complete -> { answer with result = bench.Field(port, takenField twin state); more = false }
+    | Taking(port, _) when answer.complete -> { answer with result = bench.Field(port, takenField twin state); message = [] }
     | _ -> answer
 
 /// How a run ended.

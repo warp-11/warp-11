@@ -272,10 +272,10 @@ let main argv =
         printfn $"build with: {out.run}"
         printfn $"Warp 11 Forth: the Minority Game, %d{game.market.traders.Length} traders, %d{game.rounds} rounds, one core of %d{game.slots} slots"
         0
-    | "minority-cores-board" :: directory :: cores :: how when how = [] || how = [ "unit" ] ->
+    | "minority-cores-board" :: directory :: cores :: traders :: how when how = [] || how = [ "unit" ] ->
         let turns = if how.IsEmpty then MinorityCores.InForth else MinorityCores.ByUnit
-        let game = MinorityCores.boardGameOn (int cores) turns
-        let out = Warp11.Build.write directory (MinorityCores.topOf game (MinorityCores.boardSourceOn (int cores) turns))
+        let game = MinorityCores.boardGameOf (int traders) (int cores) turns
+        let out = Warp11.Build.write directory (MinorityCores.topOf game (MinorityCores.boardSourceOf game))
 
         for file in out.files do
             printfn $"wrote {file}"

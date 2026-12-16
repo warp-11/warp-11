@@ -11,10 +11,10 @@
 <body>
 <main data-page="core">
 <h1>The core's turn</h1>
-<p class="lead">A core keeps nothing of its own. Every thread lives in a slot of the layer's memories, and the core runs one instruction for whichever thread it is handed, in three registered stages. A thread that has more to do keeps the third stage and runs an instruction every cycle.</p>
+<p class="lead">A core keeps nothing of its own. Every thread that is at work lives in a slot of the layer's memories, and the core runs one instruction for whichever thread it is handed, in three registered stages. A thread that has more to do keeps the third stage and runs an instruction every cycle.</p>
 <p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code>, function <code>forthCore</code>, from the comment "Three stages" to the end of the file. Signal names below are the names in the simulator; inside the design they are under <code>core_N</code>.</p>
 
-<div class="note"><p>Numbers on this page are for the board build (<code>boardBuild</code> and the Mandelbrot kind): cells of 32 bits, 32 thread slots a core, data and return stacks of 63 cells, code addresses of 13 bits, a slice of 256 instructions.</p></div>
+<div class="note"><p>Numbers on this page are for the Mandelbrot kind with cells of 32 bits, 32 thread slots a core and as many threads, data and return stacks of 63 cells, code addresses of 13 bits, a slice of 256 instructions. Those are the sizes of the builds that ran on the board up to 2026-12-13, and the areas at the foot of the page are of the routed build of 2026-12-11. The core has changed since and that design has not been built again: since 2026-12-15 every core has a thread table, and sending and receiving happen beside the core (<a href="sending.html">Sending</a>, <a href="mail.html#receive">receive</a>). <code>boardBuild</code> now states 8 slots a core and a table of 64 threads.</p></div>
 
 <h2 id="stages">The three stages</h2>
 <pre class="flow">
@@ -25,7 +25,7 @@ Stage 1: take :: choose a thread and address its record -> Stage 2: record read 
 <tr><th>Order</th><th>Who</th><th>Signal</th><th>Slot taken</th><th>Why it comes first</th></tr>
 <tr><td>1</td><td>A thread a port has woken</td><td><code>wake_valid</code></td><td><code>wake_slot</code></td><td>The port is holding an answer for it and can do nothing else until it is taken.</td></tr>
 <tr><td>2</td><td>A thread being made</td><td><code>build_take</code></td><td><code>build_into</code></td><td>A beat of the message that makes it is waiting at the core's intake. See <a href="threads.html">Threads and scheduling</a>.</td></tr>
-<tr><td>3</td><td>A turn the debug port borrows</td><td><code>debug_take</code></td><td><code>debug_slot</code></td><td>Only in a build with the debug port. See <a href="debug.html">Host and debug port</a>.</td></tr>
+<tr><td>3</td><td>A borrowed turn</td><td><code>debug_take</code></td><td><code>debug_slot</code></td><td>The controller that puts threads away borrows a turn to look at a thread or to set one going (<a href="away.html">Threads put away</a>). In a build with the debug port, the port borrows the same turn (<a href="debug.html">Host and debug port</a>).</td></tr>
 <tr><td>4</td><td>The next thread in the run queue</td><td><code>ring_pop</code></td><td><code>ring_head_slot</code></td><td>Everything that is ready and waiting its turn.</td></tr>
 </table></div>
 <p>The choice is <code>slot_1</code>. Nothing is taken unless <code>can_take</code> is up, which is the same as the second stage not being held (<code>stage_2_held</code> down). The run queue is also not popped while the core is frozen by the debug port.</p>
@@ -33,15 +33,16 @@ Stage 1: take :: choose a thread and address its record -> Stage 2: record read 
 
 <h2 id="record">A thread's record</h2>
 <p>One word of the <code>records</code> memory holds everything about a thread that is not on its stacks. The top of the data stack is in the record, so an instruction that only needs the top and the cell under it reads one stack cell and not two.</p>
-<pre class="bits" data-title="A thread's record, 62 bits in the board build">
-61:58 | generation | How many times this slot has been reused. It is the low bits of the thread's name, so a message for a thread that has ended is not given to the one that took its slot.
+<pre class="bits" data-title="A thread's record, 67 bits with a table of 32 threads">
+66:62 | thread | The number of the thread in this slot (thread_number). A thread is known by its number, not by its slot.
+61:58 | generation | How many threads with this number had ended when this one was made. It is the low bits of the thread's name, so a message for a thread that has ended is not given to the one that has its number next.
 57 | awaiting | The thread is parked on a port. When it is next handed to the third stage, its instruction is finished with the answer and is not asked again.
 56:51 | return pointer | Cells on the return stack. The top of the return stack is at this index.
 50:45 | data pointer | Cells on the data stack under the top. The cell under the top is at this index.
 44:13 | top | The top of the data stack.
 12:0 | pc | The address of the thread's next instruction.
 </pre>
-<p>The width is <code>addressWidth + cellWidth + dataBits + returnBits + 1 + generationBits</code>, which is 13 + 32 + 6 + 6 + 1 + 4 = 62. A pointer is 6 bits because it counts from 0 to 63. In the board build the records are a <span class="k lut">LUT memory</span> of 32 words. The full list of a core's memories is on <a href="memory.html">Memories and registers</a>.</p>
+<p>The width is <code>addressWidth + cellWidth + dataBits + returnBits + 1 + generationBits</code>, which is 13 + 32 + 6 + 6 + 1 + 4 = 62, and the bits of a thread's number above that, 5 for a table of 32 threads. A pointer is 6 bits because it counts from 0 to 63. In <code>boardBuild</code> the records are a <span class="k lut">LUT memory</span>, a word a slot. The full list of a core's memories is on <a href="memory.html">Memories and registers</a>.</p>
 
 <h2 id="timing">A thread arriving and then staying</h2>
 <p>Every memory is read in the cycle after it is addressed, whether it is block RAM or LUT memory. So a thread taken in one cycle runs its first instruction two cycles later. After that, a thread that stays addresses the memories from the result of the instruction it is running, and runs one instruction every cycle.</p>
@@ -93,18 +94,19 @@ T, N, R :: top from the record, next from the data stack, return top from the re
 <tr><td>Branch</td><td>1, take N</td><td>N</td><td>&minus;1</td><td>0</td><td>target when T is zero, else pc + 1</td></tr>
 <tr><td>Call</td><td>0, keep T</td><td>T</td><td>0</td><td>+1</td><td>target; pc + 1 is written to the return stack</td></tr>
 <tr><td>Compute</td><td>bits 4:0</td><td>computed</td><td>bits 8:7</td><td>bits 6:5</td><td>R when the returns bit is set, else pc + 1</td></tr>
-<tr><td>External</td><td>1, take N</td><td>the answer when it takes a result; the name, core or destination for those three; else N</td><td>bits 9:8</td><td>&minus;1 when it returns</td><td>pc while a <code>receive</code> has more cells to come; R when it returns; else pc + 1</td></tr>
+<tr><td>External</td><td>1, take N</td><td>the answer when it takes a result; the name, core or destination for those three; else N</td><td>bits 9:8, but for the message operations see below</td><td>&minus;1 when it returns</td><td>pc for the first of the two cycles of an own cell's read; R when it returns; else pc + 1</td></tr>
 </table></div>
 <p>A stack move is two bits: 0 is no move, 1 is one more cell, 3 is one fewer. The pointers after the instruction are <code>data_pointer_next</code> and <code>return_pointer_next</code>.</p>
+<p>Three kinds of external instruction move the data pointer by more than one, and the core takes the amount from which operation the instruction names, not from the two bits. A <code>SendCells</code> drops the count and one, and a <code>SpawnCells</code> the count and two (<code>message_drop</code>). A <code>ReceiveCells</code> raises it by the count (<code>message_pointer_taken</code>). The count is from 1 to 16 and is part of the operation.</p>
 
 <h2 id="runs">Whether the instruction runs</h2>
 <p>The third stage has a thread's turn when <code>turn</code> is up: <code>valid_3</code>, not a building or debug turn, and the thread not held stopped by the debug port. What happens to the instruction is then one of four things.</p>
 <div class="scroll"><table>
 <tr><th>Outcome</th><th>Signal</th><th>When</th><th>What follows</th></tr>
 <tr><td>It completes</td><td><code>completes</code></td><td>Any instruction that is not external; an external one that needs no waiting (a later field of a beat already taken, the thread's name, its core, a destination, the end of the thread); a put that is open (<code>put_open</code>); or a parked instruction whose answer has come (<code>awaiting</code>).</td><td>The record and stacks are written. The thread stays, or goes to the run queue, or ends.</td></tr>
-<tr><td>It parks</td><td><code>parks</code></td><td>An external instruction that asks a port (<code>asks</code>) and the port takes the request.</td><td>The record is written unchanged with <code>awaiting</code> set. The thread is in no queue until the port wakes it.</td></tr>
-<tr><td>It retries</td><td><code>retries</code></td><td>It asks a port that is busy with another thread; or it is a put and the port is claimed by another thread; or the thread is ending and there is no room for the report.</td><td>Nothing is written. The thread goes to the tail of the run queue and runs the same instruction on its next turn.</td></tr>
-<tr><td>It overruns</td><td><code>overruns</code></td><td>It would move a stack pointer past the stack's depth or below zero.</td><td>A fault. See <a href="#faults">Faults</a>.</td></tr>
+<tr><td>It parks</td><td><code>parks</code></td><td>An external instruction that asks a port (<code>asks</code>) and the port takes the request. A send or a spawn always parks.</td><td>The record is written unchanged with <code>awaiting</code> set. The thread is in no queue until the port wakes it.</td></tr>
+<tr><td>It retries</td><td><code>retries</code></td><td>It asks a port that is busy with another thread, which for a <code>receive</code> is the mailbox machine at work on another event; or it is a put of a stream's field and the stream is claimed by another thread; or the thread is ending and there is no room for the report or the mailbox machine is not idle.</td><td>Nothing is written. The thread goes to the tail of the run queue and runs the same instruction on its next turn.</td></tr>
+<tr><td>It overruns</td><td><code>overruns</code></td><td>It would move a stack pointer past the stack's depth or below zero. A send or a spawn that asks for more cells than the data stack holds (<code>message_short</code>) does not ask and overruns at once. A <code>receive</code> overruns at its completing turn when the message it was handed had another number of cells than the instruction says.</td><td>A fault. See <a href="#faults">Faults</a>.</td></tr>
 </table></div>
 <p>The wire <code>would_run</code> is the instruction being able to run, and <code>runs</code> is that less the case of an end waiting for report room. <code>completes</code> is <code>runs</code> without an overrun. <code>turn_done</code> is <code>completes</code> or <code>parks</code>, and the debug port uses it to count a step.</p>
 
@@ -114,17 +116,21 @@ T, N, R :: top from the record, next from the data stack, return top from the re
 <tr><td><code>records</code></td><td><code>slot_3</code></td><td>The record after the instruction: <code>next_pc</code>, <code>new_top</code>, both next pointers, <code>awaiting</code> clear. The generation is one more when the thread ends.</td><td><code>completes</code></td></tr>
 <tr><td><code>records</code></td><td><code>slot_3</code></td><td>The record as it was, with <code>awaiting</code> set.</td><td><code>parks</code></td></tr>
 <tr><td><code>records</code></td><td><code>slot_3</code></td><td>A new thread's record, or one more cell pushed on a new thread's stack.</td><td><code>starts</code>, <code>build_stacks</code>; see <a href="threads.html#creation">Threads and scheduling</a></td></tr>
-<tr><td><code>data_stack</code></td><td><code>slot_3</code>, <code>data_pointer_next</code></td><td>The old top, which becomes the cell under the new top.</td><td><code>completes</code> and the instruction is a literal, a compute with the write-next bit, or an external that adds a cell</td></tr>
-<tr><td><code>return_stack</code></td><td><code>slot_3</code>, <code>return_pointer_next</code></td><td>pc + 1 for a call; the old top for a compute with the write-return bit.</td><td><code>completes</code> and one of those two</td></tr>
-<tr><td><code>generations</code></td><td><code>slot_3</code></td><td>Alive with its generation at a start; not alive with the generation one more at an end; not alive with the same generation at an overrun.</td><td><code>starts</code>, <code>ends</code>, <code>overruns</code></td></tr>
+<tr><td>The slot's data stack, <code>data_buffer_k</code></td><td><code>slot_3</code>, <code>data_pointer_next</code></td><td>The old top, which becomes the cell under the new top.</td><td><code>completes</code> and the instruction is a literal, a compute with the write-next bit, or an external that adds a cell</td></tr>
+<tr><td>The slot's data stack</td><td><code>slot_3</code>, the data pointer plus one</td><td>The top, as a push would leave it. The mailbox machine writes the message above it.</td><td><code>receive_parks</code></td></tr>
+<tr><td>The slot's return stack, <code>return_buffer_k</code></td><td><code>slot_3</code>, <code>return_pointer_next</code></td><td>pc + 1 for a call; the old top for a compute with the write-return bit.</td><td><code>completes</code> and one of those two</td></tr>
+<tr><td><code>generations</code></td><td>the thread's number</td><td>Alive with its generation at a start; not alive with the generation one more at an end; not alive with the same generation at an overrun.</td><td><code>starts</code>, <code>ends</code>, <code>overruns</code></td></tr>
+<tr><td><code>thread_place</code></td><td>the thread's number</td><td>Whether the thread is in a slot, and which.</td><td><code>starts</code>, <code>ends</code>, and a thread brought back by the controller</td></tr>
+<tr><td>Free numbers (<code>number_ring</code>)</td><td>tail</td><td>The thread's number and the generation count its next thread will have.</td><td><code>ends</code></td></tr>
 <tr><td>Run queue (<code>ring_push</code>)</td><td>tail</td><td><code>slot_3</code></td><td>The instruction completed and the thread neither ended nor stays; or it retries; or a new thread's last cell is in; or a debug turn puts a thread back</td></tr>
-<tr><td>Free slots (<code>free_ring</code>)</td><td>tail</td><td><code>slot_3</code></td><td><code>ends</code></td></tr>
+<tr><td>Free slots (<code>free_ring</code>)</td><td>tail</td><td><code>slot_3</code>, or the slot of a thread the controller has put away</td><td><code>ends</code>, or the controller's <code>away_commits</code></td></tr>
 </table></div>
 <p>A thread ends (<code>ends</code>) when it completes an instruction that leaves it (<code>leaves_thread</code>): a return with nothing on the return stack, or the end-thread operation.</p>
 <div class="note"><p>The data stack, the return stack and the records each have several write sites in the source. The library folds them into one write a memory, which is correct only while the sites never fire together. The simulator checks that every cycle.</p></div>
+<p>Each slot's two stacks are memories of their own, and the turn is not the only thing that reads and writes them. The controller has a slot's stacks while it copies a thread out or in; the sender reads the data stack of a thread parked in a send; the mailbox machine writes the data stack of a thread parked in <code>receive</code>. Each does so for a slot the turn is not running, in the same cycle that the turn works on another slot's stacks. See <a href="away.html#stacks">who has a slot's stacks</a>.</p>
 
 <h2 id="park">An instruction that parks and is woken</h2>
-<p>A port is a small machine of its own beside the turn. It takes the request and the asking slot in registers, lets the turn go on with other threads, and when its answer is ready it asks for a turn for the thread it holds. The same path serves a socket, a window read or write, a stream taken or offered, and <code>receive</code>.</p>
+<p>A port is a small machine of its own beside the turn. It takes the request and the asking slot in registers, lets the turn go on with other threads, and when its answer is ready it asks for a turn for the thread it holds. The same path serves a socket, a window read or write, a stream taken or offered, a send, and <code>receive</code>.</p>
 <figure>
 <pre class="seq" data-label="A thread parks on a port and is woken with its answer">
 actors: t=Stage 3, the turn | p=The port | a=answers memory | r=records memory | s=Stage 1, take
@@ -142,18 +148,18 @@ note p : The port works: a request offered and taken, a result arriving. Any num
 </pre>
 <figcaption>A parked thread costs the core nothing while it waits. From the cycle the port lands its answer, the thread's instruction completes two cycles later, and the thread may then stay and run on.</figcaption>
 </figure>
-<p>When several ports want to wake a thread in the same cycle, the one declared first lands and the others wait a cycle. The order is the kind's ports as declared, then a break, then <code>receive</code>. A port that lands also makes a running thread give way (<code>wake_wants</code>), so the woken thread is not kept waiting for a slice to end.</p>
-<p>The <code>answers</code> memory is one word a slot, 33 bits in the Mandelbrot build: a cell and one bit above it. For <code>receive</code> the bit above is the mark of a message's last cell. A <code>receive</code> for several cells is one instruction that runs again for each cell: while the mark is down, <code>receive_more</code> holds the program counter where it is. How a received cell reaches this path is on <a href="mail.html">Receiving and mailboxes</a>.</p>
-<p>Puts do not park. Setting a field of a stream out, naming a message's destination and adding a cell to a message complete at once when the port is free or already this thread's, and retry otherwise. See <a href="sending.html">Sending</a>.</p>
+<p>When several ports want to wake a thread in the same cycle, the one declared first lands and the others wait a cycle. The order is the kind's ports as declared, then a break, then the sender, then <code>receive</code>. A port that lands also makes a running thread give way (<code>wake_wants</code>), so the woken thread is not kept waiting for a slice to end.</p>
+<p>The <code>answers</code> memory is one word a slot, 33 bits for the Mandelbrot kind: a cell and one bit above it. For a send the cell is the one under the message, which becomes the thread's top. For <code>receive</code> the cell is the message's last, and the bit above says the message had as many cells as the instruction says; the cells before the last are already on the thread's stack when it wakes. How a message reaches this path is on <a href="mail.html#receive">Receiving and mailboxes</a>, and how one leaves on <a href="sending.html">Sending</a>.</p>
+<p>The wire <code>receive_more</code> keeps its name from the time a <code>receive</code> ran once for each cell. Since 2026-12-15 it holds the program counter only for the first of the two cycles of an own cell's read.</p>
+<p>A put does not park. Setting a field of a stream out completes at once when the stream is free or already this thread's, and retries otherwise. Until 2026-12-15 a message was made the same way, a put for its destination and one for each cell; a send is now one instruction that parks.</p>
 
 <h2 id="faults">Faults</h2>
 <div class="scroll"><table>
 <tr><th>Fault</th><th>Signal</th><th>What is left behind</th></tr>
-<tr><td>A stack pointer would pass its depth or go below zero</td><td><code>overruns</code></td><td>The instruction does not complete and nothing of the thread is written, so its record is as it was before the instruction. The thread is not pushed on the run queue and its slot is not freed. Its entry in <code>generations</code> is marked not alive, so messages for it are undelivered. A report with code 3 and the program counter is sent when there is room.</td></tr>
+<tr><td>A stack pointer would pass its depth or go below zero; a send or a spawn asks for more cells than the data stack holds; a <code>receive</code> is handed a message of another length than it says</td><td><code>overruns</code></td><td>The instruction does not complete and nothing of the thread is written, so its record is as it was before the instruction. The thread is not pushed on the run queue and its slot is not freed. Its entry in <code>generations</code> is marked not alive, so messages for it are undelivered. A report with code 3 and the program counter is sent when there is room.</td></tr>
 <tr><td>A message that makes a thread has more cells than the data stack holds</td><td><code>pushes</code> without <code>build_stacks</code></td><td>The cell is not pushed.</td></tr>
-<tr><td>A thread adds more cells to a message than the kind's message depth</td><td><code>send_spills</code></td><td>The cell is not added to the message.</td></tr>
 </table></div>
-<p>Each of these sets <code>fault_held</code>, which drives the core's <code>fault</code> output and stays up. The Mandelbrot design reads the cores' faults together as one bit in a register.</p>
+<p>Either of these sets <code>fault_held</code>, which drives the core's <code>fault</code> output and stays up. The Mandelbrot design reads the cores' faults together as one bit in a register.</p>
 
 <h2 id="area">Measured area</h2>
 <p>From the placed and routed Mandelbrot build of 2026-12-11, LUTs as synthesised, averaged over the sixteen cores. The split inside a core is by the name of the signal each LUT drives, so it is a guide. The turn's figure includes logic that synthesis left without a name and is the least certain.</p>
@@ -166,7 +172,7 @@ note p : The port works: a request offered and taken, a result arriving. Any num
 <tr><td>One whole core, messaging and ports included</td><td class="n">1,618</td><td class="n">1,073</td><td class="n">11</td></tr>
 </table></div>
 
-<p class="stamp">Describes the source as of 2026-12-12. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-15. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

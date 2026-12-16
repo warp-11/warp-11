@@ -12,15 +12,17 @@
 <main data-page="away">
 <h1>Threads put away</h1>
 <p class="lead">A core can hold many more threads than it has slots. A thread that is not running has its record and its stacks put away in memory that is not on the core's turn, and a controller beside the core brings it back into a free slot when it has a reason to run. The turn itself is the one every core has.</p>
-<p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code>: everything under <code>table</code>, and the block that begins "The controller beside the core". <code>LayerBench.fs</code> has the twin that follows a thread as it moves, and <code>LayerChecks.fs</code> the checks. The plan is <code>notes/SLEEPING_THREADS.md</code>. A core built without <code>threads</code> has none of this and emits the Verilog it did before.</p>
+<p class="source">Source: <code>hdl/Warp11.Forth/Layer.fs</code>: the <code>ThreadTable</code> record and what is built from it (<code>threads</code>), <code>StackLease</code>, and the block that begins "The controller beside the core". <code>LayerBench.fs</code> has the twin that follows a thread as it moves, and <code>LayerChecks.fs</code> the checks. The plan is <code>notes/SLEEPING_THREADS.md</code>. Since 2026-12-15 every core has the table and the controller: there is no core without them.</p>
 
 <h2 id="state">Where this stands</h2>
-<p>Built and checked in the simulator on 2026-12-14, and on the KV260 the same day in one design: the Minority Game on one core (<a href="#game">below</a>). The Mandelbrot board build has no thread table.</p>
+<p>Built and checked in the simulator on 2026-12-14, and on the KV260 the same day in one design: the Minority Game on one core (<a href="#game">below</a>). The game has since run on sixteen such cores (<a href="abm.html#cores">Agent models: how fast</a>).</p>
+<p>Since 2026-12-15 there is one kind of core. Every core has a thread table and the controller, and <code>ForthBuild.allBlock slots</code> gives a table of as many threads as slots (the next power of two, two at least), a store of <code>max 128 (16 * slots)</code> cells and a <code>stay</code> of 1,024. With as many threads as slots nothing is ever put away. The same day sending and receiving moved beside the core (<a href="sending.html">Sending</a>, <a href="mail.html#receive">receive</a>). Nothing has run on a board with the core as it is now, and every figure on this page is from before that change.</p>
+<p>The Mandelbrot builds that ran on the board, up to 2026-12-13, had no thread table. <code>boardBuild</code> now states 8 slots and a table of 64 threads, and that design has not been built again.</p>
 
 <h2 id="sizes">Two sizes, and what the build states</h2>
 <div class="scroll"><table>
 <tr><th>Setting of the build</th><th>What it is</th></tr>
-<tr><td><code>slots</code></td><td>Threads that can be at work at once. A slot is a record, a data stack and a return stack, as it always was; with a table each slot's two stacks are memories of their own (<code>data_buffer_k</code>, <code>return_buffer_k</code>).</td></tr>
+<tr><td><code>slots</code></td><td>Threads that can be at work at once. A slot is a record, a data stack and a return stack; each slot's two stacks are memories of their own (<code>data_buffer_k</code>, <code>return_buffer_k</code>).</td></tr>
 <tr><td><code>threads</code></td><td>Threads the core can hold, a power of two, the slots at least. A thread is known by its number, which is what its name carries, so its name does not change as it moves.</td></tr>
 <tr><td><code>store</code></td><td>Cells the core has for the stacks of threads that are put away.</td></tr>
 <tr><td><code>stay</code></td><td>Cycles a thread has had its slot before it may be put away while it still has work, for one that waits.</td></tr>
@@ -132,7 +134,7 @@
 <text class="small" x="305" y="521" text-anchor="middle">mail</text>
 </svg>
 </div>
-<figcaption>One core with a thread table. The turn and the slots are what every core has; the controller and everything in the lower band come with the table. A core without one keeps each thread's mailbox by its slot and has no controller, ready ring or store.</figcaption>
+<figcaption>One core, drawn with more threads than slots. Every core is built this way. In a core with as many threads as slots the controller, the ready ring and the store are there and have nothing to do.</figcaption>
 </figure>
 
 <h2 id="scheduling">Who runs</h2>
@@ -143,7 +145,7 @@
 <li><b>The turn runs one thread at a time, an instruction a cycle.</b> The thread in the third stage keeps the core for as long as nothing else wants it.</li>
 <li><b>A thread that is ready and waiting is in the run queue</b>, a ring of slot numbers taken first in first out. When one waits there, the thread that is running gives way once it has had its slice (<code>slice</code>, 256 cycles by default) and goes to the back of the queue.</li>
 <li><b>Two things go ahead of the queue</b>, and the running thread gives way to them at once: a thread a port has just woken with its answer, and a thread being made. A thread that waited for a multiply or a memory read is therefore back at work a few cycles after the answer comes.</li>
-<li><b>A thread that must wait leaves the core by itself.</b> Waiting on a port, it is in no queue until the port wakes it. Waiting in <code>receive</code> with no mail, it is asleep until a message is filed for it, which wakes it the same way.</li>
+<li><b>A thread that must wait leaves the core by itself.</b> Waiting on a port, it is in no queue until the port wakes it. Sending, it waits in the sender's ring until its message is out. Waiting in <code>receive</code> with no mail, it is asleep until a message is filed for it, which wakes it the same way.</li>
 </ul>
 <h3>Which threads have a slot</h3>
 <p>This is the controller's answer, and it is only asked when there are more threads than slots.</p>
@@ -155,18 +157,19 @@
 </ul>
 <p>So a thread that only ever waits for messages costs a slot only while it handles one, and a thread that computes without end shares the slots with the others in turns of <code>stay</code> cycles. The two times are different sizes on purpose: giving way in the run queue costs nothing, so <code>slice</code> is short; being put away costs a copy out and a copy back, so <code>stay</code> is long.</p>
 
-<h2 id="memories">What a core with a table has</h2>
+<h2 id="memories">What the table and the controller are made of</h2>
 <p>Nothing in this table is read or written by the turn's three stages. The sizes are for 1,024 threads, a pool of 1,024 cells, a store of 16,384 cells and 32-bit cells with stacks 63 deep.</p>
 <div class="scroll"><table>
 <tr><th>Memory</th><th class="n">Words × bits</th><th>Addressed by</th><th>Holds</th></tr>
-<tr><td><code>mail_pointers</code></td><td class="n">1,024 × 34</td><td>thread</td><td>A thread's mailbox, as a core without a table keeps a slot's, and two marks above it: the thread is away, and it is in the ring of those ready.</td></tr>
+<tr><td><code>mail_pointers</code></td><td class="n">1,024 × 34</td><td>thread</td><td>A thread's mailbox (head, tail, count, and whether it waits for mail), and two marks above it: the thread is away, and it is in the ring of those ready.</td></tr>
 <tr><td><code>generations</code></td><td class="n">1,024 × 5</td><td>thread</td><td>Whether the number has a thread, and its generation count.</td></tr>
 <tr><td><code>thread_place</code></td><td class="n">1,024 × 3</td><td>thread</td><td>Which slot the thread is in. Read when a message is handed to a thread asleep in its slot, to wake the right one.</td></tr>
 <tr><td><code>number_ring</code></td><td class="n">1,024 × 14</td><td>its own head and tail</td><td>Numbers given back, each with the generation count its next thread has. A number never used is given before one given back.</td></tr>
-<tr><td><code>thread_saved</code></td><td class="n">1,024 × 84</td><td>thread</td><td>The record of a thread that is away, and where its stacks' last cell is in the store.</td></tr>
+<tr><td><code>thread_saved</code></td><td class="n">1,024 × 76</td><td>thread</td><td>The record of a thread that is away, without its number (62 bits), and where its stacks' last cell is in the store (14 bits).</td></tr>
 <tr><td><code>ready_ring</code></td><td class="n">1,024 × 10</td><td>its own head and tail</td><td>Threads that are away and have a reason to run.</td></tr>
 <tr><td><code>stack_store</code></td><td class="n">16,384 × 46</td><td>a cell's place</td><td>A cell of a stack that is put away, and the place of the cell saved before it. Free cells are a list threaded through the same places.</td></tr>
 </table></div>
+<p>Three settings of the build say what each is made of: <code>tables</code> places <code>mail_pointers</code>, <code>generations</code>, <code>thread_place</code> and <code>thread_saved</code>; <code>ring</code> places <code>number_ring</code> and <code>ready_ring</code>; <code>stackStore</code> places <code>stack_store</code>. A build with a few dozen threads a core wants the tables in LUT memory, where a word a thread is a handful of LUTs, and the store in block RAM.</p>
 <p>Beside the memories the controller keeps a few registers for each slot: whether a thread is in it and which (<code>slot_k_occupied</code>, <code>slot_k_number</code>), whether that thread is asleep (<code>slot_k_asleep</code>), whether it has had its stay (<code>slot_k_ripe</code>), and whether a fault has stopped it there (<code>slot_k_stuck</code>).</p>
 <pre class="bits" data-title="A word of mail_pointers with a table, for a pool of 1,024 cells">
 33 | queued | the thread is away and in ready_ring
@@ -178,6 +181,16 @@
 </pre>
 <p>Only the mailbox machine writes this word, one event at a time, so whether a thread is in a slot, away, or on its way back is settled in one place and a message can never be handed to a slot its thread has left.</p>
 
+<h3 id="stacks">Who has a slot's stacks</h3>
+<p>Each slot's data stack and return stack are memories of their own, so that one slot's stacks can be worked on beside the core while the turn uses another's. Three machines do that, each for a thread that is not in the turn:</p>
+<div class="scroll"><table>
+<tr><th>Machine</th><th>What it has</th><th>Signals</th><th>While</th></tr>
+<tr><td>The controller</td><td>Both stacks of a slot, to read and to write</td><td><code>away_owns</code>, <code>away_slot</code>, <code>away_stack_at</code>, <code>away_cell</code></td><td>It copies a thread's cells out to the store or back in.</td></tr>
+<tr><td>The sender</td><td>The data stack of a slot, to read</td><td><code>send_holds</code>, <code>send_slot</code>, <code>send_stack_at</code>, <code>send_read</code></td><td>It puts the message of the thread parked there into the queue that leaves the core (<a href="sending.html#lease">Sending</a>).</td></tr>
+<tr><td>The mailbox machine</td><td>The data stack of a slot, to write</td><td><code>deliver_writes</code>, <code>deliver_slot</code>, <code>deliver_at</code>, <code>deliver_cell</code></td><td>It writes a message onto the stack of the thread parked there in <code>receive</code> (<a href="mail.html#receive">receive</a>).</td></tr>
+</table></div>
+<p>The last two are a <code>StackLease</code> each in the source, and <code>readApart</code> and <code>writeApart</code> take a list of leases beside the controller's own takeover. For each slot's memory, the place and the cell are a lease's while it holds that slot, the controller's while it owns that slot, and the turn's otherwise. So two machines can have two different slots in the same cycle. A thread parked in a send, or having a message written to its stack, keeps its slot: the controller takes only a thread that is asleep with no mail or one it stops at its turn, as the next section says.</p>
+
 <h2 id="away">Putting a thread away</h2>
 <p>The controller puts a thread away only when a slot is needed and none is free: a thread in <code>ready_ring</code> has no slot, or a thread is being made. It chooses a thread that is asleep if there is one, and failing that one that has had its stay.</p>
 <pre class="flow">
@@ -186,7 +199,7 @@ No thread asleep :: the lowest slot whose thread has had its stay -> Stopped :: 
 </pre>
 <ul>
 <li><b>A thread asleep</b> is in <code>receive</code> with its mailbox empty. The mailbox machine is asked to mark it away, and does so only if that is still true (<code>mail_leaves</code>); a message that came first leaves it where it is (<code>away_stayed</code>). Once marked, a message for it joins its mailbox and puts it in <code>ready_ring</code>.</li>
-<li><b>A thread that has had its stay</b> has work to do, so it is stopped (<code>away_stopped</code>) as it arrives at the third stage and goes into <code>ready_ring</code> at once. It is not stopped while it waits for an answer from a socket, a window or a stream, nor while it holds a claim: a message it has begun, or a stream out whose fields it has put. Those are kept by slot, and the thread may come back in another.</li>
+<li><b>A thread that has had its stay</b> has work to do, so it is stopped (<code>away_stopped</code>) as it arrives at the third stage and goes into <code>ready_ring</code> at once. It is not stopped while it waits for an answer: from a socket, a window or a stream, from the sender that has its message, or from the mailbox machine that is writing a message onto its stack. Nor is it stopped while it holds a claim, which is a stream out whose fields it has put. A claim is kept by slot, and the thread may come back in another. Until 2026-12-15 a message a thread had begun was a claim too; a send is now one instruction and leaves nothing half made.</li>
 <li><b>The copy</b> is two cycles a cell: the cell is read from the slot's stack memory, which is the controller's for as long as it copies, and written to the store with the place of the cell before it. The data stack goes first and the return stack after, so the cells come back last first.</li>
 <li><b>A thread that never sleeps</b> still gets its turns: with more such threads than slots, each has the slot for <code>stay</code> cycles and is put away for the next.</li>
 </ul>
@@ -204,7 +217,7 @@ ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: mark
 <p>How a program reads and writes them, the instruction, and what the turn gained for it are on <a href="instructions.html#own">Instructions</a>.</p>
 
 <h2 id="game">A whole model on it: the Minority Game</h2>
-<p>With 101 traders and the observer on one core with a table of 128 threads, in the simulator (<code>-- minority</code>):</p>
+<p>With 101 traders and the observer on one core with a table of 128 threads, in the simulator (<code>-- minority</code>). These figures and the board's below were measured before 2026-12-15, when a send was an instruction a cell and a <code>receive</code> took a cell a park. They have not been measured again.</p>
 <div class="scroll"><table>
 <tr><th>Slots</th><th class="n">Cycles a round</th><th class="n">A trader</th><th class="n">Times a thread was put away, five rounds</th></tr>
 <tr><td>2</td><td class="n">39,917</td><td class="n">395</td><td class="n">1,064</td></tr>
@@ -215,7 +228,7 @@ ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: mark
 <p><b>On the KV260</b> (2026-12-14, <code>hardware/build/forth-minority</code>): the same game on one core of 4 slots, the market in block ROM, the random draw's two units in hardware and what the observer says written to the host's memory. 5,390 LUTs, 16.5 block RAM tiles and 10 DSPs; 131.3 MHz reached where 100 was asked. One hundred rounds of 101 traders took 3,587,146, 3,585,724 and 3,587,509 cycles in three runs, 35.9 ms each, about 35,400 cycles a round, and in each run every round and every trader's score was the F# game's. This is the first time a thread table, the controller and the store have run on a board.</p>
 
 <h2 id="cost">What it costs</h2>
-<p>Synthesised for the KV260's part on 2026-12-14, out of context: 32-bit cells, stacks 63 deep in LUT memory, the other memories block RAM.</p>
+<p>Synthesised for the KV260's part on 2026-12-14, out of context: 32-bit cells, stacks 63 deep in LUT memory, the other memories block RAM. The rows without a table are of a core that is no longer in the source, and every row is from before the send and receive of 2026-12-15. The core as it is now has not been synthesised.</p>
 <div class="scroll"><table>
 <tr><th>Core</th><th class="n">LUTs</th><th class="n">Flip-flops</th><th class="n">Block RAM tiles</th><th class="n">Slowest path</th></tr>
 <tr><td>2 slots, no table</td><td class="n">1,315</td><td class="n">916</td><td class="n">6</td><td class="n">4.49 ns</td></tr>
@@ -229,9 +242,9 @@ ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: mark
 <li><b>LUTs:</b> 650 to 1,300 more than the same slots without a table, growing with the slots. About 150 of that is the table. Much of the rest is each slot's stacks being steered between the core and the controller, which is about 64 LUTs a slot for the cells alone. Nothing has been done to bring it down.</li>
 <li><b>Clock:</b> the slowest path is 4.6 to 5.1 ns where it was 4.5: the borrowed turn and the stop are now logic on the way into the turn. It is not the stacks or the table.</li>
 <li><b>Tiles</b> are the store and the tables, which are sized by the build. For comparison, 1,024 slots with no table and stacks a quarter as deep were 40 tiles and 7.6 ns (2026-12-13).</li>
-<li><b>Where it pays:</b> a core of 32 plain slots is 1,097 LUTs and 7.5 tiles, so for a few tens of threads a core plain slots are cheaper. The table is for hundreds or thousands of threads a core, which plain slots cannot hold at this clock.</li>
+<li><b>Where it paid:</b> a core of 32 plain slots was 1,097 LUTs and 7.5 tiles, so for a few tens of threads a core plain slots were cheaper, and the table was for hundreds or thousands of threads a core, which plain slots could not hold at this clock. Since 2026-12-15 there are no plain slots. What a core of as many slots as threads costs now has not been measured.</li>
 </ul>
-<p>The rings of the benchmarks, one core, 16-bit cells, in the simulator on 2026-12-14. A hop is the difference between two runs, so setup is not in it.</p>
+<p>The rings of the benchmarks, one core, 16-bit cells, in the simulator on 2026-12-14, with the send and the receive of that day. A hop is the difference between two runs, so setup is not in it.</p>
 <div class="scroll"><table>
 <tr><th>Ring of sixteen threads</th><th class="n">No table</th><th class="n">Table, 2 slots</th><th class="n">4 slots</th><th class="n">8 slots</th><th class="n">16 slots</th></tr>
 <tr><td>One token: cycles a hop</td><td class="n">22.0</td><td class="n">49.2</td><td class="n">45.5</td><td class="n">38.2</td><td class="n">22.0</td></tr>
@@ -244,7 +257,7 @@ ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: mark
 </ul>
 
 <h2 id="checks">How it is checked</h2>
-<p>The bench's twin follows each thread by its number. When the core puts a thread away, the record it has taken must be the twin's. When it brings one back, the record and every cell of both stacks in the slot must be the twin's (<code>sameThread</code> in <code>LayerBench.fs</code>). Every instruction is compared as before. Every layer check runs on two builds with a table: 16 threads on 16 slots, where nothing need move, and 64 threads on 4 slots. Beside those:</p>
+<p>The bench's twin follows each thread by its number. When the core puts a thread away, the record it has taken must be the twin's. When it brings one back, the record and every cell of both stacks in the slot must be the twin's (<code>sameThread</code> in <code>LayerBench.fs</code>). Every instruction is compared as before. Every layer check runs on four builds: three with as many threads as slots, where nothing need move, and one with 64 threads on 4 slots. Beside those:</p>
 <ul>
 <li>Twelve threads keep a count of their visits on their own stacks while a token goes round them; on 4 slots they are put away and brought back all the way round.</li>
 <li>Six tokens at once round the same twelve, so that threads with work are stopped and put away; no thread misses a visit and no message is left half made.</li>
@@ -268,7 +281,7 @@ ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: mark
 <li><b>A thread the debugger has stopped, put away.</b> It keeps its slot until it is let go.</li>
 </ul>
 
-<p class="stamp">Describes the source as of 2026-12-14. Change this page in the same change that alters what it describes.</p>
+<p class="stamp">Describes the source as of 2026-12-15. Change this page in the same change that alters what it describes.</p>
 </main>
 </body>
 </html>

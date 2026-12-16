@@ -156,7 +156,7 @@ type ThreadSeen =
       waiting: bool
       /// The slot holds a thread.
       alive: bool
-      /// Which thread, in a core with a thread table; zero in one without.
+      /// The number of the thread the slot holds.
       number: int }
 
 /// The words a source defines, in order: what follows each `:`.
@@ -250,19 +250,16 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
               number = int (state >>> 2) }
         | other -> failwith $"the core answered a read with %A{other}"
 
-    /// The slot of the thread a break names. With a thread table the name
-    /// says the thread's number, and the slots are asked which holds it.
+    /// The slot of the thread a break names. The name says the thread's
+    /// number, and the slots are asked which holds it.
     let slotOf (seen: BreakSeen) =
         let named = (nameOfCell names seen.name).slot
 
-        if build.threads = 0 then
-            named
-        else
-            [ 0 .. build.slots - 1 ]
-            |> List.tryFind (fun slot ->
-                let found = read slot 0
-                found.alive && found.number = named)
-            |> Option.defaultWith (fun () -> failwith $"thread %d{named} reached a break and is in no slot")
+        [ 0 .. build.slots - 1 ]
+        |> List.tryFind (fun slot ->
+            let found = read slot 0
+            found.alive && found.number = named)
+        |> Option.defaultWith (fun () -> failwith $"thread %d{named} reached a break and is in no slot")
 
     let mine (seen: BreakSeen) = (nameOfCell names seen.name).node = node
 
@@ -285,21 +282,18 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
         for other, from in freezing do link.Send [ other; from; 9UL; 1UL ]
         slot
 
-    /// The thread in a slot as a break names it, by slot or by number.
-    let namedAs (slot: int) : int = if build.threads = 0 then slot else (read slot 0).number
+    /// The thread in a slot as a break names it, by number.
+    let namedAs (slot: int) : int = (read slot 0).number
 
-    /// The slot a thread is in now, given how a break names it. With a
-    /// thread table a thread that has slept may have been put away and
-    /// brought back into another slot.
+    /// The slot a thread is in now, given how a break names it. A thread
+    /// that has slept may have been put away and brought back into
+    /// another slot.
     let slotNow (named: int) : int =
-        if build.threads = 0 then
-            named
-        else
-            [ 0 .. build.slots - 1 ]
-            |> List.tryFind (fun slot ->
-                let found = read slot 0
-                found.alive && found.number = named)
-            |> Option.defaultWith (fun () -> failwith $"thread %d{named} is in no slot")
+        [ 0 .. build.slots - 1 ]
+        |> List.tryFind (fun slot ->
+            let found = read slot 0
+            found.alive && found.number = named)
+        |> Option.defaultWith (fun () -> failwith $"thread %d{named} is in no slot")
 
     /// The session's thread as a break names it, once it has been started.
     let mutable threadNamed: int option = None
@@ -377,7 +371,7 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
 
     /// The slot of the thread typed lines run on, once there is one and
     /// while it waits for a line. While it runs one it is a thread like
-    /// any other, and with a thread table may change slots.
+    /// any other, and may change slots.
     member this.LineThread: int option = if this.LineRunning then None else thread
 
     /// Whether `address` holds a break set here.
