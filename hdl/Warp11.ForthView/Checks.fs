@@ -239,6 +239,7 @@ let private coresPlayOn (game: Warp11.Forth.MinorityCores.CoresGame) (core: Core
 
 let private coresPlay = coresPlayOn Warp11.Forth.MinorityCores.simulatedGame coresCore
 let private coresUnitPlay = coresPlayOn Warp11.Forth.MinorityCores.simulatedUnitGame coresUnitCore
+let private coresGroupPlay = coresPlayOn Warp11.Forth.MinorityCores.simulatedGroupGame coresGroupCore
 
 let checks: (string * (unit -> string option)) list =
     [ "workbench: a program is loaded into a fresh core", loads
@@ -249,4 +250,5 @@ let checks: (string * (unit -> string option)) list =
       "workbench: the Minority Game's core plays, a trader is stopped at its turn with its own cells named, stepped and let go", gameIsDebugged
       "model: the Minority Game's buttons, slider and variables play the game in F#, and go forever ends at a tick when released", modelPlays
       "model: the Minority Game on two cores, a foreman a core, plays the game in F# with eleven traders and with five", coresPlay
-      "model: the same with a unit among the messages working out each turn plays the game in F#", coresUnitPlay ]
+      "model: the same with a unit among the messages working out each turn plays the game in F#", coresUnitPlay
+      "model: the same with each core's traders as records one actor holds plays the game in F#", coresGroupPlay ]

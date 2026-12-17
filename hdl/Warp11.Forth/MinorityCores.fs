@@ -22,6 +22,10 @@ type Turns =
     /// and receives the scores, the strategy it now plays and its choice.
     /// The unit keeps nothing between two turns.
     | ByUnit
+    /// The foreman's own Forth. A core's traders are not threads: they are
+    /// records in one block that the foreman holds, and it takes each one's
+    /// turn itself and adds their choices up, so no message is a trader's.
+    | ByGroup
 
 /// A game on several cores: the market, whose traders are the most that
 /// may play; how many cores, a power of two; the slots of each; and what
@@ -67,11 +71,13 @@ let private depthsOf (game: CoresGame) =
       mailbox =
         2 * max (berths game) game.cores + 4
         + (match game.turns with
-           | InForth -> 0
+           | InForth
+           | ByGroup -> 0
            | ByUnit -> turnResults.Length)
       message =
         match game.turns with
-        | InForth -> 8
+        | InForth
+        | ByGroup -> 8
         | ByUnit -> turnOperands.Length
       outgoing = 128
       incoming = 2 }
@@ -81,7 +87,8 @@ let coresKind (game: CoresGame) : ForthKind<CoresPorts> =
         { says =
             match game.turns with
             | InForth -> k.window "says" (berths game * tableWords) (unsignedInt 1) ReadOnly
-            | ByUnit -> k.window "says" (berths game * histories) (unsignedInt strategies) ReadOnly
+            | ByUnit
+            | ByGroup -> k.window "says" (berths game * histories) (unsignedInt strategies) ReadOnly
           setup = k.window "setup" (berths game * setupWords) cell ReadOnly
           names = k.window "names" (berths game + game.cores) cell ReadWrite
           data = k.window dataWindow variableWords cell ReadWrite
@@ -90,7 +97,8 @@ let coresKind (game: CoresGame) : ForthKind<CoresPorts> =
           scale = k.socket "scale" [ "word", cell; "below", cell ] ("draw", cell)
           turner =
             match game.turns with
-            | InForth -> None
+            | InForth
+            | ByGroup -> None
             | ByUnit -> Some(k.destination "turner") })
 
 /// The trader whose turn a unit works out. It keeps what the Forth trader
@@ -236,57 +244,10 @@ let private turnNode (cellWidth: int) (nodeBits: int) : TypedModule<MessageNodeP
         messageServe io (layoutOfList [ for name in turnOperands -> name, cell ]) (layoutOfList [ for name in "asker" :: turnResults -> name, cell ]) turnWork
         |> ignore)
 
-/// The model's program: the trader as it is on one core; a foreman, one a
-/// core, that makes its core's traders and passes each round on to them;
-/// and `setup` and `go`, which the observer runs on the first core.
-let sourceOf (game: CoresGame) (start: int) : string =
-    let most = game.market.traders.Length
-    let halvings = String.replicate (bitsToHold game.cores) "2/ "
-
-    if game.cores < 1 || game.cores <> (1 <<< bitsToHold game.cores) then
-        failwith $"a game on %d{game.cores} cores: the cores are a power of two, so that a core's share of the traders is a shift"
-
-    $"""
-\ The Minority Game on %d{game.cores} cores (Challet and Zhang; NetLogo's
-\ model of that name). An odd number of traders each choose 0 or 1 every
-\ round, and those on the smaller side score. A trader holds five
-\ strategies, each a table over the last six rounds' outcomes, and plays
-\ whichever has done best.
-\
-\ The traders are spread over the cores. setup starts a foreman on each
-\ core, which makes its own traders, and tells each foreman which two
-\ foremen are under it. go tells the first foreman the round; a foreman
-\ passes it on to the two under it, then tells its traders, and answers
-\ the one above with how many chose 1 on its core and under it.
-"""
-    + traderRoom (berths game + 2)
-    + (match game.turns with
-       | InForth -> traderSource
-       | ByUnit -> unitTraderSource)
-    + $"""
-%d{game.cores} constant cores-count
-%d{berths game} constant berths
-
-1 %d{most} 2 %d{start} slider number   \ how many traders play
-variable history                 \ the last rounds' outcomes, a bit each
-variable minority                \ the side fewer chose last round
-variable ones                    \ how many chose 1
-variable ticks                   \ rounds played
-
-record foreman-keeps             \ what a foreman keeps, in a block of its own
-own crew                         \ how many traders its core has
-own chief                        \ who to answer
-own left                         \ a foreman under it, 0 for none
-own right                        \ the other under it, 0 for none
-own under                        \ how many are under it
-
-monitor history
-monitor minority
-plot ones
-button setup
-forever button go
-
-\ ---- a foreman: one a core, with that core's traders ----
+/// The foreman whose traders are threads: it makes them, tells each the
+/// round and adds up what they answer.
+let private threadsForeman =
+    """\ ---- a foreman: one a core, with that core's traders ----
 
 : enlist ( i -- choice )
   2* 2* >r
@@ -321,7 +282,180 @@ forever button go
     with gather-crew chief own@ send
   again ;
 
-\ ---- the observer, on the first core ----
+"""
+
+/// Cells a trader's record takes in its core's block, and each place a
+/// trader's fields have.
+let private recordCells = 16
+
+/// The trader as a record in its foreman's block: the same rule as the
+/// trader that is a thread. What every trader is told is in the foreman's
+/// own cells, worked out once; the strategies are written out; and
+/// `chosen` is a strategy's bit, so that what it says is an `and`.
+let private groupTraderSource (game: CoresGame) =
+    let each = [ 0 .. strategies - 1 ]
+    let scores = each |> List.map (fun k -> $"field score{k}") |> String.concat "  "
+
+    $"""
+%d{recordCells * berths game} 1 allocator crowd  \ one block a core, its traders' records
+%d{recordCells} constant record-cells
+$%x{stride} constant stride
+%d{histories - 1} constant history-mask
+
+record trader
+field table                  \ where its strategies start in `says`
+field score                  \ rounds this trader was in the minority
+field choice                 \ what it last chose
+field chosen                 \ the strategy it is using, as a bit
+field seed                   \ its random generator
+{scores}    \ what each strategy would have scored so far
+field best                   \ scratch: the highest strategy score seen
+field ties                   \ scratch: how many strategies share it
+
+: first-of ( n -- flag )  seed field@ stride + dup seed field!  scramble swap scale 0= ;
+
+: weigh ( score strategy -- )
+  over best field@ < if 2drop else
+  over best field@ = if
+    nip  ties field@ 1 + dup ties field!  first-of if chosen field! else drop then
+  else chosen field! best field! 1 ties field! then then ;
+"""
+
+let private groupKeeps =
+    """own first                        \ its first trader's record
+own end                          \ where its traders' records end
+own won                          \ the side that won the round played
+own wrong                        \ what turns a strategy's bit into whether it was right
+own played                       \ the history the round was played on
+own coming                       \ the history of the one to come
+"""
+
+/// The foreman that holds its traders itself.
+let private groupForeman =
+    let each = [ 0 .. strategies - 1 ]
+    let credits = each |> List.map (fun k -> $"  score{k} field@ over 1 and + dup score{k} field!  %d{1 <<< k} weigh  2/") |> String.concat "\n"
+    let halvings = String.replicate placeBits "2/ "
+    let zeroes = each |> List.map (fun k -> $"0 score{k} field!") |> String.concat "  "
+
+    $"""\ ---- a foreman: one a core, with that core's traders as records ----
+
+\ One trader's turn: the trader whose record is in use.
+: turn ( -- )
+  choice field@ won own@ =  score field@ swap -  score field!
+  table field@ played own@ + says@  wrong own@ xor   \ a bit a strategy that was right
+  -1 best field!
+{credits}
+  drop
+  table field@ coming own@ + says@  chosen field@ and 0= 1 +  choice field! ;
+
+: take-turns ( -- ones )
+  0 crew own@ if
+    first own@ begin
+      dup use turn  swap choice field@ + swap
+      record-cells + dup end own@ =
+    until drop
+  then ;
+
+: start-round ( history minority -- )
+  dup won own!  dup 1 - wrong own!
+  over 2* + history-mask and coming own!  played own! ;
+
+: bit-of ( strategy -- bit ) 1 swap begin dup while swap 2* swap 1- repeat drop ;
+
+: enlist ( i -- choice )
+  2* 2* >r
+  r@ setup@ {halvings}table field!
+  r@ 1+ setup@ choice field!
+  r@ 2 + setup@ bit-of chosen field!
+  r> 3 + setup@ seed field!
+  0 score field!  {zeroes}
+  choice field@ ;
+
+: enlist-crew ( -- ones )
+  0 first own@ 0 begin dup crew own@ < while
+    >r  dup use  r@ enlist rot + swap  record-cells +  r> 1+
+  repeat drop end own! ;
+
+\ The foremen under this one hear before its own traders do: they are
+\ on cores that stand idle until then.
+: pass-on ( history minority -- history minority )
+  left own@ if  with over over left own@ send  then
+  right own@ if  with over over right own@ send  then ;
+
+\ The foremen under this one answer with their counts, a cell each.
+: gather-under ( ones -- ones ) under own@ begin dup while swap receive + swap 1- repeat drop ;
+
+: foreman ( chief count -- )
+  room own-block
+  crew own!  chief own!  crowd allocate first own!
+  with self enlist-crew chief own@ send
+  receive ( chief left right )  right own!  left own!  chief own!
+  0  left own@ if 1+ then  right own@ if 1+ then  under own!
+  begin
+    receive ( history minority ) pass-on start-round
+    with take-turns gather-under chief own@ send
+  again ;
+
+"""
+
+let private foremanSource (turns: Turns) =
+    match turns with
+    | InForth
+    | ByUnit -> threadsForeman
+    | ByGroup -> groupForeman
+
+/// The model's program: the trader as it is on one core; a foreman, one a
+/// core, that makes its core's traders and passes each round on to them;
+/// and `setup` and `go`, which the observer runs on the first core.
+let sourceOf (game: CoresGame) (start: int) : string =
+    let most = game.market.traders.Length
+    let halvings = String.replicate (bitsToHold game.cores) "2/ "
+
+    if game.cores < 1 || game.cores <> (1 <<< bitsToHold game.cores) then
+        failwith $"a game on %d{game.cores} cores: the cores are a power of two, so that a core's share of the traders is a shift"
+
+    $"""
+\ The Minority Game on %d{game.cores} cores (Challet and Zhang; NetLogo's
+\ model of that name). An odd number of traders each choose 0 or 1 every
+\ round, and those on the smaller side score. A trader holds five
+\ strategies, each a table over the last six rounds' outcomes, and plays
+\ whichever has done best.
+\
+\ The traders are spread over the cores. setup starts a foreman on each
+\ core, which makes its own traders, and tells each foreman which two
+\ foremen are under it. go tells the first foreman the round; a foreman
+\ passes it on to the two under it, then tells its traders, and answers
+\ the one above with how many chose 1 on its core and under it.
+"""
+    + traderRoom (berths game + 2)
+    + (match game.turns with
+       | InForth -> traderSource
+       | ByUnit -> unitTraderSource
+       | ByGroup -> groupTraderSource game)
+    + $"""
+%d{game.cores} constant cores-count
+%d{berths game} constant berths
+
+1 %d{most} 2 %d{start} slider number   \ how many traders play
+variable history                 \ the last rounds' outcomes, a bit each
+variable minority                \ the side fewer chose last round
+variable ones                    \ how many chose 1
+variable ticks                   \ rounds played
+
+record foreman-keeps             \ what a foreman keeps, in a block of its own
+own crew                         \ how many traders its core has
+own chief                        \ who to answer
+own left                         \ a foreman under it, 0 for none
+own right                        \ the other under it, 0 for none
+own under                        \ how many are under it
+{if game.turns = ByGroup then groupKeeps else ""}
+monitor history
+monitor minority
+plot ones
+button setup
+forever button go
+
+""" + foremanSource game.turns + $"""\ ---- the observer, on the first core ----
 
 : share ( core -- count ) number @ swap -  dup 1 < if drop 0 else %d{game.cores - 1} + {halvings}then ;
 
@@ -366,14 +500,21 @@ forever button go
 /// where a unit works out the turns.
 let private nodesOf (game: CoresGame) : int =
     match game.turns with
-    | InForth -> game.cores
+    | InForth
+    | ByGroup -> game.cores
     | ByUnit -> 2 * game.cores
 
 /// Each core's build: a thread table with room for its traders, its
 /// foreman, and on the first core the observer; the debug port; code that
 /// can be written.
 let buildOf (game: CoresGame) : ForthBuild =
-    let threads = 1 <<< bitsToHold (berths game + 3)
+    let held =
+        match game.turns with
+        | InForth
+        | ByUnit -> berths game
+        | ByGroup -> 0
+
+    let threads = 1 <<< bitsToHold (held + 3)
 
     { ForthBuild.allBlock game.slots with
         records = InLutMemory
@@ -427,7 +568,8 @@ let designOf (game: CoresGame) (source: string) : BoardTop.Design =
     BoardTop.design
         (match game.turns with
          | InForth -> "ForthMinorityCores"
-         | ByUnit -> "ForthMinorityCoresUnit")
+         | ByUnit -> "ForthMinorityCoresUnit"
+         | ByGroup -> "ForthMinorityCoresGroup")
         (fun n ->
             { debug = OnBoard.debugNeeds n cellWidth
               variables = OnBoard.variablesNeeds n cellWidth variableWords
@@ -436,7 +578,8 @@ let designOf (game: CoresGame) (source: string) : BoardTop.Design =
             let all = [ for core in 0 .. game.cores - 1 -> forthCore build kind program |> instanceNamed $"core_%d{core}" ]
             let turners =
                 match game.turns with
-                | InForth -> []
+                | InForth
+                | ByGroup -> []
                 | ByUnit -> [ for core in 0 .. game.cores - 1 -> turnNode cellWidth build.nodeBits |> instanceNamed $"turner_%d{core}" ]
 
             // A core and its unit are at one router.
@@ -475,7 +618,8 @@ let designOf (game: CoresGame) (source: string) : BoardTop.Design =
                 let says =
                     match game.turns with
                     | InForth -> blockRom $"says_words_%d{at}" 1 (romWords (room * tableWords) (fun values -> fillSays values living))
-                    | ByUnit ->
+                    | ByUnit
+                    | ByGroup ->
                         blockRom
                             $"says_words_%d{at}"
                             strategies
@@ -535,6 +679,12 @@ let simulatedGame = { market = marketOf 11 3; cores = 2; slots = 2; turns = InFo
 
 /// The same game with a unit beside each core for the turns.
 let simulatedUnitGame = { simulatedGame with turns = ByUnit }
+
+/// The same game with each core's traders as records its foreman holds.
+let simulatedGroupGame = { simulatedGame with turns = ByGroup }
+
+/// The program that game opens with, every trader playing.
+let simulatedGroupSource: string = sourceOf simulatedGroupGame simulatedGroupGame.market.traders.Length
 
 /// The program that game opens with, every trader playing.
 let simulatedUnitSource: string = sourceOf simulatedUnitGame simulatedUnitGame.market.traders.Length

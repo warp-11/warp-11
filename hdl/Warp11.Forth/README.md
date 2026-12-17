@@ -386,7 +386,7 @@ away, and a controller beside the core brings it back into a free slot
 when a message comes for it. A thread that never sleeps is put away when
 it has had its `stay` and another waits. Programs do not change. A build
 without `threads` is the core as it was.
-`docs/forth-architecture/away.html` has how it works and what it costs.
+`docs/forth/threads-put-away.md` has how it works and what it costs.
 
 ## What is not here yet
 

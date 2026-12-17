@@ -19,6 +19,37 @@ Synthesis shares logic between parts, so the split is a guide; the totals
 are the measurement. LUTs in the split are counted before two small ones
 are packed into one, which is why they add up to more than the total.
 
+## The Minority Game on the KV260, sixteen cores (2026-12-15, 2026-12-16)
+
+`-- minority-cores-board <dir> 16 <traders> [unit]`, run with
+`dotnet fsi reference/minority-cores-board.fsx <address> 16 <traders> [unit]`:
+setup, `go` forever for three seconds, ticks a second from the `ticks`
+variable read before and after by the host's clock, then the history and
+the count of ones held to the F# game at the tick it stopped on. One run
+each. Sixteen cores at 100 MHz, four slots a core; cycles a tick is
+100 MHz divided by the ticks a second. NetLogo's rate for 501 traders is
+1,120 rounds a second (10,000 ticks in 8.962 s), for 101 it is 5,580.
+
+| date | build | traders | ticks a second | cycles a tick | against NetLogo | held at tick | LUTs | block RAM tiles | clock |
+|---|---|---|---|---|---|---|---|---|---|
+| 12-15 | turns in Forth | 101 | 23,136 | 4,322 | 4.1 | 70,485 | 63,102 | 128 | 108.1 MHz reached |
+| 12-15 | turns by a unit a core | 101 | 44,301 | 2,257 | 7.9 | 135,049 | 88,174 | 128 | 101.7 MHz reached |
+| 12-15 | turns in Forth | 501 | 7,207 | 13,875 | 6.4 | 21,966 | 66,918 | 96 | 110.2 MHz reached |
+| 12-15 | turns by a unit a core | 501 | 16,469 | 6,072 | 14.7 | 50,238 | 91,358 | 96 | 103.3 MHz reached |
+| 12-15 | turns in Forth, sending and receiving beside the core | 501 | 7,643 | 13,084 | 6.8 | 23,222 | 70,212 | 96 | 110.5 MHz reached |
+| 12-15 | by a unit, sending and receiving beside the core | 501 | 20,084 | 4,979 | 17.9 | 60,935 | 95,067 | 96 | 104.3 MHz reached |
+| 12-16 | the same, the foremen a tree (`forth-minority-cores-16-501-unit-tree`) | 501 | 22,797 | 4,387 | 20.4 | 70,006 | 95,067 | 96 | WNS +0.415 ns |
+| 12-16 | the same, a trader's own cells in a block (`-unit-blocks`) | 501 | 26,875 | 3,721 | 24.0 | 81,859 | 94,201 | 104 | WNS +0.143 ns |
+| 12-16 | the same, the foreman's cells in a block too, blocks by handle and a block in use in the core (`-unit-records`) | 501 | 27,737 | 3,605 | 24.8 | 88,045 | 98,168 | 104 | WNS +0.105 ns |
+
+Each build was also set up again with 51 traders and held to the game
+once more. The builds with a unit have 544 DSPs, the others 160. As
+seconds for 10,000 rounds the last row is 0.3605 s against NetLogo's
+8.962 s, 24.9 times (24.8 above is against the rate rounded to 1,120).
+`docs/forth/agent-models.md` has the model as it stands and where a
+tick goes; `docs/forth/benchmarks.md` has the latest row alone. This
+log is where the build-by-build record is kept.
+
 ## The Minority Game on the KV260, one core (2026-12-14)
 
 `hardware/build/forth-minority`, written by `-- minority-board`: one core
@@ -73,7 +104,7 @@ Rounds a second beside what else runs the model, on an i7-11800H
 NetLogo's model as it ships does more a tick than the game (it moves
 and recolours every turtle, takes the scores' mean and deviation, adds
 a plot's point), and draws its own random numbers.
-`docs/forth-architecture/abm.html` is the page.
+`docs/forth/agent-models.md` is the page.
 
 ## The Minority Game on one core (2026-12-14)
 

@@ -153,7 +153,11 @@ let gameCore: Core =
 /// The Minority Game on several cores in the simulator: a foreman a core,
 /// the observer on the first.
 let private coresCoreOf (game: MinorityCores.CoresGame) (sample: string) : Core =
-    let how = if game.turns = MinorityCores.ByUnit then ", a unit for the turns" else ""
+    let how =
+        match game.turns with
+        | MinorityCores.InForth -> ""
+        | MinorityCores.ByUnit -> ", a unit for the turns"
+        | MinorityCores.ByGroup -> ", an actor a core for its traders"
 
     { name = $"the Minority Game on %d{game.cores} cores{how}, %d{game.market.traders.Length} traders, in the simulator"
       sample = sample
@@ -276,8 +280,11 @@ let coresCore: Core = coresCoreOf MinorityCores.simulatedGame MinorityCores.simu
 /// The same with a unit beside each core that works out the turns.
 let coresUnitCore: Core = coresCoreOf MinorityCores.simulatedUnitGame MinorityCores.simulatedUnitSource
 
+/// The same with each core's traders held by one actor.
+let coresGroupCore: Core = coresCoreOf MinorityCores.simulatedGroupGame MinorityCores.simulatedGroupSource
+
 /// The cores the window offers.
-let cores: Core list = [ gameCore; coresCore; coresUnitCore; plainCore ]
+let cores: Core list = [ gameCore; coresCore; coresUnitCore; coresGroupCore; plainCore ]
 
 /// The workbench at one kind of core, made afresh each time a program is
 /// loaded. Until one is, there is no core and nothing to look at.

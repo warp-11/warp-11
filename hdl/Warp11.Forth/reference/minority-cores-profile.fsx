@@ -2,7 +2,7 @@
 // cores, in the simulator: what each core did every cycle, the cycles of
 // each word, each instruction of the trader's turn, and when each foreman
 // was told and had gathered its crew. Build Warp11.Forth first.
-//   dotnet fsi minority-cores-profile.fsx <cores> <traders> forth|unit <ticks> [slots]
+//   dotnet fsi minority-cores-profile.fsx <cores> <traders> forth|unit|group <ticks> [slots]
 #r "../bin/Debug/net10.0/Warp11.dll"
 #r "../bin/Debug/net10.0/Warp11.Forth.dll"
 open System.Collections.Generic
@@ -11,7 +11,11 @@ open Warp11.Forth
 
 let cores = int fsi.CommandLineArgs[1]
 let traders = int fsi.CommandLineArgs[2]
-let turns = if fsi.CommandLineArgs[3] = "unit" then MinorityCores.ByUnit else MinorityCores.InForth
+let turns =
+    match fsi.CommandLineArgs[3] with
+    | "unit" -> MinorityCores.ByUnit
+    | "group" -> MinorityCores.ByGroup
+    | _ -> MinorityCores.InForth
 let wanted = int fsi.CommandLineArgs[4]
 let slots = if fsi.CommandLineArgs.Length > 5 then int fsi.CommandLineArgs[5] else 4
 let game: MinorityCores.CoresGame = { market = Minority.marketOf traders 3; cores = cores; slots = slots; turns = turns }
@@ -135,7 +139,7 @@ for word, counts in words do
 
 printfn "\nThe trader's words, an instruction a line: how often in one trader's turn it completed, was retried, parked"
 
-for word in [ "turn"; "trader" ] do
+for word in [ "turn"; "trader" ] |> List.filter (fun word -> program.words |> List.exists (fst >> (=) word)) do
     let first = startOf word
     let next = starts |> Array.map snd |> Array.filter (fun at -> at > first) |> Array.append [| program.instructions.Length |] |> Array.min
 

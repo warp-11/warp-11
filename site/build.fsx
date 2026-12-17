@@ -94,6 +94,24 @@ let pages =
       page "Cookbook" "Send and receive over I2S" "cookbook/i2s" "docs/cookbook/i2s.md"
       page "Cookbook" "Put a design on a board" "cookbook/mapping-and-harness" "docs/cookbook/mapping-and-harness.md"
 
+      // Forth cores: one page a subsystem, with diagrams written as fenced
+      // blocks (`seq`, `bits`, `flow`) that `diagrams.js` draws.
+      page "Forth" "Overview" "forth/index" "docs/forth/README.md"
+      page "Forth" "Getting started" "forth/getting-started" "docs/forth/getting-started.md"
+      page "Forth" "A run, end to end" "forth/run" "docs/forth/run.md"
+      page "Forth" "The core's turn" "forth/core" "docs/forth/core.md"
+      page "Forth" "Instructions" "forth/instructions" "docs/forth/instructions.md"
+      page "Forth" "Threads and scheduling" "forth/threads" "docs/forth/threads.md"
+      page "Forth" "Sending" "forth/sending" "docs/forth/sending.md"
+      page "Forth" "Receiving and mailboxes" "forth/receiving" "docs/forth/receiving.md"
+      page "Forth" "Threads put away" "forth/threads-put-away" "docs/forth/threads-put-away.md"
+      page "Forth" "The message network" "forth/network" "docs/forth/network.md"
+      page "Forth" "Lanes and the farm" "forth/lanes" "docs/forth/lanes.md"
+      page "Forth" "Memories and registers" "forth/memory" "docs/forth/memory.md"
+      page "Forth" "Host and debug port" "forth/debug" "docs/forth/debug.md"
+      page "Forth" "Agent models: how fast" "forth/agent-models" "docs/forth/agent-models.md"
+      page "Forth" "Benchmarks against NetLogo" "forth/benchmarks" "docs/forth/benchmarks.md"
+
       page "Guides" "How it fits together" "guides/architecture" "docs/architecture.md"
       page "Guides" "Start your own project" "guides/start-a-project" "docs/start-a-project.md"
       page "Guides" "Drive it from Rust" "guides/drive-it-from-rust" "docs/drive-it-from-rust.md"
@@ -113,8 +131,9 @@ let pages =
 /// of your own, then a host program — and a reader who has just arrived wants
 /// that before a catalogue of mechanisms. Tutorial is thirty-odd entries, so
 /// anything below it is a long way down; on a narrow screen that was the whole
-/// of the nav between the reader and the page.
-let private sectionOrder = [ "Guides"; "Cookbook"; "Tutorial"; "Examples" ]
+/// of the nav between the reader and the page. Forth sits above it for the
+/// same reason.
+let private sectionOrder = [ "Guides"; "Cookbook"; "Forth"; "Tutorial"; "Examples" ]
 
 let sections =
     pages
@@ -224,6 +243,12 @@ let template (current: Page) (body: string) =
     let isFront = current.slug = "index"
     let hero = if isFront then heroHtml else ""
     let script = if isFront then "<script src=\"hero.js\" defer></script>\n" else ""
+    // Only where a page has a block for it to draw.
+    let diagrams =
+        if Regex.IsMatch(body, "class=\"language-(seq|bits|flow)\"") then
+            $"<script src=\"{up}diagrams.js\" defer></script>\n"
+        else
+            ""
 
     $"""<!doctype html>
 <html lang="en" data-root="{home up}">
@@ -232,7 +257,7 @@ let template (current: Page) (body: string) =
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
 <link rel="stylesheet" href="{up}style.css">
-{script}</head>
+{script}{diagrams}</head>
 <body>
 <header>
   <a class="brand" href="{home up}">warp<span>11</span></a>
@@ -246,6 +271,7 @@ let template (current: Page) (body: string) =
     <a href="{up}guides/start-a-project">Guides</a>
     <a href="{up}tutorial/counter">Tutorial</a>
     <a href="{up}examples/mandelbrot">Examples</a>
+    <a href="{up}forth/">Forth</a>
     <a href="{up}reference/">Reference</a>
     <a href="https://github.com/warp-11/warp-11">GitHub</a>
     <button type="button" id="search-btn" aria-label="Search" title="Search (/)">search</button>
@@ -571,7 +597,7 @@ start.</p>"""
 if Directory.Exists out then Directory.Delete(out, true)
 Directory.CreateDirectory out |> ignore
 
-for asset in [ "style.css"; "hero.js"; "search.js"; "fuse.mjs" ] do
+for asset in [ "style.css"; "hero.js"; "search.js"; "fuse.mjs"; "diagrams.js" ] do
     File.Copy(Path.Combine(__SOURCE_DIRECTORY__, asset), Path.Combine(out, asset))
 
 /// `_headers` — the caching rules, emitted rather than committed because

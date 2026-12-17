@@ -9,9 +9,13 @@ all three a line typed at the observer. It is a component, as
 ```sh
 dotnet run --project Warp11.ForthView.Desktop                # opens with the Minority Game
 dotnet run --project Warp11.ForthView.Desktop -- my.fth      # opens the first core with a file
+dotnet run --project Warp11.ForthView.Desktop -- Warp11.ForthView/examples/counters.fth   # two actors with a slider, a monitor and a plot
 dotnet run --project Warp11.ForthView.Desktop -- --checks    # the checks, no window
 dotnet run --project Warp11.ForthView.Desktop -- --board 192.168.1.172   # the Minority Game on a KV260
 ```
+
+A walk through the window from nothing, with the counters example, is
+`docs/forth/getting-started.md`.
 
 ## On a board
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # NetLogo's own Minority Game, headless, timed: for each population 2,000
 # ticks to warm up and then 10,000 ticks whose seconds `timer` reports,
-# three times over. What `docs/forth-architecture/abm.html` sets beside
+# three times over. What `docs/forth/agent-models.md` sets beside
 # the same game on Forth cores.
 #
 #   netlogo-minority.sh "<NetLogo directory>" <table.csv>

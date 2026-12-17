@@ -1,0 +1,41 @@
+<svg viewBox="0 0 700 300" width="700" xmlns="http://www.w3.org/2000/svg">
+<style>
+  text { font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12px; fill: #1d2126; }
+  .box { fill: #ffffff; stroke: #1d2126; stroke-width: 1.2; }
+  .box.soft { fill: #ecebe5; stroke: #d6d3ca; }
+  .box.accent { fill: #d9efec; stroke: #0b6e69; }
+  .box.lut { fill: #fbecd0; stroke: #9a5b00; }
+  .box.block { fill: #dde8fa; stroke: #1f55a5; }
+  .title { font-weight: 600; font-size: 13px; }
+  .small { font-size: 11px; fill: #5d6670; }
+  .label { font-size: 11.5px; }
+  .wire { stroke: #1d2126; stroke-width: 1.3; fill: none; }
+  .wire.soft { stroke: #5d6670; stroke-dasharray: 4 4; }
+  .head { fill: #1d2126; }
+  .arrow { stroke: #1d2126; stroke-width: 1.3; fill: none; }
+  .arrow.dashed { stroke-dasharray: 5 4; }
+</style>
+<rect width="100%" height="100%" fill="#f7f6f2"/>
+<text class="title" x="20" y="20">Inputs</text><text class="title" x="560" y="20">Outputs</text>
+<rect class="box" height="40" rx="6" width="130" x="130" y="36"></rect><text class="title" text-anchor="middle" x="195" y="54">Both stage</text><text class="small" text-anchor="middle" x="195" y="69">66 flip-flops</text>
+<rect class="box" height="40" rx="6" width="130" x="130" y="116"></rect><text class="title" text-anchor="middle" x="195" y="134">Both stage</text><text class="small" text-anchor="middle" x="195" y="149">66 flip-flops</text>
+<rect class="box" height="40" rx="6" width="130" x="130" y="196"></rect><text class="title" text-anchor="middle" x="195" y="214">Both stage</text><text class="small" text-anchor="middle" x="195" y="229">66 flip-flops</text>
+<rect class="box accent" height="40" rx="6" width="110" x="290" y="36"></rect><text class="title" text-anchor="middle" x="345" y="54">messageRoute</text><text class="small" text-anchor="middle" x="345" y="69">way held to last</text>
+<rect class="box accent" height="40" rx="6" width="110" x="290" y="116"></rect><text class="title" text-anchor="middle" x="345" y="134">messageRoute</text><text class="small" text-anchor="middle" x="345" y="149">way held to last</text>
+<rect class="box accent" height="40" rx="6" width="110" x="290" y="196"></rect><text class="title" text-anchor="middle" x="345" y="214">messageRoute</text><text class="small" text-anchor="middle" x="345" y="229">way held to last</text>
+<rect class="box accent" height="40" rx="6" width="120" x="500" y="36"></rect><text class="title" text-anchor="middle" x="560" y="54">messageMerge</text><text class="small" text-anchor="middle" x="560" y="69">a message at a time</text>
+<rect class="box accent" height="40" rx="6" width="120" x="500" y="116"></rect><text class="title" text-anchor="middle" x="560" y="134">messageMerge</text><text class="small" text-anchor="middle" x="560" y="149">a message at a time</text>
+<rect class="box soft" height="40" rx="6" width="120" x="500" y="196"></rect><text class="title" text-anchor="middle" x="560" y="214">nowhere</text><text class="small" text-anchor="middle" x="560" y="229">dropped, undelivered</text>
+<text class="small" x="20" y="60">from node_0</text><text class="small" x="20" y="140">from west</text><text class="small" x="20" y="220">from north …</text>
+<line class="wire" x1="90" x2="124" y1="56" y2="56"></line><polygon class="head" points="130,56 122,52 122,60"></polygon>
+<line class="wire" x1="90" x2="124" y1="136" y2="136"></line><polygon class="head" points="130,136 122,132 122,140"></polygon>
+<line class="wire" x1="96" x2="124" y1="216" y2="216"></line><polygon class="head" points="130,216 122,212 122,220"></polygon>
+<line class="wire" x1="260" x2="290" y1="56" y2="56"></line><line class="wire" x1="260" x2="290" y1="136" y2="136"></line><line class="wire" x1="260" x2="290" y1="216" y2="216"></line>
+<line class="wire" x1="400" x2="500" y1="50" y2="50"></line><line class="wire" x1="400" x2="500" y1="58" y2="130"></line><line class="wire soft" x1="400" x2="500" y1="66" y2="210"></line>
+<line class="wire" x1="400" x2="500" y1="130" y2="58"></line><line class="wire" x1="400" x2="500" y1="138" y2="138"></line><line class="wire soft" x1="400" x2="500" y1="146" y2="218"></line>
+<line class="wire" x1="400" x2="500" y1="210" y2="66"></line><line class="wire" x1="400" x2="500" y1="218" y2="146"></line><line class="wire soft" x1="400" x2="500" y1="226" y2="226"></line>
+<line class="wire" x1="620" x2="654" y1="56" y2="56"></line><polygon class="head" points="660,56 652,52 652,60"></polygon>
+<line class="wire" x1="620" x2="654" y1="136" y2="136"></line><polygon class="head" points="660,136 652,132 652,140"></polygon>
+<text class="small" x="630" y="46">to node_0</text><text class="small" x="630" y="126">to east …</text>
+<text class="small" x="20" y="270">Every input reaches every output. Three inputs and three outputs are drawn; a router in the middle of the grid has five and six.</text>
+</svg>

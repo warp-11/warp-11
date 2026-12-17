@@ -1,23 +1,17 @@
-// Shared by every page of the Warp 11 Forth architecture set.
-// Draws <pre class="seq">, <pre class="bits"> and <pre class="flow"> from
-// their text, builds the page list, and on the index loads the other pages
-// in place so the set works as one published page.
+// Draws three kinds of fenced block from their text, so that a diagram is
+// changed by editing the markdown and still reads as text on GitHub:
+//
+//   ```seq    actors: a=Thread | b=Mailbox machine
+//             [cycle 0] a -> b : label        solid
+//             b --> a : label                 dashed
+//             a -> a : label                  to itself
+//             note a : text      note a..b : text
+//             == a divider ==
+//   ```bits   title: A thread's name          (optional)
+//             31:27 | node | which node the message is for
+//             26:10 | - | not used            highest bits first
+//   ```flow   Name :: what it is -> Name :: what it is     a row a line
 (function () {
-  var PAGES = [
-    ["index", "Overview"],
-    ["program", "A run, end to end"],
-    ["core", "The core's turn"],
-    ["instructions", "Instructions"],
-    ["threads", "Threads and scheduling"],
-    ["sending", "Sending"],
-    ["mail", "Receiving and mailboxes"],
-    ["away", "Threads put away"],
-    ["abm", "Agent models: how fast"],
-    ["network", "The message network"],
-    ["lanes", "Lanes and the farm"],
-    ["memory", "Memories and registers"],
-    ["debug", "Host and debug port"]
-  ];
   var SVG = "http://www.w3.org/2000/svg";
 
   function el(name, attrs, text) {
@@ -48,18 +42,13 @@
     });
     parent.appendChild(text);
   }
+  function rowsOf(source) {
+    return source.split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+  }
 
-  // ---- sequence diagrams ------------------------------------------------
-  // actors: a=Thread | b=Mailbox machine
-  // [cycle 0] a -> b : label        solid
-  // b --> a : label                 dashed
-  // a -> a : label                  to itself
-  // note a : text      note a..b : text
-  // == a divider ==
-  function drawSequence(pre) {
-    var source = pre.textContent.split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+  function drawSequence(source) {
     var actors = [], steps = [];
-    source.forEach(function (line) {
+    rowsOf(source).forEach(function (line) {
       var gutter = "";
       var tagged = line.match(/^\[([^\]]*)\]\s*(.*)$/);
       if (tagged) { gutter = tagged[1]; line = tagged[2]; }
@@ -150,24 +139,25 @@
     svg.appendChild(body);
     svg.setAttribute("viewBox", "0 0 " + width + " " + (bottom + 8));
     svg.setAttribute("width", width);
-    svg.style.maxWidth = "none";
-    place(pre, svg, "frame");
+    var frame = html("div", "diagram seq-frame");
+    frame.appendChild(svg);
+    return frame;
   }
 
-  // ---- bit layouts ------------------------------------------------------
-  // <pre class="bits" data-title="A thread's name">
-  // 31:27 | node | which node the message is for
-  // 26:10 | - | not used
-  function drawBits(pre) {
-    var rows = pre.textContent.split("\n").map(function (s) { return s.trim(); }).filter(Boolean).map(function (line) {
+  function drawBits(source) {
+    var title = "";
+    var rows = rowsOf(source).filter(function (line) {
+      var match = line.match(/^title:\s*(.*)$/);
+      if (match) title = match[1];
+      return !match;
+    }).map(function (line) {
       var parts = line.split("|").map(function (s) { return s.trim(); });
       var range = parts[0].split(":").map(Number);
       var high = range[0], low = range.length > 1 ? range[1] : range[0];
-      return { range: parts[0], bits: high - low + 1, name: parts[1], what: parts[2] || "" };
+      return { range: parts[0], bits: high - low + 1, name: parts[1], what: parts.slice(2).join(" | ") };
     });
-    var box = html("div", "bits");
-    if (pre.dataset.title) box.appendChild(html("h4", "", pre.dataset.title));
-    var scroll = html("div", "scroll");
+    var box = html("div", "diagram bits");
+    if (title) box.appendChild(html("h4", "", title));
     var strip = html("div", "strip");
     rows.forEach(function (row) {
       var cell = html("div", "cell" + (row.name === "-" ? " unused" : ""));
@@ -177,123 +167,56 @@
       cell.appendChild(html("span", "size", row.bits + (row.bits === 1 ? " bit" : " bits")));
       strip.appendChild(cell);
     });
+    var scroll = html("div", "strip-scroll");
     scroll.appendChild(strip);
     box.appendChild(scroll);
     var table = html("table");
-    table.innerHTML = "<tr><th>Bits</th><th>Field</th><th class='n'>Width</th><th>What it holds</th></tr>";
+    table.innerHTML = "<thead><tr><th>Bits</th><th>Field</th><th style='text-align:right'>Width</th><th>What it holds</th></tr></thead>";
+    var body = html("tbody");
     rows.forEach(function (row) {
       if (row.name === "-") return;
       var tr = html("tr");
       tr.appendChild(html("td", "mono", row.range));
       tr.appendChild(html("td", "", row.name));
-      tr.appendChild(html("td", "n", String(row.bits)));
+      var width = html("td", "", String(row.bits));
+      width.style.textAlign = "right";
+      tr.appendChild(width);
       tr.appendChild(html("td", "", row.what));
-      table.appendChild(tr);
+      body.appendChild(tr);
     });
-    var tableScroll = html("div", "scroll");
-    tableScroll.appendChild(table);
-    box.appendChild(tableScroll);
-    pre.replaceWith(box);
+    table.appendChild(body);
+    box.appendChild(table);
+    return box;
   }
 
-  // ---- flows ------------------------------------------------------------
-  // one row a line: Name :: what it is -> Name :: what it is
-  function drawFlow(pre) {
-    var box = html("div", "flow");
-    pre.textContent.split("\n").map(function (s) { return s.trim(); }).filter(Boolean).forEach(function (line) {
+  function drawFlow(source) {
+    var box = html("div", "diagram flow");
+    rowsOf(source).forEach(function (line) {
       var row = html("div", "row");
       line.split("->").forEach(function (part, index) {
         if (index > 0) row.appendChild(html("span", "to", "→"));
         var pair = part.split("::");
         var step = html("div", "step");
         step.appendChild(html("b", "", pair[0].trim()));
-        if (pair[1]) step.appendChild(html("span", "", pair[1].trim()));
+        if (pair[1]) step.appendChild(html("span", "", pair.slice(1).join("::").trim()));
         row.appendChild(step);
       });
       box.appendChild(row);
     });
-    pre.replaceWith(box);
+    return box;
   }
 
-  function place(pre, svg, cls) {
-    var frame = html("div", cls);
-    frame.appendChild(svg);
-    if (pre.dataset.label) svg.setAttribute("aria-label", pre.dataset.label);
-    pre.replaceWith(frame);
-  }
+  var drawers = { seq: drawSequence, bits: drawBits, flow: drawFlow };
 
   function render(root) {
-    root.querySelectorAll("pre.seq").forEach(drawSequence);
-    root.querySelectorAll("pre.bits").forEach(drawBits);
-    root.querySelectorAll("pre.flow").forEach(drawFlow);
-  }
-
-  // ---- the page list, and the index as a shell --------------------------
-  var main = document.querySelector("main");
-  if (!main) return;
-  var shell = main.dataset.page === "index" && location.protocol !== "file:";
-  var home = main.innerHTML;
-  var wrap = html("div", "wrap");
-  var nav = html("nav", "pages");
-  main.parentNode.insertBefore(wrap, main);
-  wrap.appendChild(nav);
-  wrap.appendChild(main);
-
-  function linkFor(name) { return shell ? "#" + name : name + ".html"; }
-  function drawNav(current) {
-    nav.innerHTML = "";
-    PAGES.forEach(function (page) {
-      var a = html("a", page[0] === current ? "here" : "", page[1]);
-      a.href = linkFor(page[0]);
-      nav.appendChild(a);
-    });
-  }
-  function known(name) { return PAGES.some(function (page) { return page[0] === name; }); }
-
-  function show(name, anchor) {
-    if (!known(name)) name = "index";
-    var done = function () {
-      drawNav(name);
-      render(main);
-      var target = anchor && document.getElementById(anchor);
-      if (target) target.scrollIntoView();
-      else window.scrollTo(0, 0);
-    };
-    if (name === "index") { main.innerHTML = home; done(); return; }
-    fetch(name + ".html").then(function (response) {
-      if (!response.ok) throw new Error(String(response.status));
-      return response.text();
-    }).then(function (text) {
-      var parsed = new DOMParser().parseFromString(text, "text/html");
-      var inner = parsed.querySelector("main");
-      main.innerHTML = inner ? inner.innerHTML : text;
-      done();
-    }).catch(function () {
-      main.innerHTML = "<h1>Page not found</h1><p>No page called " + name + " is published with this set.</p>";
-      drawNav("");
+    Object.keys(drawers).forEach(function (kind) {
+      root.querySelectorAll("pre > code.language-" + kind).forEach(function (code) {
+        code.parentNode.replaceWith(drawers[kind](code.textContent));
+      });
     });
   }
 
-  if (shell) {
-    var pending = null;
-    document.addEventListener("click", function (event) {
-      var a = event.target.closest && event.target.closest("a[href]");
-      if (!a) return;
-      var match = a.getAttribute("href").match(/^([a-z]+)\.html(?:#([\w-]+))?$/);
-      if (!match || !known(match[1])) return;
-      event.preventDefault();
-      pending = match[2] || null;
-      if (location.hash === "#" + match[1]) show(match[1], pending);
-      else location.hash = match[1];
-    });
-    window.addEventListener("hashchange", function () {
-      var anchor = pending;
-      pending = null;
-      show(location.hash.slice(1) || "index", anchor);
-    });
-    show(location.hash.slice(1) || "index");
-  } else {
-    drawNav(main.dataset.page);
-    render(main);
-  }
+  window.warp11Diagrams = render;
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { render(document); });
+  else render(document);
 })();

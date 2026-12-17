@@ -51,6 +51,41 @@ renders, and the example write-ups are the projects' own READMEs, so the site
 cannot drift from the repo. Adding a page means adding one line to the `pages`
 list in `build.fsx`.
 
+## Diagrams as text
+
+A page may draw a sequence diagram, a bit layout or a flow from a fenced block
+of a few lines. `diagrams.js` draws them in the reader's browser, in the page's
+own colours; on GitHub, and with scripts off, the block reads as the text it
+is. `build.fsx` adds the script only to a page that has such a block. The Forth
+pages (`docs/forth/`) are the ones that use them.
+
+````
+```seq
+actors: a=Thread | b=Mailbox machine
+[cycle 0] a -> b : a solid arrow, with a label in the left margin
+b --> a : a dashed arrow
+a -> a : an arrow to itself
+note a : a note on one actor
+note a..b : a note across several
+== a divider ==
+```
+
+```bits
+title: A thread's name
+31:27 | node | which node the message is for
+26:10 | - | bits not used
+9:0 | thread | which thread on that node
+```
+
+```flow
+Name :: what it is -> Name :: what it is
+A second row :: one row a line -> And so on
+```
+````
+
+Bits are listed highest first. A drawn figure that none of the three can say
+is an SVG file in `docs/images/`, with its colours in the file.
+
 ## The hero
 
 The front page opens on a warp jump: a starfield accelerates until the stars

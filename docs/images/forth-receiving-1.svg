@@ -1,0 +1,75 @@
+<svg viewBox="0 0 940 372" width="940" xmlns="http://www.w3.org/2000/svg">
+<style>
+  text { font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12px; fill: #1d2126; }
+  .box { fill: #ffffff; stroke: #1d2126; stroke-width: 1.2; }
+  .box.soft { fill: #ecebe5; stroke: #d6d3ca; }
+  .box.accent { fill: #d9efec; stroke: #0b6e69; }
+  .box.lut { fill: #fbecd0; stroke: #9a5b00; }
+  .box.block { fill: #dde8fa; stroke: #1f55a5; }
+  .title { font-weight: 600; font-size: 13px; }
+  .small { font-size: 11px; fill: #5d6670; }
+  .label { font-size: 11.5px; }
+  .wire { stroke: #1d2126; stroke-width: 1.3; fill: none; }
+  .wire.soft { stroke: #5d6670; stroke-dasharray: 4 4; }
+  .head { fill: #1d2126; }
+  .arrow { stroke: #1d2126; stroke-width: 1.3; fill: none; }
+  .arrow.dashed { stroke-dasharray: 5 4; }
+</style>
+<rect width="100%" height="100%" fill="#f7f6f2"/>
+<defs><marker id="mail-arrow" markerHeight="9" markerWidth="9" orient="auto" refX="8" refY="4.5"><path class="head" d="M0 0 L9 4.5 L0 9 z"></path></marker></defs>
+<text class="title" x="12" y="22">A thread's mailbox: a chain from head to tail</text>
+<rect class="box accent" height="62" rx="6" width="196" x="12" y="34"></rect>
+<text class="title" x="22" y="54">mail_pointers[thread 5]</text>
+<text class="small" x="22" y="71">head 12 · tail 40 · count 3</text>
+<text class="small" x="22" y="86">waiting 0</text>
+<rect class="box block" height="50" rx="6" width="150" x="270" y="40"></rect>
+<text class="title" x="282" y="60">cell 12</text>
+<text class="small" x="282" y="77">place · last 0</text>
+<rect class="box block" height="50" rx="6" width="150" x="500" y="40"></rect>
+<text class="title" x="512" y="60">cell 31</text>
+<text class="small" x="512" y="77">bits · last 1</text>
+<rect class="box block" height="50" rx="6" width="150" x="730" y="40"></rect>
+<text class="title" x="742" y="60">cell 40</text>
+<text class="small" x="742" y="77">one-cell message · last 1</text>
+<path class="wire" d="M208 56 H268" marker-end="url(#mail-arrow)"></path>
+<text class="small" x="218" y="50">head</text>
+<path class="wire" d="M420 65 H498" marker-end="url(#mail-arrow)"></path>
+<text class="small" x="426" y="58">mail_links[12]</text>
+<path class="wire" d="M650 65 H728" marker-end="url(#mail-arrow)"></path>
+<text class="small" x="656" y="58">mail_links[31]</text>
+<path class="wire soft" d="M208 84 H240 V112 H805 V92" marker-end="url(#mail-arrow)"></path>
+<text class="small" x="250" y="126">tail: where the next message is linked on</text>
+<text class="title" x="12" y="160">A message landing: its own chain, not yet any thread's</text>
+<rect class="box soft" height="62" rx="6" width="196" x="12" y="172"></rect>
+<text class="title" x="22" y="192">landing registers</text>
+<text class="small" x="22" y="209">land_head 57 · land_tail 58</text>
+<text class="small" x="22" y="224">land_count 2</text>
+<rect class="box block" height="50" rx="6" width="150" x="270" y="178"></rect>
+<text class="title" x="282" y="198">cell 57</text>
+<text class="small" x="282" y="215">first cell · last 0</text>
+<rect class="box block" height="50" rx="6" width="150" x="500" y="178"></rect>
+<text class="title" x="512" y="198">cell 58</text>
+<text class="small" x="512" y="215">second cell · last 0</text>
+<rect class="box soft" height="50" rx="6" width="150" x="730" y="178"></rect>
+<text class="title" x="742" y="198">mail_pool_taken</text>
+<text class="small" x="742" y="215">where the next beat goes</text>
+<path class="wire" d="M208 203 H268" marker-end="url(#mail-arrow)"></path>
+<path class="wire" d="M420 203 H498" marker-end="url(#mail-arrow)"></path>
+<text class="small" x="426" y="196">mail_links[57]</text>
+<path class="wire soft" d="M650 203 H728" marker-end="url(#mail-arrow)"></path>
+<text class="small" x="656" y="196">next link</text>
+<text class="title" x="12" y="278">Free cells: counted out once, then a ring of cells given back</text>
+<rect class="box soft" height="62" rx="6" width="196" x="12" y="290"></rect>
+<text class="title" x="22" y="310">mail_pool_fresh</text>
+<text class="small" x="22" y="327">counts 0 to 64: cells never</text>
+<text class="small" x="22" y="342">used are handed out in order</text>
+<rect class="box block" height="50" rx="6" width="380" x="270" y="296"></rect>
+<text class="title" x="282" y="316">mail_free: a ring of cell numbers</text>
+<text class="small" x="282" y="333">mail_free_head takes · mail_free_tail gives back · mail_pool_free_count</text>
+<rect class="box soft" height="50" rx="6" width="150" x="730" y="296"></rect>
+<text class="title" x="742" y="316">mail_free_read</text>
+<text class="small" x="742" y="333">the next free cell, read ahead</text>
+<path class="wire" d="M650 321 H728" marker-end="url(#mail-arrow)"></path>
+<path class="wire soft" d="M208 321 H268" marker-end="url(#mail-arrow)"></path>
+<text class="small" x="212" y="314">then</text>
+</svg>
