@@ -272,11 +272,13 @@ variable history                 \ the last rounds' outcomes, a bit each
 variable minority                \ the side fewer chose last round
 variable ones                    \ how many chose 1
 variable ticks                   \ rounds played
-variable crew                    \ a foreman's: how many traders its core has
-variable chief                   \ a foreman's: who to answer
-variable left                    \ a foreman's: a foreman under it, 0 for none
-variable right                   \ a foreman's: the other under it, 0 for none
-variable under                   \ a foreman's: how many are under it
+
+record foreman-keeps             \ what a foreman keeps, in a block of its own
+own crew                         \ how many traders its core has
+own chief                        \ who to answer
+own left                         \ a foreman under it, 0 for none
+own right                        \ the other under it, 0 for none
+own under                        \ how many are under it
 
 monitor history
 monitor minority
@@ -291,31 +293,32 @@ forever button go
   with self  r@ setup@  r@ 1+ setup@  r@ 2 + setup@  r@ 3 + setup@  this-core spawn trader
   receive ( name choice ) swap r> 2/ 2/ names! ;
 
-: enlist-crew ( -- ones ) 0 0 begin dup crew @ < while dup enlist rot + swap 1+ repeat drop ;
+: enlist-crew ( -- ones ) 0 0 begin dup crew own@ < while dup enlist rot + swap 1+ repeat drop ;
 
 : tell-crew ( history minority -- )
-  0 begin dup crew @ < while
+  0 begin dup crew own@ < while
     >r  with over over r@ names@ send  r> 1+
   repeat drop 2drop ;
 
 \ The foremen under this one hear before its own traders do: they are
 \ on cores that stand idle until then.
 : pass-on ( history minority -- history minority )
-  left @ if  with over over left @ send  then
-  right @ if  with over over right @ send  then ;
+  left own@ if  with over over left own@ send  then
+  right own@ if  with over over right own@ send  then ;
 
 \ A trader answers with its choice and a foreman under this one with its
 \ count, a cell each, and they are added as they come.
-: gather-crew ( -- ones ) 0 crew @ under @ + begin dup while swap receive + swap 1- repeat drop ;
+: gather-crew ( -- ones ) 0 crew own@ under own@ + begin dup while swap receive + swap 1- repeat drop ;
 
 : foreman ( chief count -- )
-  crew !  chief !
-  with self enlist-crew chief @ send
-  receive ( chief left right )  right !  left !  chief !
-  0  left @ if 1+ then  right @ if 1+ then  under !
+  room own-block
+  crew own!  chief own!
+  with self enlist-crew chief own@ send
+  receive ( chief left right )  right own!  left own!  chief own!
+  0  left own@ if 1+ then  right own@ if 1+ then  under own!
   begin
     receive ( history minority ) pass-on tell-crew
-    with gather-crew chief @ send
+    with gather-crew chief own@ send
   again ;
 
 \ ---- the observer, on the first core ----

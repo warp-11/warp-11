@@ -167,6 +167,10 @@ let drive (twin: Twin) (state: TwinState) : Drive =
         | OwnCore
         | Break
         | OwnBlock _
+        | Allocate _
+        | Free
+        | BlockPlace
+        | UseBlock
         | EndThread -> Quiet
     | _ -> Quiet
 
@@ -232,6 +236,23 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
             (if c.returns then returnAddress else state.pc + 1)
     | Own o ->
         let ending = o.returns && state.returnPointer = 0
+
+        let finishing newTop dataMove =
+            { advance newTop dataMove (dataMove = 1) (if o.returns && not ending then -1 else 0) None (if o.returns then returnAddress else state.pc + 1) with
+                ended = ending }
+
+        // A cell by its address is the core's memory, which whoever runs
+        // the twin keeps: it says what is there, and whether the address
+        // is one this thread may use.
+        if o.absolute then
+            if answer.accepted then raise (StackFault $"a cell at pc %d{state.pc} by an address that is not a block's of this core")
+            elif o.writes then finishing next -1
+            else finishing answer.result 0
+        elif o.inUse then
+            if answer.accepted then raise (StackFault $"a field at pc %d{state.pc} with no block in use, or outside the block")
+            elif o.writes then finishing next -1
+            else finishing answer.result (if o.place.IsSome then 1 else 0)
+        else
 
         let block =
             match state.own with
@@ -323,4 +344,12 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
         | OwnBlock _ when answer.accepted -> raise (StackFault $"`own-block` at pc %d{state.pc}, and the allocator has no block")
         | OwnBlock _ when state.own.IsSome -> raise (StackFault $"`own-block` at pc %d{state.pc}, and the thread has a block")
         | OwnBlock allocator -> { finishBy state.top 0 with own = Some(Array.zeroCreate twin.program.allocators[allocator].cells) }
+        | Allocate _ when answer.accepted -> raise (StackFault $"`allocate` at pc %d{state.pc}, and the allocator has no block")
+        | Allocate _ -> finishBy answer.result 1
+        | Free when answer.accepted -> raise (StackFault $"`free` at pc %d{state.pc} of what is not a block's handle on this core")
+        | Free -> finishBy next -1
+        | BlockPlace when answer.accepted -> raise (StackFault $"a place at pc %d{state.pc} outside its block, or in a block that is not this core's")
+        | BlockPlace -> finishBy ((next + state.top) &&& cellMask cellWidth) -1
+        | UseBlock when answer.accepted -> raise (StackFault $"`use` at pc %d{state.pc} of what is not a block's handle on this core")
+        | UseBlock -> finishBy next -1
         | Break -> state

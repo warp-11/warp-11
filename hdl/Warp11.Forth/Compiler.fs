@@ -69,8 +69,11 @@ type private Parsed =
     { definitions: Definition list
       variables: string list
       constants: (string * int64) list
-      /// A thread's own cells by name, each with how many it is.
+      /// The cells declared with `own` or `field` by name, each with how
+      /// many it is.
       owned: (string * int) list
+      /// Where in `owned` each record after the first begins.
+      records: int list
       /// Allocators by name, each with the cells of a block and how many
       /// blocks a core has.
       allocators: Allocator list
@@ -177,7 +180,10 @@ let private parse (source: string) : Parsed =
 
                 top rest { parsed with allocators = parsed.allocators @ [ { name = name.text; cells = int cells; blocks = int blocks } ] } [] None
             | _ -> refuse word.line $"`allocator {name.text}` needs two numbers before it, the cells of a block and how many blocks a core has: `24 64 allocator {name.text}`"
-        | { text = "own" } as word :: name :: rest ->
+        | { text = "record" } as word :: name :: rest ->
+            settled word
+            top rest { parsed with records = parsed.records @ [ parsed.owned.Length ] } [] None
+        | { text = "own" | "field" } as word :: name :: rest ->
             let cells =
                 match pending, forever with
                 | [ value, line ], None when value < 1L -> refuse line $"`own {name.text}` is %d{value} cells; a thread has one at least"
@@ -224,7 +230,7 @@ let private parse (source: string) : Parsed =
             | None ->
                 refuse token.line $"'{token.text}' outside a definition; a program is definitions, `variable`, `constant`, `own` and the words of a model's interface"
 
-    top (tokenize source) { definitions = []; variables = []; constants = []; owned = []; allocators = []; widgets = [] } [] None
+    top (tokenize source) { definitions = []; variables = []; constants = []; owned = []; records = []; allocators = []; widgets = [] } [] None
 
 /// What using a word does to the stacks, as the caller sees it.
 type private Effect =
@@ -375,9 +381,9 @@ let private fuse (kind: ForthKind) (owned: string list) (allocators: string list
         | first :: second :: rest when first.text = "spawn" -> { first with text = $"{first.text} {second.text}" } :: go rest
         // An own cell named where it is read or written is one instruction
         // that carries its place.
-        | first :: second :: rest when List.contains first.text owned && (second.text = "own@" || second.text = "own!") ->
+        | first :: second :: rest when List.contains first.text owned && List.contains second.text [ "own@"; "own!"; "field@"; "field!" ] ->
             { first with text = $"{first.text} {second.text}" } :: go rest
-        | first :: second :: rest when List.contains first.text allocators && second.text = "own-block" ->
+        | first :: second :: rest when List.contains first.text allocators && (second.text = "own-block" || second.text = "allocate") ->
             { first with text = $"{first.text} {second.text}" } :: go rest
         | first :: second :: rest ->
             match findPort kind first.text, second.text with
@@ -449,15 +455,17 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         | _ ->
             raise (ForthError $"the program has variables, and core kind '{kind.name}' has no read-write window called '{dataWindow}' to keep them in")
 
-    // An own cell's place is counted from the start of the thread's own
-    // block.
-    let owned =
-        (([], 0), user.owned)
-        ||> List.fold (fun (placed, next) (name, cells) -> placed @ [ name, int64 next ], next + cells)
+    // A cell's place is counted from the start of a block, and from 0
+    // again where a record begins.
+    let placedCells =
+        (([], 0), List.indexed user.owned)
+        ||> List.fold (fun (placed, next) (index, (name, cells)) ->
+            let at = if List.contains index user.records then 0 else next
+            placed @ [ name, at, cells ], at + cells)
         |> fst
-        |> Map.ofList
 
-    let ownedCells = user.owned |> List.sumBy snd
+    let owned = Map.ofList [ for name, at, _ in placedCells -> name, int64 at ]
+    let ownedCells = placedCells |> List.fold (fun most (_, at, cells) -> max most (at + cells)) 0
 
     for name, _ in user.owned do
         if (user.owned |> List.filter (fst >> (=) name)).Length > 1 then
@@ -466,7 +474,8 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         if Map.containsKey name definitions || Map.containsKey name constants || Map.containsKey name variables then
             raise (ForthError $"'{name}' is an own cell and also a word, a constant or a variable; one of them needs another name")
 
-    let ownedMost = 1 <<< ownPlaceWidth
+    let ownedMost = 1 <<< 16
+    let namedMost = 1 <<< ownPlaceWidth
 
     for index, allocator in List.indexed user.allocators do
         if user.allocators |> List.take index |> List.exists (fun earlier -> earlier.name = allocator.name) then
@@ -738,24 +747,57 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                 let name = text.Substring(0, text.Length - 10)
                 let index = user.allocators |> List.findIndex (fun allocator -> allocator.name = name)
 
-                if user.allocators[index].cells < ownedCells then
-                    refuse line $"`{text}`: a block of '{name}' is %d{user.allocators[index].cells} cells and the program's own cells are %d{ownedCells}"
-
                 b |> emit [ builtIn line (OwnBlock index) ]
             | "own-block" -> refuse line "`own-block` needs the allocator's name before it: `small own-block`"
+            | text when text.EndsWith " allocate" ->
+                let name = text.Substring(0, text.Length - 9)
+                let index = user.allocators |> List.findIndex (fun allocator -> allocator.name = name)
+                b |> emit [ builtIn line (Allocate index) ] |> apply line text (simple 0 1) 0
+            | "allocate" -> refuse line "`allocate` needs the allocator's name before it: `small allocate`"
+            | "free"
+            | "block@"
+            | "block!" when user.allocators.IsEmpty -> refuse line $"`{item.text}` is for a block of an allocator, and the program declares none"
+            | "free" -> b |> emit [ builtIn line Free ] |> apply line "free" (simple 1 0) 0
+            | "block@" ->
+                b
+                |> emit [ builtIn line BlockPlace ]
+                |> apply line "block@" (simple 2 1) 0
+                |> emit [ Fixed(Own { writes = false; place = None; returns = false; absolute = true; inUse = false }) ]
+                |> apply line "block@" (simple 1 1) 0
+            | "block!" ->
+                b
+                |> emit [ builtIn line BlockPlace ]
+                |> apply line "block!" (simple 2 1) 0
+                |> emit [ Fixed(Own { writes = true; place = None; returns = false; absolute = true; inUse = false }); Fixed dropInstruction ]
+                |> apply line "block!" (simple 2 0) 0
             | "own@"
             | "own!" when ownedCells = 0 -> refuse line $"`{item.text}` reaches a cell the program declares with `own`, and it declares none"
-            | "own@" -> b |> emit [ Fixed(Own { writes = false; place = None; returns = false }) ] |> apply line "own@" (simple 1 1) 0
+            | "own@" -> b |> emit [ Fixed(Own { writes = false; place = None; returns = false; absolute = false; inUse = false }) ] |> apply line "own@" (simple 1 1) 0
             | "own!" ->
                 b
-                |> emit [ Fixed(Own { writes = true; place = None; returns = false }); Fixed dropInstruction ]
+                |> emit [ Fixed(Own { writes = true; place = None; returns = false; absolute = false; inUse = false }); Fixed dropInstruction ]
                 |> apply line "own!" (simple 2 0) 0
-            | text when text.EndsWith " own@" ->
-                let place = int owned[text.Substring(0, text.Length - 5)]
-                b |> emit [ Fixed(Own { writes = false; place = Some place; returns = false }) ] |> apply line text (simple 0 1) 0
-            | text when text.EndsWith " own!" ->
-                let place = int owned[text.Substring(0, text.Length - 5)]
-                b |> emit [ Fixed(Own { writes = true; place = Some place; returns = false }) ] |> apply line text (simple 1 0) 0
+            | text when text.EndsWith " own@" || text.EndsWith " own!" || text.EndsWith " field@" || text.EndsWith " field!" ->
+                let name = text.Substring(0, text.LastIndexOf ' ')
+                let place = int owned[name]
+                let writes = text.EndsWith "!"
+                let inUse = text.Contains " field"
+
+                if place >= namedMost then
+                    refuse line $"`{text}`: '{name}' is cell %d{place} of its block, and an instruction names one of the first %d{namedMost}; declare it before the long runs of cells, or reach it by its place: `{name} 0 + {text.Substring(text.LastIndexOf ' ' + 1)}`"
+
+                b
+                |> emit [ Fixed(Own { writes = writes; place = Some place; returns = false; absolute = false; inUse = inUse }) ]
+                |> apply line text (if writes then simple 1 0 else simple 0 1) 0
+            | "field@"
+            | "field!"
+            | "use" when user.allocators.IsEmpty -> refuse line $"`{item.text}` is for a block of an allocator, and the program declares none"
+            | "use" -> b |> emit [ builtIn line UseBlock ] |> apply line "use" (simple 1 0) 0
+            | "field@" -> b |> emit [ Fixed(Own { writes = false; place = None; returns = false; absolute = false; inUse = true }) ] |> apply line "field@" (simple 1 1) 0
+            | "field!" ->
+                b
+                |> emit [ Fixed(Own { writes = true; place = None; returns = false; absolute = false; inUse = true }); Fixed dropInstruction ]
+                |> apply line "field!" (simple 2 0) 0
             | "self" -> b |> emit [ builtIn line OwnName ] |> apply line "self" (simple 0 1) 0
             | "this-core" -> b |> emit [ builtIn line OwnCore ] |> apply line "this-core" (simple 0 1) 0
             | "break" -> b |> emit [ builtIn line Break ]
@@ -911,7 +953,10 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                 match List.tryLast body with
                 | Some(Fixed(Compute c)) when c.returnMove = 0 && not c.writeReturn && not c.returns ->
                     List.take (body.Length - 1) body @ [ Fixed(Compute { c with returns = true; returnMove = -1 }) ]
-                | Some(Fixed(External e)) when not e.returns -> List.take (body.Length - 1) body @ [ Fixed(External { e with returns = true }) ]
+                // A thread that ends gives its own block back in that
+                // turn, so a `free` is not also the turn it ends in.
+                | Some(Fixed(External e)) when not e.returns && Some e.index <> (operations |> List.tryFind (snd >> (=) Free) |> Option.map fst) ->
+                    List.take (body.Length - 1) body @ [ Fixed(External { e with returns = true }) ]
                 | Some(Fixed(Own o)) when not o.returns -> List.take (body.Length - 1) body @ [ Fixed(Own { o with returns = true }) ]
                 | Some(CallWord name) -> List.take (body.Length - 1) body @ [ JumpWord name ]
                 | _ -> body @ [ Fixed exitInstruction ]

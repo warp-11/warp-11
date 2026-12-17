@@ -211,6 +211,51 @@ let runLayer
     let enqueue (queue: System.Collections.Generic.Queue<uint64 * bool>) (message: uint64 list) =
         for position, cell in List.indexed message do
             queue.Enqueue((cell, (position = message.Length - 1)))
+    // The memory of blocks as the bench has it: the cells of blocks taken
+    // with `allocate`, which blocks are held, and each thread's own.
+    let blockCells = program.allocators |> List.sumBy (fun allocator -> allocator.cells * allocator.blocks)
+    let blocks: uint64[] = Array.zeroCreate (max 1 blockCells)
+    let blocksHeld = System.Collections.Generic.HashSet<int>()
+    let ownAt = System.Collections.Generic.Dictionary<int, int>()
+    let handleMark = 1UL <<< (kind.kind.cellWidth - build.nodeBits - 1)
+    let handleGood (cell: uint64) =
+        cell >>> (kind.kind.cellWidth - build.nodeBits) = uint64 benchNode && cell &&& handleMark <> 0UL && int (cell &&& (handleMark - 1UL)) < blockCells
+    let addressOf (cell: uint64) = int (cell &&& (handleMark - 1UL))
+
+    /// The allocator whose range `at` is in, with where the range starts.
+    let allocatorAt (at: int) =
+        ((0, None), program.allocators)
+        ||> List.fold (fun (start, found) allocator ->
+            let next = start + allocator.cells * allocator.blocks
+            next, (if found.IsNone && at < next then Some(allocator, start) else found))
+        |> snd
+
+    /// What is wrong with the block the layer hands out at `at` from the
+    /// allocator numbered `index`, if anything.
+    let takenWrong (index: int) (at: int) : string option =
+        match allocatorAt at with
+        | Some(allocator, start) when allocator = program.allocators[index] && (at - start) % allocator.cells = 0 ->
+            if blocksHeld.Add at then None else Some $"the layer hands out the block at %d{at}, which is held"
+        | _ -> Some $"the layer hands out a block at %d{at}, which is not a block of allocator %d{index}"
+
+    /// Where the block each thread has in use starts, by the thread's number.
+    let usingAt = System.Collections.Generic.Dictionary<int, int>()
+
+    /// The cell of the block in use that an instruction is about, if the
+    /// thread has a block in use and the place is inside it.
+    let fieldAt (slot: int) (state: TwinState) (place: int option) : int option =
+        let wanted =
+            match place with
+            | Some place -> uint64 place
+            | None -> state.top
+
+        match usingAt.TryGetValue numberIn[slot] with
+        | true, start ->
+            match allocatorAt start with
+            | Some(allocator, _) when wanted < uint64 allocator.cells -> Some(start + int wanted)
+            | _ -> None
+        | _ -> None
+
     let mutable startingAt: uint64 option = None
     let mutable building: int option = None
     let mutable startsWhole = false
@@ -269,7 +314,26 @@ let runLayer
                         | ReceiveCells _ -> { quietAnswer with complete = false }
                         | PushDestination port -> { quietAnswer with result = outside.Bound port }
                         | OwnBlock _ -> { quietAnswer with accepted = up "own_block_none" }
+                        | Allocate _ -> { quietAnswer with accepted = up "own_block_none"; result = sim.Peek "new_top" }
+                        | Free
+                        | UseBlock -> { quietAnswer with accepted = not (handleGood state.top) }
+                        | BlockPlace ->
+                            let handle = state.dataStack[state.dataPointer]
+
+                            let inside =
+                                handleGood handle
+                                && (match allocatorAt (addressOf handle) with
+                                    | Some(allocator, _) -> state.top < uint64 allocator.cells
+                                    | None -> false)
+
+                            { quietAnswer with accepted = not inside }
                         | _ -> quietAnswer
+                    | Own o when o.absolute ->
+                        if handleGood state.top then { quietAnswer with result = blocks[addressOf state.top] } else { quietAnswer with accepted = true }
+                    | Own o when o.inUse ->
+                        match fieldAt slot state o.place with
+                        | Some at -> { quietAnswer with result = blocks[at] }
+                        | None -> { quietAnswer with accepted = true }
                     | _ -> quietAnswer
 
                 let stepped =
@@ -292,6 +356,14 @@ let runLayer
                     Some $"slot %d{slot}, pc %d{state.pc}: the twin says the thread {says} and the layer does not"
                 | None, Ok after when after.ended ->
                     let number = numberIn[slot]
+
+                    match ownAt.TryGetValue number with
+                    | true, at ->
+                        blocksHeld.Remove at |> ignore
+                        ownAt.Remove number |> ignore
+                    | _ -> ()
+
+                    usingAt.Remove number |> ignore
                     threads.Remove slot |> ignore
                     numberIn.Remove slot |> ignore
                     slotOf.Remove number |> ignore
@@ -307,8 +379,41 @@ let runLayer
                         match state.own, after.own with
                         | None, Some block ->
                             let at = int (sim.Peek "own_block_taken")
+                            ownAt[numberIn[slot]] <- at
                             Some [| for place in 0 .. block.Length - 1 -> sim.PeekMem("own_cells", at + place) |]
                         | _ -> after.own
+
+                    // What the instruction did to the memory of blocks.
+                    let blockWrong =
+                        match program.instructions[state.pc] with
+                        | External e ->
+                            match twin.operations[e.index] with
+                            | OwnBlock index -> takenWrong index (int (sim.Peek "own_block_taken"))
+                            | Allocate index ->
+                                let at = int (sim.Peek "own_block_taken")
+                                let wrong = takenWrong index at
+
+                                if wrong.IsNone then
+                                    for place in 0 .. program.allocators[index].cells - 1 do
+                                        blocks[at + place] <- sim.PeekMem("own_cells", at + place)
+
+                                wrong
+                                |> Option.orElse (if handleGood after.top && addressOf after.top = at then None else Some $"the handle 0x%x{after.top} is not this core's for the block at %d{at}")
+                            | Free -> if blocksHeld.Remove(addressOf state.top) then None else Some $"the thread frees the block at %d{addressOf state.top}, which is not held"
+                            | UseBlock ->
+                                usingAt[numberIn[slot]] <- addressOf state.top
+                                None
+                            | _ -> None
+                        | Own o when o.absolute && o.writes ->
+                            blocks[addressOf state.top] <- state.dataStack[state.dataPointer]
+                            None
+                        | Own o when o.inUse && o.writes ->
+                            match fieldAt slot state o.place with
+                            | Some at ->
+                                blocks[at] <- (if o.place.IsSome then state.top else state.dataStack[state.dataPointer])
+                                None
+                            | None -> Some "the bench has no cell for a field the twin wrote"
+                        | _ -> None
 
                     let after = { after with sent = []; own = own }
                     threads[slot] <- after
@@ -318,6 +423,7 @@ let runLayer
                       differs "the data stack pointer" (uint64 after.dataPointer) (sim.Peek "data_pointer_next")
                       differs "the return stack pointer" (uint64 after.returnPointer) (sim.Peek "return_pointer_next") ]
                     |> List.tryPick id
+                    |> Option.orElse blockWrong
                     |> Option.map (fun difference -> $"slot %d{slot}, pc %d{state.pc} (%A{program.instructions[state.pc]}): {difference}")
         elif up "parks" then
             match threads.TryGetValue slot with

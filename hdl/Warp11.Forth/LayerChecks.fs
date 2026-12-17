@@ -624,8 +624,8 @@ let private unmoved (manner: Manner) () : string option =
 /// across the ones that keep cells.
 let private ownProgram (kind: ForthKind<CheckPorts>) : ForthProgram =
     let sample = externalOperations kind.kind |> List.findIndex (function Exchange("sample", _) -> true | _ -> false)
-    let read (place: int option) = Own { writes = false; place = place; returns = false }
-    let write (place: int option) = Own { writes = true; place = place; returns = false }
+    let read (place: int option) = Own { writes = false; place = place; returns = false; absolute = false; inUse = false }
+    let write (place: int option) = Own { writes = true; place = place; returns = false; absolute = false; inUse = false }
     let add = Compute { compute Add with dataMove = -1 }
     let drop = Compute { compute TakeNext with dataMove = -1 }
     let block = externalOperations kind.kind |> List.findIndex ((=) (OwnBlock 0))
@@ -664,6 +664,107 @@ let private ownCellsKept (build: ForthBuild) (manner: Manner) () : string option
     |> Option.orElse (if run.faulted then Some "the fault is up" else None)
     |> Option.orElse (if run.completed < 3000 then Some $"%d{run.completed} instructions in %d{run.cycles} cycles" else None)
     |> Option.orElse (if build.threads > build.slots && run.putAway = 0 then Some "no thread was put away" else None)
+
+/// Writers that each take a block, fill it and hand its handle to a
+/// reader on the same core, which has the block in use, adds it up by its
+/// fields, writes a field and reads it back both ways, says the sum and
+/// gives the block back; a writer waits for that before it takes its next.
+/// A writer keeps what it knows in a block of its own, by another record.
+let private blocksSource =
+    """
+4 8 allocator small
+4 8 allocator mine
+record writing
+own boss
+own base
+own left
+record four
+field first
+field second
+2 field rest
+
+: fill ( base block -- )
+  2dup 0 block!
+  over 1 + over 1 block!
+  over 2 + over 2 block!
+  over 3 + over 3 block!
+  2drop ;
+
+: reader ( parent -- )
+  with self over send drop
+  begin
+    receive ( block writer ) >r
+    dup use
+    first field@  rest 1 + field@ +  first field!
+    first field@  second field@ +  rest field@ +  rest 1 + field@ +
+    over 3 block@ -
+    answer out
+    free
+    with 0 r> send
+  again ;
+
+: writer ( reader base -- )
+  mine own-block
+  base own!  boss own!  5 left own!
+  begin
+    small allocate
+    base own@ over fill
+    with dup self boss own@ send
+    drop
+    receive ( done ) drop
+    base own@ 4 + base own!
+    left own@ 1 - dup left own!
+  0= until ;
+
+: main
+  with self this-core spawn reader
+  receive ( reader )
+  with dup 100 this-core spawn writer
+  with dup 200 this-core spawn writer
+  drop ;
+"""
+
+/// Blocks taken, written, read by another thread through their handles
+/// and given back, ten times over eight blocks, held to the twin and to
+/// the bench's own account of the memory at every instruction. Four
+/// threads, which is what the smallest core here holds.
+let private blocksPassed (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let run = messageRun build blocksSource manner outside (fun () -> (outside.Delivered "answer").Length >= 10)
+    let got = outside.Delivered "answer" |> List.map List.head |> List.sort
+    let wanted = [ for start in [ 100; 200 ] do for round in 0..4 -> uint64 (4 * (start + 4 * round) + 6) ] |> List.sort
+
+    run.divergence
+    |> Option.orElse (if run.faulted then Some "the fault is up" else None)
+    |> Option.orElse (if got <> wanted then Some $"the sums said are %A{got}; they must be %A{wanted}" else None)
+
+/// A thread that does one thing a block does not allow, after saying 1:
+/// the core's fault stops it, and the twin says so too.
+let private blockRefused (build: ForthBuild) (body: string) () : string option =
+    let source = $"""
+4 2 allocator small
+own kept
+: main 1 answer out {body} 2 answer out ;
+"""
+    let outside = Outside(messageKind, [], [])
+    let run = messageRun build source Prompt outside (fun () -> (outside.Delivered "answer").Length >= 2)
+    let got = outside.Delivered "answer" |> List.map List.head
+
+    run.divergence
+    |> Option.orElse (if not run.faulted then Some "the fault is not up" else None)
+    |> Option.orElse (if got <> [ 1UL ] then Some $"the thread said %A{got}; it must say 1 and be stopped" else None)
+
+let private blockRefusals =
+    [ "a place outside the block", "small allocate 4 block@ drop"
+      "a block more than the allocator has", "small allocate small allocate small allocate drop drop drop"
+      "a number given back as a block", "5 free"
+      "a cell of a block that is not a handle's", "7 3 block@ drop"
+      "an own cell before a block is taken", "kept own@ drop"
+      "an own cell at a place outside the block", "small own-block 9 own@ drop"
+      "a second own block", "small own-block small own-block"
+      "a field with no block in use", "kept field@ drop"
+      "a field at a place outside the block in use", "small allocate use 6 field@ drop"
+      "a number put in use as a block", "5 use" ]
 
 let private ownBuilds =
     let luts (build: ForthBuild) = { build with dataStack = InLutMemory; returnStack = InLutMemory }
@@ -1851,6 +1952,10 @@ let checks: (string * (unit -> string option)) list =
       for label, build in ownBuilds do
           for manner in [ Prompt; Stalling 3; Slow 2 ] do
               yield $"layer: threads keep cells of their own in a block each takes ({label}, {describe manner})", ownCellsKept build manner
+              yield $"layer: blocks are taken, handed to another thread by their handles and given back ({label}, {describe manner})", blocksPassed build manner
+
+      for what, body in blockRefusals do
+          yield $"layer: stopped by the fault: {what}", blockRefused (ForthBuild.allBlock 4) body
 
 
       yield "host: the REPL design as a board top, typed at through the registers the build lays", boardAnswers

@@ -19,8 +19,16 @@ let externalIndexWidth = 8
 /// bit of that field set is an own cell's.
 let externalOperationsMost = 1 <<< (externalIndexWidth - 1)
 
-/// Bits of an own cell's place that its instruction carries.
-let ownPlaceWidth = 6
+/// Bits of a named cell's place that its instruction carries: a named cell
+/// is one of the first 32 of its block.
+let ownPlaceWidth = 5
+
+/// The bit of such an instruction that says the block: the thread's own,
+/// or the one it has in use. With the place on the stack it is bit 1.
+let ownInUseBit = 5
+
+/// The bit that says the place is on the stack and not in the instruction.
+let ownOnTopBit = 6
 
 /// What a compute instruction makes the new top of the data stack from the
 /// old top (`T`), the cell under it (`N`) and the top of the return stack
@@ -85,7 +93,14 @@ type Own =
       /// write stores the cell under it and leaves that cell on top.
       place: int option
       /// `pc` := `R`, and the return stack drops one.
-      returns: bool }
+      returns: bool
+      /// With no place in the instruction: the top of the stack is a
+      /// cell's address in the memory of blocks, as a handle and a place
+      /// make it, and not a place in the thread's own block.
+      absolute: bool
+      /// The cell is of the block the thread has in use, and not of its
+      /// own block.
+      inUse: bool }
 
 type Instruction =
     | Literal of value: int
@@ -155,8 +170,8 @@ let encode (instruction: Instruction) : int =
         ||| (moveBits "the data stack" dataMove <<< 8)
         ||| externalOperationsMost
         ||| (match o.place with
-             | Some place -> inRange "own cell's place" ownPlaceWidth place
-             | None -> 1 <<< ownPlaceWidth)
+             | Some place -> inRange "own cell's place" ownPlaceWidth place ||| (if o.inUse then 1 <<< ownInUseBit else 0)
+             | None -> (1 <<< ownOnTopBit) ||| (if o.absolute then 1 else 0) ||| (if o.inUse then 2 else 0))
 
 /// The instruction a word encodes, or `None` for a word that is not one: a
 /// free operation code, or a stack move of two.
@@ -186,8 +201,10 @@ let decode (word: int) : Instruction option =
         | _ when flag (externalIndexWidth - 1) ->
             let own =
                 { writes = not (flag 10)
-                  place = if flag ownPlaceWidth then None else Some(word &&& ((1 <<< ownPlaceWidth) - 1))
-                  returns = flag 11 }
+                  place = if flag ownOnTopBit then None else Some(word &&& ((1 <<< ownPlaceWidth) - 1))
+                  returns = flag 11
+                  absolute = flag ownOnTopBit && flag 0
+                  inUse = if flag ownOnTopBit then flag 1 else flag ownInUseBit }
 
             if encode (Own own) = word then Some(Own own) else None
         | _ ->

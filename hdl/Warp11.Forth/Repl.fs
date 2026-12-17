@@ -337,14 +337,32 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
     /// A thread's own cells, each with the name the program gives it: a
     /// run of cells is its name and then how far along.
     member _.OwnCells(slot: int) : (string * uint64) list =
-        let named = program.owned |> List.sortBy snd
+        // A record begins where the places start again from 0. Nothing
+        // says which record a thread's block is laid out by, so a cell
+        // is named by every record that has one there.
+        let records =
+            ([], program.owned)
+            ||> List.fold (fun records (name, place) ->
+                match records with
+                | current :: earlier when place > 0 -> ((name, place) :: current) :: earlier
+                | _ -> [ name, place ] :: records)
+            |> List.map List.rev
+            |> List.rev
+
+        let nameAt (place: int) =
+            records
+            |> List.choose (fun fields ->
+                match fields |> List.filter (fun (_, start) -> start <= place) |> List.tryLast with
+                | Some(name, start) when start = place -> Some name
+                | Some(name, start) when fields |> List.forall (fun (_, other) -> other <= start || other > place) -> Some $"{name} +%d{place - start}"
+                | _ -> None)
+            |> List.distinct
+            |> String.concat " / "
 
         if not (read slot 0).owns then
             []
         else
-            [ for place in 0 .. program.ownCells - 1 ->
-                  let name, start = named |> List.filter (fun (_, start) -> start <= place) |> List.last
-                  (if start = place then name else $"{name} +%d{place - start}"), (read slot ((1 <<< (kind.cellWidth - 1)) ||| place)).dataCell ]
+            [ for place in 0 .. program.ownCells - 1 -> nameAt place, (read slot ((1 <<< (kind.cellWidth - 1)) ||| place)).dataCell ]
 
     /// Instructions in the core's code now.
     member _.CodeSize: int = program.instructions.Length

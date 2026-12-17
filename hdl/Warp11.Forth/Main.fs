@@ -65,12 +65,14 @@ let private encodingRoundTrips () =
                                 takesResult = takesResult
                                 dataMove = dataMove }
           for writes in flags do
-              for place in [ None; Some 1; Some 63 ] do
+              for place, absolute, inUse in [ None, false, false; None, true, false; None, false, true; Some 1, false, false; Some 31, false, false; Some 31, false, true ] do
                   for returns in flags ->
                       Own
                           { writes = writes
                             place = place
-                            returns = returns } ]
+                            returns = returns
+                            absolute = absolute
+                            inUse = inUse } ]
 
     every
     |> List.tryPick (fun instruction ->
@@ -147,8 +149,14 @@ let private refusals =
       "an own cell with a word's name", plain, "own x : x ; : main ;", "another name"
       "an own cell declared twice", plain, "own x own x : main ;", "more than once"
       "an own cell of no cells", plain, "0 own x : main ;", "one at least"
-      "more own cells than an instruction can place", plain, "8 4 allocator a 65 own x : main ;", "64"
       "`own@` in a program with no own cells", plain, ": main begin 1 own@ drop again ;", "declares none"
+      "own cells and no allocator", plain, "own y : main ;", "no allocator"
+      "a named cell past the first 32 of its block", plain, "40 8 allocator a 32 own run own late : main a own-block late own@ drop ;", "first 32"
+      "`use` in a program with no allocator", plain, ": main begin 5 use again ;", "declares none"
+      "`own-block` with no allocator named", plain, "4 4 allocator a own y : main own-block ;", "allocator's name"
+      "`free` in a program with no allocator", plain, ": main begin 5 free again ;", "declares none"
+      "an allocator with a word's name", plain, "4 4 allocator a : a ; : main ;", "another name"
+      "an allocator with no numbers", plain, "allocator a : main ;", "two numbers"
       "`handler`, which is gone", plain, ": h ( -- ) ; handler : main ;", "handler"
       "a slider with three numbers", plain, "1 10 1 slider n : main ;", "four numbers"
       "a slider that starts outside its range", plain, "1 10 1 11 slider n : main ;", "between the two"

@@ -93,6 +93,21 @@ type ExternalOperation =
     /// has one; the block goes back when the thread ends. With no block
     /// left the thread is stopped by the core's fault.
     | OwnBlock of allocator: int
+    /// A block of the program's allocator `allocator` is taken and its
+    /// handle pushed: the core's number, a mark, and where the block
+    /// starts. With no block left the thread is stopped by the core's
+    /// fault.
+    | Allocate of allocator: int
+    /// The block whose handle is on top is given back to its allocator.
+    | Free
+    /// `(handle, place)` to the address of that cell of the block: the
+    /// handle with the place added. A place outside the block, or a
+    /// handle that is not this core's, stops the thread.
+    | BlockPlace
+    /// The block whose handle is on top is the one the thread has in use
+    /// from here on: what `field@` and `field!` reach. A handle that is
+    /// not this core's stops the thread.
+    | UseBlock
     /// The thread stops where it is and whoever is debugging is told.
     | Break
 
@@ -193,7 +208,12 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
               yield SpawnCells cells
 
           for allocator in 0 .. allocatorsMost - 1 do
-              yield OwnBlock allocator ]
+              yield OwnBlock allocator
+
+          for allocator in 0 .. allocatorsMost - 1 do
+              yield Allocate allocator
+
+          yield! [ Free; BlockPlace; UseBlock ] ]
 
     if operations.Length > externalOperationsMost then
         failwith
@@ -214,11 +234,15 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
     | TakeField _
     | PushDestination _
     | OwnName
+    | Allocate _
     | OwnCore -> shaped true 1
     | ReceiveCells _ -> shaped true 0
     | PutField _
     | Offer _
+    | Free
+    | UseBlock
     | WriteWord _ -> shaped false -1
+    | BlockPlace -> shaped true -1
     | SendCells _
     | SpawnCells _ -> shaped true -1
     | EndThread
@@ -333,11 +357,10 @@ type ForthProgram =
       recursive: bool
       /// The kernels written in the program, for the arrays that run them.
       kernels: Kernels.Kernel list
-      /// Where each cell declared with `own` is in a thread's own block,
-      /// by name: the first is at 0.
+      /// Where each cell declared with `own` or `field` is in a block, by
+      /// name: the first of each record is at 0.
       owned: (string * int) list
-      /// How many own cells the program declares: what a block must hold
-      /// to be a thread's own.
+      /// The cells of the largest record the program declares.
       ownCells: int
       /// The allocators the program declares, in the order written.
       allocators: Allocator list
