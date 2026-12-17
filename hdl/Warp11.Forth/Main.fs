@@ -88,6 +88,7 @@ let private keepingKind =
 
 let private keepingSource =
     """
+8 4 allocator room
 own total
 own last
 3 own each
@@ -95,7 +96,7 @@ own last
 : add ( a b -- ) + dup last own!  total own@ + total own! ;
 : third ( n -- ) each 2 + own! ;
 : fetched ( -- n ) each 2 + own@ ;
-: keeper ( a b -- ) 0 total own!  2dup add add  5 third  fetched total own@ + total own! ;
+: keeper ( a b -- ) room own-block  0 total own!  2dup add add  5 third  fetched total own@ + total own! ;
 : main ( -- ) ;
 """
 
@@ -118,13 +119,13 @@ let private ownCellsOnTheTwin () =
             run (step twin state answer) (left - 1)
 
     let ended = run (startAt twin keeper [ 3UL; 4UL ]) 1000
-    let cells = [ for place in 1 .. program.ownCells -> ended.dataStack[place] ]
+    let cells = ended.own |> Option.map List.ofArray |> Option.defaultValue []
 
-    if program.owned <> [ "total", 1; "last", 2; "each", 3 ] || program.ownCells <> 5 then
+    if program.owned <> [ "total", 0; "last", 1; "each", 2 ] || program.ownCells <> 5 then
         Some $"own cells are placed %A{program.owned}, %d{program.ownCells} in all"
     elif not ended.ended then Some "the thread did not end"
     elif cells[0] <> 19UL || cells[1] <> 7UL || cells[4] <> 5UL then Some $"the thread left its cells %A{cells}; they must be 19, 7 and at the fifth 5"
-    elif ended.dataPointer <> program.ownCells then Some $"the thread ended with its stack at %d{ended.dataPointer}; its own cells are %d{program.ownCells}"
+    elif ended.dataPointer <> 0 then Some $"the thread ended with its stack at %d{ended.dataPointer}"
     else None
 
 /// A program the compiler must refuse, and a phrase its refusal must carry.
@@ -146,7 +147,7 @@ let private refusals =
       "an own cell with a word's name", plain, "own x : x ; : main ;", "another name"
       "an own cell declared twice", plain, "own x own x : main ;", "more than once"
       "an own cell of no cells", plain, "0 own x : main ;", "one at least"
-      "more own cells than an instruction can place", plain, "64 own x : main ;", "63"
+      "more own cells than an instruction can place", plain, "8 4 allocator a 65 own x : main ;", "64"
       "`own@` in a program with no own cells", plain, ": main begin 1 own@ drop again ;", "declares none"
       "`handler`, which is gone", plain, ": h ( -- ) ; handler : main ;", "handler"
       "a slider with three numbers", plain, "1 10 1 slider n : main ;", "four numbers"

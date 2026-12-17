@@ -176,6 +176,10 @@ let kindFor (traders: int) : ForthKind = (gameKind traders).kind
 /// the observer its name and its choice. A round is a message of the
 /// history and the minority, answered with its next choice; a history of
 /// -1 asks what it has scored.
+/// The allocator a trader takes its own cells from: a block for every
+/// thread the core's table holds.
+let traderRoom (traders: int) = $"16 %d{1 <<< bitsToHold (traders + 1)} allocator room\n"
+
 let traderSource =
     let doublings = String.replicate placeBits "2* "
 
@@ -232,6 +236,7 @@ own ties                     \ scratch: how many strategies share it
 : tell-score ( -- ) with table own@ score own@ boss own@ send ;
 
 : trader ( boss table choice chosen seed -- )
+  room own-block
   seed own!  chosen own!  choice own!  table own!  boss own!
   0 score own!  forget
   with self choice own@ boss own@ send
@@ -346,7 +351,7 @@ let private untilItWaits (twin: Twin) (bench: Bench) (state: TwinState) (mail: u
 
 let private twinMarketOf (market: Market) : TwinMarket =
     let kind = kindFor market.traders.Length
-    let program = compileWith kind (traderSource + ": main ( -- ) ;") [ "trader" ]
+    let program = compileWith kind (traderRoom market.traders.Length + traderSource + ": main ( -- ) ;") [ "trader" ]
     let twin = twinOf kind program
     let bench = Bench(kind, Warp11.Forth.Bench.Manner.Prompt, [], served)
     fillSays (bench.Memory "says") market.traders
@@ -365,7 +370,7 @@ let private twinMarketOf (market: Market) : TwinMarket =
 /// cells after it.
 let private ownCell (market: TwinMarket) (state: TwinState) (name: string) (at: int) : int =
     let place = market.twin.program.owned |> List.find (fst >> (=) name) |> snd
-    int (int32 (uint32 state.dataStack[place + at]))
+    int (int32 (uint32 state.own.Value[place + at]))
 
 /// One round on the twin: the round's message to every trader, each run
 /// until it waits again. With it, anything wrong in what the traders sent.
@@ -458,7 +463,6 @@ let gameBuild (slots: int) (traders: int) : ForthBuild =
     { ForthBuild.allBlock slots with
         dataStack = InLutMemory
         returnStack = InLutMemory
-        ownRead = Apart
         threads = threads
         store = 32 * threads
         stay = 1024
@@ -480,7 +484,7 @@ type GameRun =
 let playOnCore (build: ForthBuild) (market: Market) (rounds: int) (manner: Manner) : GameRun =
     let traders = market.traders.Length
     let kind = kindFor traders
-    let program = compile kind (traderSource + observerSource traders rounds market.history)
+    let program = compile kind (traderRoom traders + traderSource + observerSource traders rounds market.history)
     let outside = Outside(kind, [], served)
     fillSays (outside.Memory "says") market.traders
     fillSetup (outside.Memory "setup") market.traders
@@ -624,7 +628,7 @@ let designOf (game: BoardGame) : BoardTop.Design =
     let traders = game.market.traders.Length
     let build = gameBuild game.slots traders
     let kind = gameKind traders
-    let program = compile kind.kind (traderSource + observerSource traders game.rounds game.market.history)
+    let program = compile kind.kind (traderRoom traders + traderSource + observerSource traders game.rounds game.market.history)
 
     BoardTop.design
         "ForthMinority"
@@ -814,6 +818,7 @@ let private modelSource (game: BoardGame) (start: int) : string =
 \ setup makes the traders; go plays one round. Type either at the
 \ observer, or press its button.
 """
+    + traderRoom game.market.traders.Length
     + traderSource
     + $"""
 1 %d{most} 2 %d{start} slider number   \ how many traders play

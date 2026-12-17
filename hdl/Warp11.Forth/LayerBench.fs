@@ -268,6 +268,7 @@ let runLayer
                             { quietAnswer with message = whole [] }
                         | ReceiveCells _ -> { quietAnswer with complete = false }
                         | PushDestination port -> { quietAnswer with result = outside.Bound port }
+                        | OwnBlock _ -> { quietAnswer with accepted = up "own_block_none" }
                         | _ -> quietAnswer
                     | _ -> quietAnswer
 
@@ -300,7 +301,16 @@ let runLayer
                     endedCount <- endedCount + 1
                     None
                 | None, Ok after ->
-                    let after = { after with sent = [] }
+                    // A block is as whoever had it before left it, and
+                    // the twin's is given the same.
+                    let own =
+                        match state.own, after.own with
+                        | None, Some block ->
+                            let at = int (sim.Peek "own_block_taken")
+                            Some [| for place in 0 .. block.Length - 1 -> sim.PeekMem("own_cells", at + place) |]
+                        | _ -> after.own
+
+                    let after = { after with sent = []; own = own }
                     threads[slot] <- after
 
                     [ differs "next pc" (uint64 after.pc) (sim.Peek "next_pc")
@@ -526,17 +536,8 @@ let runLayer
                           numberIn[slot] <- number
                           slotOf[number] <- slot
 
-                          // A thread's own cells start as whatever its slot's
-                          // stack last held, and the twin's are given the same.
-                          let begun = start twin
-                          let stack = Array.copy begun.dataStack
-
-                          for place in 1 .. program.ownCells do
-                              stack[place] <- sim.PeekMem($"data_buffer_%d{slot}", place)
-
                           threads[slot] <-
-                              { begun with
-                                  dataStack = stack
+                              { start twin with
                                   pc = int address
                                   core = coreName
                                   name = nameCell layout { node = benchNode; creator = false; slot = number; generation = generations[number] } }

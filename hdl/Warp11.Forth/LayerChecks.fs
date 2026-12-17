@@ -175,6 +175,7 @@ let private overrunStops (build: ForthBuild) () : string option =
           kernels = []
           owned = []
           ownCells = 0
+          allocators = []
           variables = []
           widgets = [] }
 
@@ -615,9 +616,10 @@ let private unmoved (manner: Manner) () : string option =
           if run.putAway <> 0 then Some $"a thread was put away %d{run.putAway} times, with two threads on two slots" else None
           if run.alive <> 0 then Some $"%d{run.alive} threads are left" else None ]
 
-/// Three own cells, written as instructions so that every form is there:
-/// two named cells written and read, a third reached at a place that is
-/// on the stack, and the first kept as the sum of all three, without end.
+/// Three own cells in a block the thread takes first, written as
+/// instructions so that every form is there: two named cells written and
+/// read, a third reached at a place that is on the stack, and the first
+/// kept as the sum of all three, without end.
 /// A second word asks a socket without end, so that threads are woken
 /// across the ones that keep cells.
 let private ownProgram (kind: ForthKind<CheckPorts>) : ForthProgram =
@@ -626,15 +628,17 @@ let private ownProgram (kind: ForthKind<CheckPorts>) : ForthProgram =
     let write (place: int option) = Own { writes = true; place = place; returns = false }
     let add = Compute { compute Add with dataMove = -1 }
     let drop = Compute { compute TakeNext with dataMove = -1 }
+    let block = externalOperations kind.kind |> List.findIndex ((=) (OwnBlock 0))
 
     { instructions =
-        [| Literal 7; write (Some 1); Literal 9; write (Some 2)
+        [| External { index = block; returns = false; takesResult = false; dataMove = 0 }
+           Literal 7; write (Some 1); Literal 9; write (Some 2)
            read (Some 1); read (Some 2); add
            Literal 3; write None; drop
            Literal 3; read None
            read (Some 1); add; write (Some 1)
-           Jump 4
-           Literal 1; External { index = sample; returns = false; takesResult = true; dataMove = 0 }; drop; Jump 16 |]
+           Jump 5
+           Literal 1; External { index = sample; returns = false; takesResult = true; dataMove = 0 }; drop; Jump 17 |]
       dataDepth = 8
       returnDepth = 1
       words = []
@@ -642,7 +646,8 @@ let private ownProgram (kind: ForthKind<CheckPorts>) : ForthProgram =
       recursive = false
       kernels = []
       owned = []
-      ownCells = 3
+      ownCells = 4
+      allocators = [ { name = "cells"; cells = 4; blocks = 16 } ]
       variables = []
       widgets = [] }
 
@@ -652,7 +657,7 @@ let private ownProgram (kind: ForthKind<CheckPorts>) : ForthProgram =
 let private ownCellsKept (build: ForthBuild) (manner: Manner) () : string option =
     let kind = checkKind 16
     let outside = Outside(kind.kind, [], [ for name in [ "multiply"; "sample"; "report" ] -> name, (fun (_: uint64 list) -> 5UL) ])
-    let starts = [ 0; 16; 0; 0; 16; 0 ]
+    let starts = [ 0; 17; 0; 0; 17; 0 ]
     let run = runLayer build kind (ownProgram kind) starts outside manner 6000 (fun () -> false)
 
     run.divergence
@@ -663,24 +668,15 @@ let private ownCellsKept (build: ForthBuild) (manner: Manner) () : string option
 let private ownBuilds =
     let luts (build: ForthBuild) = { build with dataStack = InLutMemory; returnStack = InLutMemory }
 
-    [ "stacks in block, the stack's read", ForthBuild.allBlock 4
-      "stacks in LUTs, the stack's read", luts (ForthBuild.allBlock 4)
-      "stacks in LUTs, a read of its own", { luts (ForthBuild.allBlock 4) with ownRead = Apart }
-      "an instruction a turn, the stack's read", { ForthBuild.allBlock 4 with slice = 0 }
-      "a slice of one, the stack's read", { ForthBuild.allBlock 4 with slice = 1 }
-      "a slice of two, a read of its own", { luts (ForthBuild.allBlock 4) with slice = 2; ownRead = Apart }
-      "a table of 16 on 2 slots, the stack's read", { luts (ForthBuild.allBlock 2) with threads = 16; store = 256; stay = 20 }
-      "a table of 16 on 2 slots, a read of its own", { luts (ForthBuild.allBlock 2) with threads = 16; store = 256; stay = 20; ownRead = Apart }
-      "a table of 16 on 4 slots in block, the stack's read", { ForthBuild.allBlock 4 with threads = 16; store = 256; stay = 30 } ]
-
-let private ownRefused () : string option =
-    let kind = checkKind 16
-
-    try
-        forthCore { ForthBuild.allBlock 4 with ownRead = Apart } kind (ownProgram kind) |> ignore
-        Some "it built"
-    with Failure message ->
-        if message.Contains "LUT memory" then None else Some $"refused for another reason: {message}"
+    [ "stacks and blocks in block", ForthBuild.allBlock 4
+      "stacks in LUTs, blocks in block", luts (ForthBuild.allBlock 4)
+      "stacks and blocks in LUTs", { luts (ForthBuild.allBlock 4) with blocks = InLutMemory }
+      "an instruction a turn", { ForthBuild.allBlock 4 with slice = 0 }
+      "a slice of one", { ForthBuild.allBlock 4 with slice = 1 }
+      "a slice of two, blocks in LUTs", { luts (ForthBuild.allBlock 4) with slice = 2; blocks = InLutMemory }
+      "a table of 16 on 2 slots", { luts (ForthBuild.allBlock 2) with threads = 16; store = 256; stay = 20 }
+      "a table of 16 on 2 slots, blocks in LUTs", { luts (ForthBuild.allBlock 2) with threads = 16; store = 256; stay = 20; blocks = InLutMemory }
+      "a table of 16 on 4 slots in block", { ForthBuild.allBlock 4 with threads = 16; store = 256; stay = 30 } ]
 
 /// A core whose threads share a pool of sixteen cells of messages, any
 /// one thread holding up to twelve of them.
@@ -1854,9 +1850,8 @@ let checks: (string * (unit -> string option)) list =
 
       for label, build in ownBuilds do
           for manner in [ Prompt; Stalling 3; Slow 2 ] do
-              yield $"layer: threads keep cells of their own under their stacks ({label}, {describe manner})", ownCellsKept build manner
+              yield $"layer: threads keep cells of their own in a block each takes ({label}, {describe manner})", ownCellsKept build manner
 
-      yield "layer: refused: own cells read apart with the data stack in block", ownRefused
 
       yield "host: the REPL design as a board top, typed at through the registers the build lays", boardAnswers
       for name, _ in OnBoard.replBoards do

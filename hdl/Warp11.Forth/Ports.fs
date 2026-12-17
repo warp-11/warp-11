@@ -49,6 +49,9 @@ type ForthKind =
       cellWidth: int
       ports: ForthPort list }
 
+/// The most allocators a program declares.
+let allocatorsMost = 4
+
 /// One thing an external instruction can ask for.
 type ExternalOperation =
     /// A field of the beat a stream in is offering, pushed. `consumes` on
@@ -85,6 +88,11 @@ type ExternalOperation =
     | ReceiveCells of cells: int
     /// The thread ends and its slot is free.
     | EndThread
+    /// A block of the program's allocator `allocator` is taken and is the
+    /// thread's own from here on: what `own@` and `own!` reach. A thread
+    /// has one; the block goes back when the thread ends. With no block
+    /// left the thread is stopped by the core's fault.
+    | OwnBlock of allocator: int
     /// The thread stops where it is and whoever is debugging is told.
     | Break
 
@@ -182,7 +190,10 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
               yield SendCells cells
 
           for cells in 0 .. messageCellsMost - 1 do
-              yield SpawnCells cells ]
+              yield SpawnCells cells
+
+          for allocator in 0 .. allocatorsMost - 1 do
+              yield OwnBlock allocator ]
 
     if operations.Length > externalOperationsMost then
         failwith
@@ -211,6 +222,7 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
     | SendCells _
     | SpawnCells _ -> shaped true -1
     | EndThread
+    | OwnBlock _
     | Break -> shaped false 0
     | Exchange(_, 2) -> shaped true -1
     | Exchange _ -> shaped true 0
@@ -292,6 +304,15 @@ type Widget =
     /// again and again until told to stop.
     | Button of word: string * forever: bool
 
+/// Blocks of one size that a program's threads take and give back:
+/// `24 64 allocator small` is 64 blocks of 24 cells on every core.
+type Allocator =
+    { name: string
+      /// Cells in a block.
+      cells: int
+      /// Blocks each core has.
+      blocks: int }
+
 /// A compiled program for one core kind, and what the compiler derived
 /// from it.
 type ForthProgram =
@@ -312,11 +333,14 @@ type ForthProgram =
       recursive: bool
       /// The kernels written in the program, for the arrays that run them.
       kernels: Kernels.Kernel list
-      /// Where each cell declared with `own` is in a thread's data stack,
-      /// by name: the first is at 1, under everything the thread pushes.
+      /// Where each cell declared with `own` is in a thread's own block,
+      /// by name: the first is at 0.
       owned: (string * int) list
-      /// How many own cells every thread of this program has.
+      /// How many own cells the program declares: what a block must hold
+      /// to be a thread's own.
       ownCells: int
+      /// The allocators the program declares, in the order written.
+      allocators: Allocator list
       /// The program's variables, each with the word of the `data` window
       /// it is and what it starts as: zero, or a slider's value.
       variables: (string * int * uint64) list

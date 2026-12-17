@@ -26,7 +26,9 @@ type TwinState =
       /// each its destination and then its cells as written.
       sent: uint64 list list
       /// The thread has ended and runs nothing more.
-      ended: bool }
+      ended: bool
+      /// The thread's own block, once it has taken one.
+      own: uint64[] option }
 
 /// What a core puts on its ports in one cycle.
 type Drive =
@@ -77,7 +79,7 @@ let stackWords (depth: int) = 1 <<< bitsToHold (depth + 1)
 let start (twin: Twin) : TwinState =
     { top = 0UL
       dataStack = Array.zeroCreate (stackWords twin.program.dataDepth)
-      dataPointer = twin.program.ownCells
+      dataPointer = 0
       returnStack = Array.zeroCreate (stackWords twin.program.returnDepth)
       returnPointer = 0
       pc = 0
@@ -86,7 +88,8 @@ let start (twin: Twin) : TwinState =
       name = 0UL
       core = 0UL
       sent = []
-      ended = false }
+      ended = false
+      own = None }
 
 /// A thread about to run the word at `address` with `cells` on its stack,
 /// the last of them on top: how a thread that a message starts begins.
@@ -163,6 +166,7 @@ let drive (twin: Twin) (state: TwinState) : Drive =
         | OwnName
         | OwnCore
         | Break
+        | OwnBlock _
         | EndThread -> Quiet
     | _ -> Quiet
 
@@ -229,24 +233,29 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
     | Own o ->
         let ending = o.returns && state.returnPointer = 0
 
+        let block =
+            match state.own with
+            | Some block -> block
+            | None -> raise (StackFault $"an own cell at pc %d{state.pc}, and the thread has taken no block")
+
         let place =
             match o.place with
             | Some place -> place
-            | None -> int (state.top &&& uint64 (state.dataStack.Length - 1))
+            | None -> int (state.top &&& ((1UL <<< twin.kind.cellWidth) - 1UL) &&& 0x7fffffffUL)
 
-        if place >= state.dataStack.Length then
-            raise (StackFault $"own cell %d{place} at pc %d{state.pc}; the data stack has %d{state.dataStack.Length} words")
+        if place >= block.Length then
+            raise (StackFault $"own cell %d{place} at pc %d{state.pc}; the thread's block has %d{block.Length} cells")
 
         let finish newTop dataMove =
             { advance newTop dataMove (dataMove = 1) (if o.returns && not ending then -1 else 0) None (if o.returns then returnAddress else state.pc + 1) with
                 ended = ending }
 
         if o.writes then
-            let stack = Array.copy state.dataStack
-            stack[place] <- (if o.place.IsSome then state.top else next)
-            { finish next -1 with dataStack = stack }
+            let written = Array.copy block
+            written[place] <- (if o.place.IsSome then state.top else next)
+            { finish next -1 with own = Some written }
         else
-            finish state.dataStack[place] (if o.place.IsSome then 1 else 0)
+            finish block[place] (if o.place.IsSome then 1 else 0)
     | External e ->
         let ending = e.returns && state.returnPointer = 0
 
@@ -311,4 +320,7 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
                     dataStack = stack
                     dataPointer = pointer }
         | EndThread -> { state with ended = true }
+        | OwnBlock _ when answer.accepted -> raise (StackFault $"`own-block` at pc %d{state.pc}, and the allocator has no block")
+        | OwnBlock _ when state.own.IsSome -> raise (StackFault $"`own-block` at pc %d{state.pc}, and the thread has a block")
+        | OwnBlock allocator -> { finishBy state.top 0 with own = Some(Array.zeroCreate twin.program.allocators[allocator].cells) }
         | Break -> state

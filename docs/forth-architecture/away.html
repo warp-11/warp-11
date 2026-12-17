@@ -213,8 +213,18 @@ ready_ring :: its first thread, and a free slot taken -> Mailbox machine :: mark
 <p>A thread being made needs a slot as before, and goes ahead of a thread being brought back.</p>
 
 <h2 id="own">What a thread keeps: its own cells</h2>
-<p>An actor is a thread that waits in <code>receive</code>, and what it keeps from one message to the next is in cells a program declares with <code>own</code>. They are cells 1 to <i>n</i> of the thread's data stack, under everything it pushes, and a thread starts with its stack pointer at <i>n</i>. So they are put away with the stack and brought back with it, and the controller needs to know nothing of them: it copies cells 1 to the stack pointer as it always did. A thread with 14 cells of its own and nothing else on its stack is 14 cells in the store, about 28 cycles to put away and as many to bring back.</p>
-<p>How a program reads and writes them, the instruction, and what the turn gained for it are on <a href="instructions.html#own">Instructions</a>.</p>
+<p>An actor is a thread that waits in <code>receive</code>, and what it keeps from one message to the next is in cells a program declares with <code>own</code>. Since 2026-12-16 (simulator, not yet on a board) they are a block of a memory on the core that the thread takes as it begins, and they stay there when the thread is put away: the controller copies the data stack and the return stack and knows nothing of the block. A slot's registers say where its thread's block is, and are loaded from a table by the thread's number when a thread is brought back. How a program takes a block and reads and writes it is on <a href="instructions.html#own">Instructions</a>.</p>
+<p>Until then own cells were cells 1 to <i>n</i> of the data stack and were copied with it. Measured in the simulator on the Minority Game, sixteen cores, 501 traders, four slots a core:</p>
+<div class="scroll"><table>
+<tr><th>A core, a tick</th><th class="n">Own cells in the stack</th><th class="n">In a block</th></tr>
+<tr><td>Cycles a tick</td><td class="n">4,334</td><td class="n">3,706</td></tr>
+<tr><td>Cells a swap copies</td><td class="n">14.5, of them 14 own</td><td class="n">0.9</td></tr>
+<tr><td>The controller's cycles for a thread out and back</td><td class="n">75.6</td><td class="n">21.9</td></tr>
+<tr><td>Swaps each way</td><td class="n">41.2</td><td class="n">58.2</td></tr>
+<tr><td>The controller busy</td><td class="n">72% of the tick</td><td class="n">34%</td></tr>
+<tr><td>The core idle, waiting on a swap</td><td class="n">779 cycles</td><td class="n">211 cycles</td></tr>
+</table></div>
+<p>What is left of a swap is the steps that do not depend on the thread's size: the borrowed turn, the mailbox machine's mark and the saved record, about 15 cycles out and back.</p>
 
 <h2 id="game">A whole model on it: the Minority Game</h2>
 <p>With 101 traders and the observer on one core with a table of 128 threads, in the simulator (<code>-- minority</code>). These figures and the board's below were measured before 2026-12-15, when a send was an instruction a cell and a <code>receive</code> took a cell a park. They have not been measured again.</p>

@@ -163,7 +163,7 @@ a -> a : the first beat is the destination, kept in accept_destination; its crea
 [cycle 0] a -> c : build_wanted. A slot is free (free_there), a number is free (number_there), the mailbox machine is idle, build_wait is 0
 [cycle 0] c -> t : build_take with build_first. The slot is free_slot, kept in build_slot; the number and its count are kept in build_number and build_generation; build_active goes up; build_wait becomes 3
 [cycle 1] t -> t : stage 2: slot_2, building_2, building_first_2, the cell in building_cell_2; the slot's old record is read
-[cycle 2] t -> t : stage 3: starts. The record is written: pc is the cell's low 13 bits, the top and the return pointer zero, the data pointer at the program's count of own cells, the thread's number and the count its number came with
+[cycle 2] t -> t : stage 3: starts. The record is written: pc is the cell's low 13 bits, the top, the data pointer and the return pointer zero, the thread's number and the count its number came with
 [cycle 2] t -> t : generations is written for the number: alive, that count. thread_place is written: the number is in this slot
 == beat 2: the cell 1 ==
 [cycle 4] a -> c : build_wait is back to 0; build_take for the same slot (build_active)

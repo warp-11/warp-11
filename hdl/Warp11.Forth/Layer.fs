@@ -186,15 +186,6 @@ type MemoryStorage =
     | InBlock
     | InLutMemory
 
-/// How a thread's own cells, which lie under its data stack, are read.
-type OwnRead =
-    /// With the read the data stack has, aimed a cycle ahead: two cycles a
-    /// read, and no memory added.
-    | WithTheStack
-    /// With a read of their own: one cycle, and each data stack read in two
-    /// places, which LUT memory does and a block does not.
-    | Apart
-
 /// A machine beside the core that has a parked thread's data stack: while
 /// it `holds`, the stack of the thread in `slot` is read at `at`, the word
 /// reaching `read` a cycle later, and written there with `cell` when it
@@ -224,8 +215,9 @@ type ForthBuild =
       records: MemoryStorage
       dataStack: MemoryStorage
       returnStack: MemoryStorage
-      /// How own cells are read, where the program has any.
-      ownRead: OwnRead
+      /// The memory the program's allocators give blocks of, where it
+      /// declares any.
+      blocks: MemoryStorage
       answers: MemoryStorage
       code: MemoryStorage
       /// The ring of runnable slots and the ring of free ones.
@@ -275,7 +267,7 @@ type ForthBuild =
           records = InBlock
           dataStack = InBlock
           returnStack = InBlock
-          ownRead = WithTheStack
+          blocks = InBlock
           answers = InBlock
           code = InBlock
           ring = InBlock
@@ -371,6 +363,9 @@ type private ThreadTable =
       left: Expr
       stayed: Expr
       backed: Expr
+      /// The thread `thread` is being brought into `slot`: its block, if it
+      /// has one, is the slot's from here.
+      arrives: Expr
       /// A thread that is away has a reason to run: its number for the
       /// ring of those ready.
       readyPush: Expr
@@ -386,15 +381,23 @@ type private OwnPath =
       is: Expr
       reads: Expr
       writes: Expr
-      /// Where the cell is in the thread's data stack.
-      place: Expr
+      /// Where the cell is in the memory of blocks.
+      at: Expr
       /// The place is the top of the stack, not in the instruction.
       onTop: Expr
-      /// The first of a read's two cycles: the stack's read is aimed at
-      /// the cell and nothing else happens.
+      /// The first of a read's two cycles: the memory is addressed and
+      /// nothing else happens.
       aims: Expr
-      /// Set for the second of them, where a read has two.
-      aimed: Expr option
+      /// Set for the second of them.
+      aimed: Expr
+      /// The memory was addressed last cycle for a read by the thread in
+      /// `askedSlot` of the cell at `askedPlace`.
+      asked: Expr
+      askedSlot: Expr
+      askedPlace: Expr
+      /// The thread has no block, or the place is outside it.
+      faults: Expr
+      memory: Mem
       /// The cell read.
       cell: Expr }
 
@@ -480,9 +483,6 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
     if build.stay < 1 then
         failwith $"core kind '{name}': a thread table needs `stay`, the cycles a thread has its slot before it may be put away"
-
-    if program.ownCells > 0 && build.ownRead = Apart && build.dataStack = InBlock then
-        failwith $"core kind '{name}': own cells read apart need the data stack in LUT memory, which is read in two places at once; a block is not"
 
     if build.mailPool < kind.depths.mailbox then
         failwith $"core kind '{name}': a thread may hold %d{kind.depths.mailbox} cells of messages and the core's pool is %d{build.mailPool}"
@@ -595,6 +595,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   left = wireBit "away_left"
                   stayed = wireBit "away_stayed"
                   backed = wireBit "away_backed"
+                  arrives = wireBit "away_arrives"
                   readyPush = wireBit "ready_push"
                   readyPushed = wire "ready_pushed" numberBits
                   sleeps = wireBit "slot_sleeps"
@@ -822,6 +823,10 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let debugKind = wire "debug_kind" 2
             let debugIndex = wire "debug_index" dataBits
             let debugReturnIndex = wire "debug_return_index" returnBits
+            // A read whose index has its top bit up asks for a cell of the
+            // thread's own block and not of its data stack.
+            let debugOwn = wireBit "debug_index_own"
+            let debugOwnPlace = wire "debug_own_place" cellWidth
             let stopHeld = wireBit "debug_stop_held"
             let stepped = wireBit "debug_stepped"
             let substitutes = wireBit "debug_substitutes"
@@ -961,6 +966,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 mux (is 4UL) (lit 3UL 2) (mux (is 3UL) (lit 2UL 2) (mux (is 8UL) (lit 1UL 2) (lit 0UL 2))) ==> debugKind
                 slice (dataBits - 1) 0 second ==> debugIndex
                 slice (returnBits - 1) 0 second ==> debugReturnIndex
+                slice (cellWidth - 1) (cellWidth - 1) second ==> debugOwn
+                second ==> debugOwnPlace
                 let heldBit = readOf build.tables stops "debug_held_bit" 1 turnSlotNext
                 let passes = wireBit "debug_passes"
                 (stepArmed &&& eq stepSlot turnSlot) ==> passes
@@ -1063,6 +1070,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 // back going.
                 lit 0UL dataBits ==> debugIndex
                 lit 0UL returnBits ==> debugReturnIndex
+                lit 0UL 1 ==> debugOwn
+                lit 0UL cellWidth ==> debugOwnPlace
                 lit 0UL 1 ==> stepped
                 lit 0UL 1 ==> substitutes
                 lit 0UL instructionWidth ==> substitute
@@ -1115,6 +1124,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let debugging2 = regBit "debugging_2"
             let debugging3 = regBit "debugging_3"
             let debugRead2 = regBit "debug_read_2"
+            let debugOwn2 = regBit "debug_own_2"
+            let debugOwn3 = regBit "debug_own_3"
             let woke2 = regBit "woke_2"
             let hold2 = wireBit "stage_2_held"
             bnot hold2 ==> canTake
@@ -1130,6 +1141,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 beatCell ==> cell2
                 debugTake ==> debugging2
                 (debugTake &&& eq debugKind 3UL) ==> debugRead2
+                (debugTake &&& eq debugKind 3UL &&& debugOwn) ==> debugOwn2
                 wakeValid ==> woke2)
 
             mux stays slot3 slot2 ==> turnSlotNext
@@ -1157,6 +1169,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             (stays ||| advances) ==> valid3
             (advances &&& building2) ==> building3
             (advances &&& debugging2) ==> debugging3
+            (advances &&& debugging2 &&& debugOwn2) ==> debugOwn3
 
             If (bnot stays) (fun () ->
                 slot2 ==> slot3
@@ -1385,39 +1398,153 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             // no port's operation has. The place is its low bits, or the
             // top of the stack when bit 6 says so; a read takes a result
             // and a write does not.
-            let own =
-                if program.ownCells = 0 then
+            // The allocators' blocks: one memory, each allocator a range
+            // of it. A slot's thread has one block at most as its own;
+            // where it starts and which allocator it is from are in
+            // registers of the slot, and in a table by the thread's number
+            // for a thread that is put away.
+            let allocators = program.allocators
+            let blockCells = allocators |> List.sumBy (fun allocator -> allocator.cells * allocator.blocks)
+            let blockBits = max 1 (bitsToHold blockCells)
+            let allocatorBits = max 1 (bitsToHold allocators.Length)
+            let blockAts = [ for slot in 0 .. slots - 1 -> reg $"block_at_%d{slot}" blockBits ]
+            let blockHases = [ for slot in 0 .. slots - 1 -> regBit $"block_has_%d{slot}" ]
+            let blockOfs = [ for slot in 0 .. slots - 1 -> reg $"block_of_%d{slot}" allocatorBits ]
+            let blockAt = wire "block_at" blockBits
+            selectIndexed slot3 [ for at in blockAts -> at :> Expr ] ==> blockAt
+            let blockHas = wireBit "block_has"
+            selectIndexed slot3 [ for has in blockHases -> has :> Expr ] ==> blockHas
+            let blockOf = wire "block_of" allocatorBits
+            selectIndexed slot3 [ for from in blockOfs -> from :> Expr ] ==> blockOf
+            let isOwnBlock = wireBit "is_own_block"
+            let ownBlockTakes = wireBit "own_block_takes"
+            let ownBlockNow = wireBit "own_block_now"
+            let ownBlockFaults = wireBit "own_block_faults"
+            let blockTaken = wire "own_block_taken" blockBits
+            let blockFrom = wire "own_block_from" allocatorBits
+
+            let ownMemory =
+                if allocators.IsEmpty then
+                    lit 0UL 1 ==> isOwnBlock
+                    lit 0UL 1 ==> ownBlockNow
+                    lit 0UL 1 ==> ownBlockFaults
+                    lit 0UL blockBits ==> blockTaken
+                    lit 0UL allocatorBits ==> blockFrom
                     None
                 else
+                    let named' = [ for index in 0 .. allocators.Length - 1 -> named (indexOf (OwnBlock index)) ]
+                    (isExternal &&& anyOf [ for index in 0 .. allocators.Length - 1 -> indexOf (OwnBlock index) ]) ==> isOwnBlock
+                    named' |> List.indexed |> List.fold (fun chosen (index, is) -> mux is (lit (uint64 index) allocatorBits) chosen) (lit 0UL allocatorBits) ==> blockFrom
+
+                    // Each allocator's free blocks: those never used, counted
+                    // out, and those given back, in a ring read one ahead.
+                    let states =
+                        [ for index, allocator in List.indexed allocators ->
+                              let start = allocators |> List.take index |> List.sumBy (fun earlier -> earlier.cells * earlier.blocks)
+                              let ringBits = max 1 (bitsToHold allocator.blocks)
+                              let countBits = bitsToHold (allocator.blocks + 1)
+                              let fresh = reg $"block_fresh_%d{index}" countBits
+                              let freshAt = reg $"block_fresh_at_%d{index}" blockBits
+                              let head = reg $"block_free_head_%d{index}" ringBits
+                              let tail = reg $"block_free_tail_%d{index}" ringBits
+                              let count = reg $"block_free_count_%d{index}" countBits
+                              let fetched = regBit $"block_free_fetched_%d{index}"
+                              let ring = memoryOf build.ring $"block_free_%d{index}" ringBits blockBits
+                              let freshLeft = wireBit $"block_fresh_left_%d{index}"
+                              bnot (eq fresh (uint64 allocator.blocks)) ==> freshLeft
+                              let takes = wireBit $"block_takes_%d{index}"
+                              (ownBlockTakes &&& eq blockFrom (uint64 index)) ==> takes
+                              let pops = wireBit $"block_free_pops_%d{index}"
+                              (takes &&& bnot freshLeft) ==> pops
+                              let pushes = wireBit $"block_free_pushes_%d{index}"
+                              (ends &&& blockHas &&& eq blockOf (uint64 index)) ==> pushes
+                              let read = readOf build.ring ring $"block_free_read_%d{index}" blockBits (mux pops (head + 1UL) head)
+                              memWrite ring tail blockAt pushes
+                              If pushes (fun () -> (tail + 1UL) ==> tail)
+                              If pops (fun () -> (head + 1UL) ==> head)
+
+                              If (takes &&& freshLeft) (fun () ->
+                                  (fresh + 1UL) ==> fresh
+                                  (freshAt + lit (uint64 allocator.cells) blockBits) ==> freshAt)
+
+                              ifElse
+                                  [ pushes &&& bnot pops, (fun () -> (count + 1UL) ==> count)
+                                    pops &&& bnot pushes, (fun () -> (count - 1UL) ==> count) ]
+
+                              ifElse
+                                  [ pops, (fun () -> bnot (lt count (lit 2UL countBits)) ==> fetched)
+                                    bnot fetched, (fun () -> bnot (eq count 0UL) ==> fetched) ]
+
+                              let ready = freshLeft ||| fetched
+                              let none = bnot freshLeft &&& eq count 0UL
+                              let taken = mux freshLeft (lit (uint64 start) blockBits + freshAt) read
+                              ready, none, taken ]
+
+                    let pick (of': Expr * Expr * Expr -> Expr) = selectIndexed blockFrom ([ for state in states -> of' state ] @ List.replicate ((1 <<< allocatorBits) - states.Length) (of' states.Head))
+                    let ready = wireBit "own_block_ready"
+                    pick (fun (ready, _, _) -> ready) ==> ready
+                    let none = wireBit "own_block_none"
+                    pick (fun (_, none, _) -> none) ==> none
+                    pick (fun (_, _, taken) -> taken) ==> blockTaken
+                    // A thread has one block; taking one with none left,
+                    // or a second, stops it.
+                    (isOwnBlock &&& (none ||| blockHas)) ==> ownBlockFaults
+                    (isOwnBlock &&& (ready ||| none ||| blockHas)) ==> ownBlockNow
+                    Some(memoryOf build.blocks "own_cells" blockBits cellWidth)
+
+            // An own cell: a cell of the thread's block, read or written by
+            // an instruction of its own. The place is the instruction's low
+            // bits, or the top of the stack when bit 6 says so; a read takes
+            // a result and a write does not. The memory answers a cycle
+            // after it is addressed. A read whose place is in the
+            // instruction is asked for while the instruction before it
+            // runs, and takes one cycle; where that was not done, and for
+            // a place on the stack, the read's first cycle addresses the
+            // memory and its second has the cell. A place outside the
+            // block, or a thread with no block, is the thread's fault.
+            let own =
+                match ownMemory with
+                | None -> None
+                | Some memory ->
                     let isOwn = wireBit "is_own_cell"
                     (isExternal &&& flag 7) ==> isOwn
                     let reads = wireBit "own_reads"
                     (isOwn &&& takesResult) ==> reads
                     let writes = wireBit "own_writes"
                     (isOwn &&& bnot takesResult) ==> writes
-                    let inInstruction = min dataBits 6
-                    let place = wire "own_place" dataBits
-                    mux (flag 6) (slice (dataBits - 1) 0 top) (pad dataBits (slice (inInstruction - 1) 0 instruction)) ==> place
-                    let aims = wireBit "own_aims"
+                    let place = wire "own_place" cellWidth
+                    mux (flag 6) top (pad cellWidth (slice (ownPlaceWidth - 1) 0 instruction)) ==> place
+                    let limit = wire "own_limit" cellWidth
 
-                    let aimed =
-                        match build.ownRead with
-                        | WithTheStack ->
-                            let aimed = regBit "own_aimed"
-                            (reads &&& bnot aimed) ==> aims
-                            Some aimed
-                        | Apart ->
-                            lit 0UL 1 ==> aims
-                            None
+                    selectIndexed blockOf ([ for allocator in allocators -> lit (uint64 allocator.cells) cellWidth ] @ List.replicate ((1 <<< allocatorBits) - allocators.Length) (lit 0UL cellWidth))
+                    ==> limit
+
+                    let faults = wireBit "own_faults"
+                    (isOwn &&& (bnot blockHas ||| bnot (lt place limit))) ==> faults
+                    let at = wire "own_at" blockBits
+                    (blockAt + (if cellWidth >= blockBits then slice (blockBits - 1) 0 place else pad blockBits place)) ==> at
+                    let aims = wireBit "own_aims"
+                    let aimed = regBit "own_aimed"
+                    let asked = regBit "own_asked"
+                    let askedSlot = reg "own_asked_slot" slotBits
+                    let askedPlace = reg "own_asked_place" ownPlaceWidth
+                    let askedHit = wireBit "own_asked_hit"
+                    (asked &&& eq askedSlot slot3 &&& eq askedPlace (slice (ownPlaceWidth - 1) 0 instruction) &&& bnot (flag 6)) ==> askedHit
+                    (reads &&& bnot aimed &&& bnot askedHit &&& bnot faults) ==> aims
 
                     Some
                         { is = isOwn
                           reads = reads
                           writes = writes
-                          place = place
+                          at = at
                           onTop = flag 6
                           aims = aims
                           aimed = aimed
+                          asked = asked
+                          askedSlot = askedSlot
+                          askedPlace = askedPlace
+                          faults = faults
+                          memory = memory
                           cell = wire "own_cell" cellWidth }
 
             let withOwn (pick: OwnPath -> Expr) (rest: Expr) =
@@ -1426,7 +1553,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 | None -> rest
 
             let isImmediate = wireBit "is_immediate"
-            withOwn (fun path -> path.is) (isOwnName ||| isOwnCore ||| isEnd ||| isBound) ==> isImmediate
+            withOwn (fun path -> path.is) (isOwnName ||| isOwnCore ||| isEnd ||| isBound ||| ownBlockNow) ==> isImmediate
             let isPut = wireBit "is_put"
             anyOf puts ==> isPut
             let isLaterTake = wireBit "is_later_take"
@@ -2267,13 +2394,16 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             pad cellWidth pc ==> seen[0]
             top ==> seen[1]
             pad cellWidth dataPointer ==> seen[2]
-            next ==> seen[3]
+            (match own with
+             | Some path -> mux debugOwn3 path.cell next
+             | None -> next)
+            ==> seen[3]
             pad cellWidth returnPointer ==> seen[4]
             returnTop ==> seen[5]
             // A read says, above the two bits, which thread the slot holds.
             (match borrowers with
-             | Some _ -> pad cellWidth (cat threads.number (cat debugAlive awaiting))
-             | None -> pad cellWidth (cat debugAlive awaiting))
+             | Some _ -> cat blockHas (pad (cellWidth - 1) (cat threads.number (cat debugAlive awaiting)))
+             | None -> cat blockHas (pad (cellWidth - 1) (cat debugAlive awaiting)))
             ==> seen[6]
             let boundTo = wire "destination_address" cellWidth
             bound |> List.fold (fun chosen (is, address) -> mux is address chosen) (lit 0UL cellWidth) ==> boundTo
@@ -2334,6 +2464,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                     ownName
                     (mux (isExternal &&& isOwnCore) ownCore (mux (isExternal &&& isBound) boundTo (mux (isExternal &&& takesResult) answerCell computed))))
             |> ownOr (fun path rest -> mux path.reads (mux path.aims top path.cell) rest)
+            |> fun rest -> mux isOwnBlock top rest
             ==> newTop
 
             let dataMove = wire "data_move" 2
@@ -2374,7 +2505,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                           takesMessage
                           (lt (lit (uint64 kind.depths.data) (max dataBits dropBits + 1)) pointerTaken ||| bnot (slice (answerWidth - 1) (answerWidth - 1) answer))
                           (leaves dataMove dataPointer kind.depths.data))
-                  ||| leaves returnMove returnPointer kind.depths.returns))
+                  ||| leaves returnMove returnPointer kind.depths.returns
+                  ||| withOwn (fun path -> path.faults) ownBlockFaults))
             ==> overruns
 
             (runs &&& bnot overruns) ==> completes
@@ -2421,8 +2553,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             |> withOwn (fun path -> completes &&& path.aims)
             ==> stays
 
-            own
-            |> Option.iter (fun path -> path.aimed |> Option.iter (fun aimed -> (completes &&& path.aims) ==> aimed))
+            own |> Option.iter (fun path -> (completes &&& path.aims) ==> path.aimed)
             // A debug turn for the very thread the third stage is running
             // waits a cycle, for that thread's record to be written.
             (valid2 &&& (stays ||| (debugging2 &&& turnThere &&& eq slot2 slot3))) ==> hold2
@@ -2441,19 +2572,85 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             // and the write is the thread creator's.
             // A thread that parks in `receive` puts its top where a push
             // would, and the mailbox machine writes the message above it.
-            let dataWriteAt = mux (stacks ||| receiveParks) pushedPointer (dataPointerNext |> ownOr (fun path rest -> mux path.writes path.place rest))
-            let dataWritten = top |> ownOr (fun path rest -> mux (path.writes &&& path.onTop &&& bnot stacks) next rest)
-            let dataWrites = withOwn (fun path -> completes &&& path.writes) ((completes &&& writesNext) ||| stacks ||| receiveParks)
+            let dataWriteAt = mux (stacks ||| receiveParks) pushedPointer dataPointerNext
+            let dataWrites = (completes &&& writesNext) ||| stacks ||| receiveParks
 
-            writeApart "data" threads.dataBuffers dataBits (cat slot3 dataWriteAt) dataWritten dataWrites threads.writesData [ delivering ]
+            writeApart "data" threads.dataBuffers dataBits (cat slot3 dataWriteAt) top dataWrites threads.writesData [ delivering ]
 
-            // The cell read: what the stack's read brings a cycle after it
-            // was aimed, or a read of the slot's stack on its own.
+            // An own cell is read a cycle after its first cycle addresses
+            // it, and written in the cycle its instruction completes: the
+            // top, or the cell under it when the place is the top.
             own
             |> Option.iter (fun path ->
-                match build.ownRead with
-                | WithTheStack -> next ==> path.cell
-                | Apart -> selectIndexed slot3 [ for memory in threads.dataBuffers -> memRead memory path.place ] ==> path.cell)
+                // A debug read that waits in the second stage has the
+                // memory's read whenever the third is not addressing it;
+                // a thread that addresses it keeps the third stage, so
+                // the read is the debug port's the cycle before it moves
+                // up.
+                let debugAt = selectIndexed slot2 [ for at in blockAts -> at :> Expr ] + slice (blockBits - 1) 0 debugOwnPlace
+                let debugHas = wireBit "own_debug_has"
+                (valid2 &&& debugOwn2 &&& bnot path.aims) ==> debugHas
+
+                // The instruction after the one that runs, as the code
+                // has it. When it reads a named own cell and the thread
+                // keeps the stage, the memory is addressed for it now.
+                let ahead = readOf build.code code "fetched_ahead" instructionWidth (fetch + 1UL)
+                let aheadReads = wireBit "own_ahead_reads"
+
+                (bnot (slice 15 15 ahead) &&& eq (slice 14 13 ahead) 3UL &&& slice 12 12 ahead &&& slice 7 7 ahead &&& slice 10 10 ahead &&& bnot (slice 6 6 ahead))
+                ==> aheadReads
+
+                let aheadPlace = slice (ownPlaceWidth - 1) 0 ahead
+                let aheadAt = wire "own_ahead_at" blockBits
+                (blockAt + (if blockBits >= ownPlaceWidth then pad blockBits aheadPlace else slice (blockBits - 1) 0 aheadPlace)) ==> aheadAt
+                let asking = wireBit "own_asking"
+                (completes &&& stays &&& aheadReads &&& blockHas &&& bnot path.aims &&& bnot debugHas &&& bnot ownBlockTakes) ==> asking
+                asking ==> path.asked
+
+                If asking (fun () ->
+                    slot3 ==> path.askedSlot
+                    aheadPlace ==> path.askedPlace)
+
+                // A cell written in the cycle it is asked for is handed
+                // over as written: the memory would bring what it held.
+                let written = wire "own_written" cellWidth
+                mux path.onTop next top ==> written
+                let handed = regBit "own_handed"
+                let handedCell = reg "own_handed_cell" cellWidth
+                (asking &&& path.writes &&& eq path.at aheadAt) ==> handed
+                written ==> handedCell
+                let read = readOf build.blocks path.memory "own_read" cellWidth (mux path.aims path.at (mux debugHas debugAt (mux asking aheadAt path.at)))
+                mux handed handedCell read ==> path.cell
+                memWrite path.memory path.at written (completes &&& path.writes))
+
+            // A block taken is the slot's thread's own; a thread made
+            // has none; a thread that ends gives its block back.
+            (completes &&& isOwnBlock) ==> ownBlockTakes
+            let blockTable = memoryOf build.tables "thread_block" numberBits (1 + allocatorBits + blockBits)
+
+            memWrite
+                blockTable
+                (mux starts threads.madeNumber threads.number)
+                (mux starts (lit 0UL (1 + allocatorBits + blockBits)) (cat (lit 1UL 1) (cat blockFrom blockTaken)))
+                (starts ||| ownBlockTakes)
+
+            let blockOfThread = readOf build.tables blockTable "thread_block_read" (1 + allocatorBits + blockBits) threads.thread
+
+            for slot in 0 .. slots - 1 do
+                let here = eq slot3 (uint64 slot)
+
+                ifElse
+                    [ ownBlockTakes &&& here,
+                      (fun () ->
+                          blockTaken ==> blockAts[slot]
+                          blockFrom ==> blockOfs[slot]
+                          1UL ==> blockHases[slot])
+                      (starts ||| ends) &&& here, (fun () -> 0UL ==> blockHases[slot])
+                      threads.arrives &&& eq threads.slot (uint64 slot),
+                      (fun () ->
+                          slice (blockBits - 1) 0 blockOfThread ==> blockAts[slot]
+                          slice (allocatorBits + blockBits - 1) blockBits blockOfThread ==> blockOfs[slot]
+                          slice (allocatorBits + blockBits) (allocatorBits + blockBits) blockOfThread ==> blockHases[slot]) ]
 
             let returnCell = wire "return_cell" cellWidth
             mux isCall (pad cellWidth following) top ==> returnCell
@@ -2465,7 +2662,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             top ==> nextCell
             (stays &&& writesReturn) ==> returnKept
             returnCell ==> returnKeptCell
-            mux stays (cat slot3 (dataPointerNext |> ownOr (fun path rest -> mux path.aims path.place rest))) (cat slot2 (mux debugRead2 debugIndex (dataPointerOf recordRead))) ==> nextAt
+            mux stays (cat slot3 dataPointerNext) (cat slot2 (mux debugRead2 debugIndex (dataPointerOf recordRead))) ==> nextAt
             mux stays (cat slot3 returnPointerNext) (cat slot2 (mux debugRead2 debugReturnIndex (returnPointerOf recordRead))) ==> returnTopAt
             mux stays (slice (fetchBits - 1) 0 nextPc) (slice (fetchBits - 1) 0 recordRead) ==> fetch
             // The part of a record that says which thread its slot holds:
@@ -2496,7 +2693,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                              (kept (pack (mux (eq debugKind 2UL) debugAddress pc) top dataPointer returnPointer (zero 1) generation)))
                  <| mux
                     starts
-                    (started (pack builtPc (zero cellWidth) (lit (uint64 program.ownCells) dataBits) (zero returnBits) (zero 1) startedAt))
+                    (started (pack builtPc (zero cellWidth) (zero dataBits) (zero returnBits) (zero 1) startedAt))
                     (mux
                         stacks
                         (kept (pack pc cell3 pushedPointer returnPointer (zero 1) generation))
@@ -2780,6 +2977,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let evicts = wireBit "away_evicts"
             (quiet &&& bnot brings &&& noneFree &&& (bnot (eq readyCount 0UL) ||| starved) &&& roomy &&& (anyAsleep ||| anyRipe)) ==> evicts
             is 2UL ==> threads.backAsks
+            is 3UL ==> threads.arrives
             (is 7UL ||| is 11UL) ==> threads.leaveAsks
             let taking = pack pc top dataPointer returnPointer (zero 1) generation
             let victimOccupied = selectIndexed threads.slot occupied

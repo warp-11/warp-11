@@ -157,7 +157,9 @@ type ThreadSeen =
       /// The slot holds a thread.
       alive: bool
       /// The number of the thread the slot holds.
-      number: int }
+      number: int
+      /// The thread has taken a block as its own.
+      owns: bool }
 
 /// The words a source defines, in order: what follows each `:`.
 let definedIn (source: string) : string list =
@@ -235,7 +237,7 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
         | None -> raise (ForthError $"'{word}' is not in the core's code")
 
     let read (slot: int) (index: int) : ThreadSeen =
-        command [ Command.read; uint64 slot; uint64 index ]
+        command [ Command.read; uint64 slot; uint64 (uint32 index) &&& ((1UL <<< kind.cellWidth) - 1UL) ]
 
         match link.Answer() with
         | [ _; pc; top; pointer; cell; returnPointer; returnCell; state ] ->
@@ -247,7 +249,8 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
               returnCell = returnCell
               waiting = state &&& 1UL <> 0UL
               alive = state &&& 2UL <> 0UL
-              number = int (state >>> 2) }
+              number = int ((state &&& ((1UL <<< (kind.cellWidth - 1)) - 1UL)) >>> 2)
+              owns = state >>> (kind.cellWidth - 1) <> 0UL }
         | other -> failwith $"the core answered a read with %A{other}"
 
     /// The slot of the thread a break names. The name says the thread's
@@ -298,14 +301,10 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
     /// The session's thread as a break names it, once it has been started.
     let mutable threadNamed: int option = None
 
-    /// A thread's own cells are words 1 to their count of its data stack,
-    /// and what it pushes is above them.
     let stackOf (slot: int) : uint64 list =
-        let owned = program.ownCells
-
         match read slot 0 with
-        | seen when seen.dataPointer <= owned -> []
-        | seen -> [ for index in owned + 2 .. seen.dataPointer -> (read slot index).dataCell ] @ [ seen.top ]
+        | seen when seen.dataPointer = 0 -> []
+        | seen -> [ for index in 2 .. seen.dataPointer -> (read slot index).dataCell ] @ [ seen.top ]
 
     /// Source added to what the core runs: every word it defines is laid
     /// in the core's code for good. Returns those words.
@@ -340,9 +339,12 @@ type Session(link: DebugLink, kind: ForthKind, build: ForthBuild, source: string
     member _.OwnCells(slot: int) : (string * uint64) list =
         let named = program.owned |> List.sortBy snd
 
-        [ for place in 1 .. program.ownCells ->
-              let name, start = named |> List.filter (fun (_, start) -> start <= place) |> List.last
-              (if start = place then name else $"{name} +%d{place - start}"), (read slot place).dataCell ]
+        if not (read slot 0).owns then
+            []
+        else
+            [ for place in 0 .. program.ownCells - 1 ->
+                  let name, start = named |> List.filter (fun (_, start) -> start <= place) |> List.last
+                  (if start = place then name else $"{name} +%d{place - start}"), (read slot ((1 <<< (kind.cellWidth - 1)) ||| place)).dataCell ]
 
     /// Instructions in the core's code now.
     member _.CodeSize: int = program.instructions.Length

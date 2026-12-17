@@ -71,6 +71,9 @@ type private Parsed =
       constants: (string * int64) list
       /// A thread's own cells by name, each with how many it is.
       owned: (string * int) list
+      /// Allocators by name, each with the cells of a block and how many
+      /// blocks a core has.
+      allocators: Allocator list
       /// The model's interface, in the order written, each with its line.
       widgets: (Widget * int) list }
 
@@ -166,6 +169,14 @@ let private parse (source: string) : Parsed =
             match pending, forever with
             | [ value, _ ], None -> top rest { parsed with constants = parsed.constants @ [ name.text, value ] } [] None
             | _ -> refuse word.line "`constant` needs one number before it"
+        | { text = "allocator" } as word :: name :: rest ->
+            match pending, forever with
+            | [ cells, _; blocks, _ ], None when cells >= 1L && blocks >= 1L ->
+                if parsed.allocators.Length = allocatorsMost then
+                    refuse word.line $"`allocator {name.text}` is one more than the %d{allocatorsMost} a program may declare"
+
+                top rest { parsed with allocators = parsed.allocators @ [ { name = name.text; cells = int cells; blocks = int blocks } ] } [] None
+            | _ -> refuse word.line $"`allocator {name.text}` needs two numbers before it, the cells of a block and how many blocks a core has: `24 64 allocator {name.text}`"
         | { text = "own" } as word :: name :: rest ->
             let cells =
                 match pending, forever with
@@ -213,7 +224,7 @@ let private parse (source: string) : Parsed =
             | None ->
                 refuse token.line $"'{token.text}' outside a definition; a program is definitions, `variable`, `constant`, `own` and the words of a model's interface"
 
-    top (tokenize source) { definitions = []; variables = []; constants = []; owned = []; widgets = [] } [] None
+    top (tokenize source) { definitions = []; variables = []; constants = []; owned = []; allocators = []; widgets = [] } [] None
 
 /// What using a word does to the stacks, as the caller sees it.
 type private Effect =
@@ -350,7 +361,7 @@ let private literal (cellWidth: int) (value: int64) : Instruction list * int =
 
 /// Fuse the pairs that are one construct: a port with its `in` or `out`,
 /// and `?dup` with the test that settles which depth it left.
-let private fuse (kind: ForthKind) (owned: string list) (body: Token list) : Token list =
+let private fuse (kind: ForthKind) (owned: string list) (allocators: string list) (body: Token list) : Token list =
     let rec go (tokens: Token list) =
         match tokens with
         | first :: second :: third :: rest when first.text = "?dup" && second.text = "0=" && third.text = "if" ->
@@ -365,6 +376,8 @@ let private fuse (kind: ForthKind) (owned: string list) (body: Token list) : Tok
         // An own cell named where it is read or written is one instruction
         // that carries its place.
         | first :: second :: rest when List.contains first.text owned && (second.text = "own@" || second.text = "own!") ->
+            { first with text = $"{first.text} {second.text}" } :: go rest
+        | first :: second :: rest when List.contains first.text allocators && second.text = "own-block" ->
             { first with text = $"{first.text} {second.text}" } :: go rest
         | first :: second :: rest ->
             match findPort kind first.text, second.text with
@@ -436,10 +449,10 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         | _ ->
             raise (ForthError $"the program has variables, and core kind '{kind.name}' has no read-write window called '{dataWindow}' to keep them in")
 
-    // An own cell's place is its address in the thread's data stack, whose
-    // word zero is never used.
+    // An own cell's place is counted from the start of the thread's own
+    // block.
     let owned =
-        (([], 1), user.owned)
+        (([], 0), user.owned)
         ||> List.fold (fun (placed, next) (name, cells) -> placed @ [ name, int64 next ], next + cells)
         |> fst
         |> Map.ofList
@@ -453,7 +466,17 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         if Map.containsKey name definitions || Map.containsKey name constants || Map.containsKey name variables then
             raise (ForthError $"'{name}' is an own cell and also a word, a constant or a variable; one of them needs another name")
 
-    let ownedMost = (1 <<< ownPlaceWidth) - 1
+    let ownedMost = 1 <<< ownPlaceWidth
+
+    for index, allocator in List.indexed user.allocators do
+        if user.allocators |> List.take index |> List.exists (fun earlier -> earlier.name = allocator.name) then
+            raise (ForthError $"`allocator {allocator.name}` is written more than once")
+
+        if Map.containsKey allocator.name definitions || Map.containsKey allocator.name constants || Map.containsKey allocator.name variables || Map.containsKey allocator.name owned then
+            raise (ForthError $"'{allocator.name}' is an allocator and also a word, a constant, a variable or an own cell; one of them needs another name")
+
+    if ownedCells > 0 && user.allocators.IsEmpty then
+        raise (ForthError "the program declares own cells and no allocator for a thread to take them from: `24 64 allocator small`, and `small own-block` where a thread begins")
 
     if ownedCells > ownedMost then
         raise (ForthError $"the program has %d{ownedCells} own cells; an instruction can place %d{ownedMost}")
@@ -711,6 +734,15 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                     { b with calls = name :: b.calls }
                 | (WithOpen _, _), None -> refuse line $"`spawn {name}`: '{name}' is not a word of this program"
                 | _ -> mismatch "spawn" "with"
+            | text when text.EndsWith " own-block" ->
+                let name = text.Substring(0, text.Length - 10)
+                let index = user.allocators |> List.findIndex (fun allocator -> allocator.name = name)
+
+                if user.allocators[index].cells < ownedCells then
+                    refuse line $"`{text}`: a block of '{name}' is %d{user.allocators[index].cells} cells and the program's own cells are %d{ownedCells}"
+
+                b |> emit [ builtIn line (OwnBlock index) ]
+            | "own-block" -> refuse line "`own-block` needs the allocator's name before it: `small own-block`"
             | "own@"
             | "own!" when ownedCells = 0 -> refuse line $"`{item.text}` reaches a cell the program declares with `own`, and it declares none"
             | "own@" -> b |> emit [ Fixed(Own { writes = false; place = None; returns = false }) ] |> apply line "own@" (simple 1 1) 0
@@ -817,7 +849,7 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                     | None -> refuse line $"'{text}' is not a word, a number or a port of core kind '{kind.name}'"
 
         let built =
-            (fuse kind (List.map fst user.owned) definition.body)
+            (fuse kind (List.map fst user.owned) [ for allocator in user.allocators -> allocator.name ] definition.body)
             |> List.fold
                 token
                 { emitted = []
@@ -942,7 +974,7 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         raise (ForthError $"the program is %d{instructions.Length} instructions and a core holds %d{1 <<< addressWidth}")
 
     { instructions = instructions
-      dataDepth = ownedCells + (spawnedDepths |> Seq.map fst |> Seq.fold max (max 1 entry.effect.peak))
+      dataDepth = spawnedDepths |> Seq.map fst |> Seq.fold max (max 1 entry.effect.peak)
       returnDepth = spawnedDepths |> Seq.map snd |> Seq.fold max (max 1 entry.effect.returnPeak)
       words = [ for name in order -> name, starts[name] ]
       messageCells = longestMessage.Value
@@ -950,6 +982,7 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
       kernels = kernels
       owned = [ for name, _ in user.owned -> name, int owned[name] ]
       ownCells = ownedCells
+      allocators = user.allocators
       variables =
         [ for index, name in List.indexed user.variables ->
               let start =

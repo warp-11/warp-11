@@ -62,7 +62,7 @@ let private turnOperands = [ "asker"; "won"; "before"; "after"; "seed" ] @ score
 let private turnResults = scoreNames @ [ "seed"; "chosen"; "choice" ]
 
 let private depthsOf (game: CoresGame) =
-    { data = 47
+    { data = 31
       returns = 15
       mailbox =
         2 * max (berths game) game.cores + 4
@@ -131,6 +131,7 @@ own after                    \ scratch: what they say of the round to come
   with choice own@ boss own@ send ;
 
 : trader ( boss table choice chosen seed -- )
+  room own-block
   seed own!  chosen own!  choice own!  {halvings}table own!  boss own!
   0 score own!  {zeroes}
   with self choice own@ boss own@ send
@@ -258,6 +259,7 @@ let sourceOf (game: CoresGame) (start: int) : string =
 \ passes it on to the two under it, then tells its traders, and answers
 \ the one above with how many chose 1 on its core and under it.
 """
+    + traderRoom (berths game + 2)
     + (match game.turns with
        | InForth -> traderSource
        | ByUnit -> unitTraderSource)
@@ -377,9 +379,8 @@ let buildOf (game: CoresGame) : ForthBuild =
         answers = InLutMemory
         ring = InLutMemory
         tables = InLutMemory
-        ownRead = Apart
         threads = max threads (1 <<< bitsToHold game.slots)
-        store = 32 * threads
+        store = 16 * threads
         stay = 1024
         mailPool = max (4 * threads) (2 * (depthsOf game).mailbox)
         nodeBits = max 4 (bitsToHold (max (game.cores + 1) (nodesOf game)))

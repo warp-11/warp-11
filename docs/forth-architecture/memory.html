@@ -59,6 +59,9 @@
 <tr><td><code>thread_saved</code></td><td class="n">64 × 72</td><td><code>tables</code></td><td>thread number</td><td>The record of a thread that is put away, and where its stacks' last cell is in the store.</td></tr>
 <tr><td><code>ready_ring</code></td><td class="n">64 × 6</td><td><code>ring</code></td><td><code>ready_head</code>, <code>ready_tail</code></td><td>Threads that are put away and have a reason to run.</td></tr>
 <tr><td><code>stack_store</code></td><td class="n">1,024 × 42</td><td><code>stackStore</code></td><td>a cell's place</td><td>A cell of a stack that is put away, and the place of the cell saved before it.</td></tr>
+<tr><td><code>own_cells</code></td><td class="n">a program's blocks: 64 × 16 cells × 32 in the Minority Game</td><td><code>blocks</code></td><td>a block's start and a place in it</td><td>Every thread's own cells, a block each. Since 2026-12-16, simulator. See <a href="instructions.html#own">Instructions</a>.</td></tr>
+<tr><td><code>block_free_k</code></td><td class="n">an allocator's blocks × the bits of a block's start</td><td><code>ring</code></td><td><code>block_free_head_k</code>, <code>block_free_tail_k</code></td><td>Blocks of allocator <i>k</i> that were given back.</td></tr>
+<tr><td><code>thread_block</code></td><td class="n">a word a thread</td><td><code>tables</code></td><td>thread number</td><td>Whether the thread has a block, which allocator it is from and where it starts, for a thread that is put away.</td></tr>
 <tr><td><code>send_ring</code></td><td class="n">8 × 47</td><td><code>ring</code></td><td><code>send_ring_head</code>, <code>send_ring_tail</code></td><td>A word for each thread parked in a send: its slot, its top, its data pointer, the count of cells and whether it is a spawn. It replaces the registers that held a message being made.</td></tr>
 </table>
 </div>
