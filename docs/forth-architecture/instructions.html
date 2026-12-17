@@ -179,21 +179,46 @@
 <tr><th>Source</th><th>What it is</th><th>What it compiles to</th><th>Cycles</th></tr>
 <tr><td><code>16 64 allocator room</code></td><td>Outside a definition: an allocator whose blocks are 16 cells, 64 of them on every core. A program has up to four.</td><td>Nothing in the code. The core is built with the memory and the allocator.</td><td></td></tr>
 <tr><td><code>room own-block</code></td><td>Take a block of <code>room</code> as this thread's own. The block goes back to its allocator when the thread ends.</td><td>One instruction that names the allocator.</td><td>1</td></tr>
-<tr><td><code>own score</code>, <code>5 own scores</code></td><td>Outside a definition: one cell, or a run of cells, by its place in the block, counted from 0. A program has up to 64.</td><td>Nothing. The name alone, in a definition, is a literal of the cell's place.</td><td></td></tr>
+<tr><td><code>own score</code>, <code>5 own scores</code></td><td>Outside a definition: one cell, or a run of cells, by its place in the block, counted from 0. An instruction names one of the first 32.</td><td>Nothing. The name alone, in a definition, is a literal of the cell's place.</td><td></td></tr>
 <tr><td><code>score own@</code></td><td>Read a named cell onto the stack.</td><td>One own-cell instruction with the place in it.</td><td>1 when it follows the instruction before it in order, else 2</td></tr>
 <tr><td><code>score own!</code></td><td>Write the top of the stack to a named cell and drop it.</td><td>One own-cell instruction with the place in it.</td><td>1</td></tr>
 <tr><td><code>scores 2 + own@</code></td><td>Read the cell at a place worked out on the stack. The cell takes the place's place.</td><td>One own-cell instruction with <i>place on top</i>, after whatever made the place.</td><td>2</td></tr>
 <tr><td><code>scores 2 + own!</code></td><td>Write the cell under the top to the place on top, and drop both.</td><td>One own-cell instruction with <i>place on top</i>, then a drop.</td><td>2</td></tr>
 </table></div>
 <p><b>What stops a thread</b> (the core's fault, as a stack overrun does): <code>own@</code> or <code>own!</code> before the thread has taken a block; a place outside the block; <code>own-block</code> when the allocator has no block left; a second <code>own-block</code>. A block is not cleared: a thread finds in it what the thread before left, and sets its own.</p>
-<p>The compiler refuses a program that declares own cells and no allocator, an <code>own-block</code> from an allocator whose blocks are smaller than the program's own cells, more than 64 own cells, an own cell or an allocator with the name of a word, and <code>own@</code> or <code>own!</code> in a program that declares none. The own cells are one set for the whole program; a set for each kind of actor is decided and not built.</p>
+<p>The compiler refuses a program that declares own cells and no allocator, a named cell past the first 32 of its block, an own cell or an allocator with the name of a word, and <code>own@</code> or <code>own!</code> in a program that declares none. A set of cells for each kind of actor is a <a href="#records">record</a>.</p>
+
+<h3 id="blocks">A block for anything else</h3>
+<p>Built in the simulator on 2026-12-16, not on a board. A program takes a block from the same allocators for whatever it likes, and reaches it by a <b>handle</b>: a cell with this core's number at the top, a mark under it, and where the block starts in the low bits.</p>
+<div class="scroll"><table>
+<tr><th>Source</th><th>Stack</th><th>What it compiles to</th><th>Cycles</th></tr>
+<tr><td><code>room allocate</code></td><td>( -- block )</td><td>One instruction that names the allocator.</td><td>1</td></tr>
+<tr><td><code>block@</code></td><td>( block place -- cell )</td><td>Two: one adds the place to the handle and checks it, one reads the cell at that address.</td><td>3</td></tr>
+<tr><td><code>block!</code></td><td>( cell block place -- )</td><td>Three: the checked add, the write, a drop.</td><td>3</td></tr>
+<tr><td><code>free</code></td><td>( block -- )</td><td>One instruction. It is never the instruction a thread ends in.</td><td>1</td></tr>
+</table></div>
+<p>A handle can be sent to another thread of the same core in a message, and that thread can read, write and give back the block: nothing says whose a block is. On another core the handle stops the thread that uses it.</p>
+<p><b>What stops a thread:</b> a place outside the block; a handle whose number is not this core's, that has no mark, or that is beyond the memory; <code>allocate</code> with no block left; <code>free</code> of what is not a handle. <b>What the core does not check:</b> a block given back twice, a handle used after its block is given back, and an address a program worked out itself from a handle. A block taken and never given back is lost when its thread ends; only a thread's own block goes back by itself.</p>
+
+<h3 id="records">Records, and a block in use</h3>
+<p>Built in the simulator on 2026-12-16. A named own cell is read in one cycle because where its block starts is in a register of the thread's slot and its place is in the instruction. A thread has a second such register: the block it has <b>in use</b>. Named cells of that block are as fast, so a record's fields can be laid over any block.</p>
+<div class="scroll"><table>
+<tr><th>Source</th><th>What it is</th><th>Cycles</th></tr>
+<tr><td><code>record four</code></td><td>Outside a definition: the cells declared after it count their places from 0 again. A program's first cells are a record with no name.</td><td></td></tr>
+<tr><td><code>field first</code>, <code>2 field rest</code></td><td>The same as <code>own</code>: a named place, or a run of places.</td><td></td></tr>
+<tr><td><code>use</code> ( block -- )</td><td>The block whose handle is on top is the one this thread has in use from here on.</td><td>1</td></tr>
+<tr><td><code>first field@</code>, <code>first field!</code></td><td>Read or write a named cell of the block in use.</td><td>1, as <code>own@</code> and <code>own!</code></td></tr>
+<tr><td><code>rest 1 + field@</code></td><td>A cell of the block in use at a place worked out on the stack.</td><td>2</td></tr>
+</table></div>
+<p>A name is good with <code>own@</code> and with <code>field@</code>: it is only a place. Nothing at run time says which record a block is laid out by. An instruction names one of the first 32 cells of a block; a cell past that is reached by its place, and the compiler says so. A thread is stopped by a field with no block in use, a place outside the block in use, and <code>use</code> of what is not this core's handle. A block in use that has since been given back is not caught.</p>
+<p>Each kind of actor has a record of its own this way: the Minority Game's trader and its foreman do, and the foreman's five cells are in a block of its own where they were variables of its core.</p>
 
 <h3 id="own-core">In the core</h3>
 <p>A program with no allocator builds a core with none of this. With one (<code>OwnPath</code> and the lines above it in <code>Layer.fs</code>):</p>
 <ul>
 <li><b>The memory</b> <code>own_cells</code> holds every allocator's blocks, one range each, and is placed by the build's <code>blocks</code> setting. It has one read and one write, both the turn's.</li>
 <li><b>An allocator</b> hands out blocks never used first, counting them (<code>block_fresh_k</code>, <code>block_fresh_at_k</code>), and then blocks given back, from a ring read one ahead (<code>block_free_k</code>), as the mail pool does for cells. <code>own-block</code> completes when the allocator's next block is read, is tried again when it is not yet, and is a fault when there is none.</li>
-<li><b>A thread's block</b>: where it starts, which allocator it is from, and whether there is one are in registers of the thread's slot (<code>block_at_k</code>, <code>block_of_k</code>, <code>block_has_k</code>), and in the table <code>thread_block</code> by the thread's number, from which the slot's registers are loaded when a thread that was put away is brought back. A thread made has none. A thread that ends pushes its block onto its allocator's ring in that turn.</li>
+<li><b>A thread's block</b>: where it starts, which allocator it is from, and whether there is one are in registers of the thread's slot (<code>block_at_k</code>, <code>block_of_k</code>, <code>block_has_k</code>; and <code>use_at_k</code>, <code>use_of_k</code>, <code>use_has_k</code> for the block in use), and in the table <code>thread_block</code> by the thread's number, from which the slot's registers are loaded when a thread that was put away is brought back. A thread made has none. A thread that ends pushes its block onto its allocator's ring in that turn.</li>
 <li><b>The write</b> is done in the cycle of its instruction.</li>
 <li><b>The read</b> waits for the memory, which answers a cycle after it is addressed. So the core reads its code a second time, one address on (<code>fetched_ahead</code>), and has the instruction after the one that runs. When that reads a named own cell and the thread keeps the stage, the memory is addressed for it at once (<code>own_asking</code>). The next cycle the read checks that what was asked was its slot and its place (<code>own_asked_hit</code>) and takes the cell: one cycle. When nothing was asked, or something else (after a jump, a branch taken, a call or a return, at a thread's first instruction of a turn, and always for a place on the stack), the read's first cycle addresses the memory (<code>own_aims</code>) and its second has the cell.</li>
 <li><b>A cell written in the cycle it is asked for</b> is handed over as written (<code>own_handed</code>), since the memory would bring what it held before.</li>

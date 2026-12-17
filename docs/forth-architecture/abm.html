@@ -15,7 +15,7 @@
 <p class="source">Source: <code>hdl/Warp11.Forth/Minority.fs</code> (the game in F#, the trader and the observer in Forth, the board design), <code>hdl/Warp11.Forth/MinorityCores.fs</code> (the game on several cores, and the unit), <code>hdl/Warp11.Forth/reference/netlogo-minority.sh</code> and <code>netlogo-minority.xml</code> (the NetLogo run), <code>runtime/host/src/bin/forth_minority.rs</code> (the board run). The log with every run is <code>hdl/Warp11.Forth/BENCHMARKS.md</code>.</p>
 
 <h2 id="state">Where this stands</h2>
-<p>As of 2026-12-16 sixteen Forth cores on the KV260 run the Minority Game with 501 traders at 22,800 rounds a second: 20.4 times NetLogo on a laptop processor, and 2.5 times the same game written directly in F# on one thread of it. In that build a trader is still a Forth thread, the arithmetic of its turn is done by a hardware unit it sends a message to, a message is sent or received with one instruction while the thread waits off the core, and the foremen are <a href="#tree">a tree</a> that a round goes down and the count comes back up. With the whole turn in Forth the same sixteen cores run 7,640 rounds a second, 6.8 times NetLogo. With 101 traders the builds of that morning, before sending and receiving left the core, ran 44,300 and 23,140. One core runs the game at about half NetLogo's speed. Every core is a soft core at 100 MHz running one instruction a cycle. Not built: a faster clock, more than sixteen cores, and a model whose agents meet each other.</p>
+<p>As of 2026-12-16 sixteen Forth cores on the KV260 run the Minority Game with 501 traders at 26,900 rounds a second: 24.0 times NetLogo on a laptop processor, and 2.9 times the same game written directly in F# on one thread of it. In that build a trader is still a Forth thread, the arithmetic of its turn is done by a hardware unit it sends a message to, a message is sent or received with one instruction while the thread waits off the core, the foremen are <a href="#tree">a tree</a> that a round goes down and the count comes back up, and a trader's own cells are <a href="#blocks">a block of a memory on its core</a> that is not copied when the thread is put away. With the whole turn in Forth the same sixteen cores run 7,640 rounds a second, 6.8 times NetLogo. With 101 traders the builds of that morning, before sending and receiving left the core, ran 44,300 and 23,140. One core runs the game at about half NetLogo's speed. Every core is a soft core at 100 MHz running one instruction a cycle. Not built: a faster clock, more than sixteen cores, and a model whose agents meet each other.</p>
 
 <h2 id="minority">The Minority Game</h2>
 <p>An odd number of traders each choose 0 or 1 every round, and those on the smaller side score. A trader holds 5 strategies, each a table over the last 6 rounds' outcomes, and plays whichever has done best. These are NetLogo's defaults for the model (<code>memory</code> 6, <code>strategies-per-agent</code> 5), and its default population is 501.</p>
@@ -29,6 +29,7 @@
 <tr><td>Warp 11: sixteen Forth cores on the KV260, 100 MHz, a foreman a core</td><td class="n">23,140</td><td class="n">7,640</td><td class="n">not built</td></tr>
 <tr><td>Warp 11: the same sixteen cores, each trader's turn worked out by a unit it sends a message to</td><td class="n">44,300</td><td class="n">20,080</td><td class="n">not built</td></tr>
 <tr><td>Warp 11: the same, the foremen a tree</td><td class="n">not built</td><td class="n">22,800</td><td class="n">not built</td></tr>
+<tr><td>Warp 11: the same, each trader's own cells in a block</td><td class="n">not built</td><td class="n">26,900</td><td class="n">not built</td></tr>
 </table></div>
 <p>The sixteen-core figures for 501 traders are of the core as it is since the afternoon of 2026-12-15, with <a href="#beside">sending and receiving beside the core</a>. Those for 101 traders are of the morning's core and have not been measured again.</p>
 
@@ -139,6 +140,23 @@ A trader :: takes its turn and sends its choice, one cell, to its foreman -> Its
 <p>On the board the tree is 4,387 cycles a tick at 100 MHz, 20.4 times NetLogo and 2.48 times plain F# on one thread. It was held to the F# game at tick 70,006, set up again with 51 traders and held once more at tick 230,170. The build (<code>forth-minority-cores-16-501-unit-tree</code>) is 95,067 LUTs and 96 block RAM tiles, the same as before, with 0.415 ns to spare at 100 MHz.</p>
 <p>In the simulator every foreman has heard within 217 cycles, 25 to 30 a step of the tree. A core then works 3,700 to 4,100 cycles on its own traders: about 2,400 running instructions, 800 moving stacks between its four slots and the store, 360 parked turns, and 400 to 750 idle. What is left is the cores' own work. On two cores with 63 traders the tree gains nothing (4,049 cycles a tick against 3,997).</p>
 <div class="note"><p><strong>A tree written by hand.</strong> This program knows its message's shape and keeps the names under each foreman in three variables. A word that makes any actor a group, for any message, is not built: a <code>receive</code> states how many cells it takes, so one forwarder cannot pass on messages of every length, and a list of the actors under one has nowhere to live but a memory the program indexes itself. Jason expects the pattern to be used heavily.</p></div>
+
+<h3 id="blocks">Own cells in a block</h3>
+<p>Built and run on 2026-12-16. A trader's 14 own cells were the bottom of its data stack, and with about 31 traders on four slots they were copied out and back every time a trader gave up its slot: 97% of what was copied, with the controller that copies busy 72% of a tick. Now a trader takes a block of a memory on its core as it begins (<code>16 64 allocator room</code>, <code>room own-block</code>) and its own cells are that block, which stays where it is (<a href="instructions.html#own">Instructions</a>, <a href="away.html#own">Threads put away</a>). The memory is block RAM, which answers a cycle late, so the core asks for a named cell while the instruction before runs.</p>
+<div class="scroll"><table>
+<tr><th>Sixteen cores, 501 traders, turns by the unit</th><th class="n">Own cells in the stack</th><th class="n">In a block</th></tr>
+<tr><td>Ticks a second, KV260</td><td class="n">22,797</td><td class="n">26,875</td></tr>
+<tr><td>Cycles a tick, KV260</td><td class="n">4,387</td><td class="n">3,721</td></tr>
+<tr><td>Cycles a tick, simulator</td><td class="n">4,334</td><td class="n">3,706</td></tr>
+<tr><td>Against NetLogo</td><td class="n">20.4 times</td><td class="n">24.0 times</td></tr>
+<tr><td>Against plain F# on one thread</td><td class="n">2.48 times</td><td class="n">2.92 times</td></tr>
+<tr><td>Held to the F# game at tick</td><td class="n">70,006</td><td class="n">81,859</td></tr>
+<tr><td>LUTs, of 117,120</td><td class="n">95,067 (81.2%)</td><td class="n">94,201 (80.4%)</td></tr>
+<tr><td>Block RAM tiles, of 144</td><td class="n">96</td><td class="n">104</td></tr>
+<tr><td>To spare at 100 MHz</td><td class="n">0.415 ns</td><td class="n">0.143 ns</td></tr>
+</table></div>
+<p>It was also set up again with 51 traders and held to the game at tick 257,172. The eight more tiles are the blocks and the code memory read in two places, less half the store of stacks put away. In the simulator a swap now copies 0.9 cells where it copied 14.5, and a core stands idle 211 cycles a tick waiting on swaps where it stood 779.</p>
+<p><b>With a core for every trader</b> (simulator, sixteen cores and 15 traders, so that nothing is put away and no core is shared) a tick is 538 cycles with the unit and 828 with the turn in Forth. A trader's own turn is about 50 cycles of its core with the unit and about 340 in Forth. Of the 538, about 215 are the round going down four steps of the tree, 150 the trader's core, 110 the count coming back up and 60 the observer: with a core a trader the tick is the tree.</p>
 
 <h2 id="how">How each was measured</h2>
 <div class="scroll"><table>
