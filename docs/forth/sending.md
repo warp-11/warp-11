@@ -2,7 +2,7 @@
 
 A thread sends a message with one instruction. The instruction parks the thread with the message still on its data stack. A sender beside the core then reads the cells from that stack and puts them, a beat a cycle, into the queue that leaves the core, and wakes the thread when the message is out. A message costs the core two turns whatever its length: the turn that parks, and the turn that completes the instruction after the wake. `spawn`, which makes a thread, is sent the same way.
 
-Source: `hdl/Warp11.Forth/Layer.fs` (the block that begins "Sending. A thread that sends parks with its message on its stack", and `StackLease`), `hdl/Warp11.Forth/Compiler.fs` (`send` and `spawn`), `hdl/Warp11.Forth/Ports.fs` (`SendCells`, `SpawnCells`, `messageCellsMost`), `hdl/Warp11/Messages.fs` (`messageMerge`, `messageRoute`). Widths are for the Mandelbrot kind (`Mandelbrot.fs`) built with `boardBuild` (`Benchmarks.fs`): 32-bit cells, 8 slots a core, stacks of 63 cells, a queue of 128 beats.
+Source: `hdl/Warp11.Forth/Layer.fs` (the block that begins "Sending. A thread that sends parks with its message on its stack", `StackLease` and `BlockLease`), `hdl/Warp11.Forth/Compiler.fs` (`send`, `send-run` and `spawn`), `hdl/Warp11.Forth/Ports.fs` (`SendCells`, `SpawnCells`, `SendRun`, `messageCellsMost`), `hdl/Warp11/Messages.fs` (`messageMerge`, `messageRoute`). Widths are for the Mandelbrot kind (`Mandelbrot.fs`) built with `boardBuild` (`Benchmarks.fs`): 32-bit cells, 8 slots a core, stacks of 63 cells, a queue of 128 beats.
 
 Status: the sender runs on the KV260 in the Minority Game's sixteen-core builds (2026-12-15 and 2026-12-16), whose runs are held to the same game written in F# ([Agent models: how fast](agent-models.md)). The checks in `hdl/Warp11.Forth/LayerChecks.fs` run it in the simulator. The Mandelbrot example has not been built for a board with it.
 
@@ -130,6 +130,43 @@ A message whose destination names the sending core never touches the grid. `send
 
 The check is on the node bits alone, so a message to the core's own thread creator and a message to one of its threads both stay inside.
 
+## A run of a block
+
+A message's cells may come from the block the thread has in use ([Records, and a block in use](instructions.md#records-and-a-block-in-use)) as well as from its stack. The program names the run and the sender reads it from the memory of blocks, so a row of a table costs the core the same two turns as one cell.
+
+```
+with 7 edge 1 18 friend send-run
+```
+
+| On the stack, deepest first | What it is |
+| --- | --- |
+| `7` | The message's first cells, from the stack: none to seven of them (`runCellsMost`). |
+| `edge` | The place in the block of the run's first cell. |
+| `1` | The step from one cell of the run to the next. A step of a row's length sends a column. |
+| `18` | How many cells the run has. |
+| `friend` | The destination, on top. |
+
+The message on the wire is the destination, then the cells from the stack in the order written, then the run: the cell at `edge`, the cell at `edge` + 1, and so on for 18. The last of the run is marked last. `send-run` compiles to one `SendRun n`, where *n* is the count of cells from the stack, and drops *n* + 4 cells.
+
+A core has the word only when its build says so (`runs`), and the build refuses a program that uses it otherwise. A build with `runs` gives the sender and the mailbox machine the memory of blocks in the cycles the turn does not use it.
+
+**What the sender does.** The word in `send_ring` has one bit more, that the message has a run. For such a message the sender goes through eight states more (`send_state` is 4 bits):
+
+| State | What it does |
+| --- | --- |
+| 7, 8, 9, 10 | Reads the count, the step and the place from the thread's stack, a cycle each, through the lease it has on that stack. |
+| 11 | Checks the run: a bit of the count a cycle, it adds up the place of the run's last cell and holds it to the size of the block. |
+| 2, 4 | The destination and the stack's cells, as for any message. |
+| 12 | Asks the memory of blocks for the run's next cell (`run_read_wants`). The turn's own read of an own cell or a field, the read ahead of one, and the debug port's go first; the sender is granted any other cycle (`run_read_granted`). |
+| 13 | The cell is there. It is the beat offered, and it is kept in `send_run_cell` if the queue does not take it this cycle. |
+| 14 | Offers the kept cell until the queue takes it. |
+
+A run's cell is two cycles when the queue takes each and the turn is not reading the memory. The sender reads and never writes it.
+
+**A run that may not be sent.** The check in state 11 refuses a run when the thread has no block in use, when the count is zero, when the stack's cells and the run together are more than the kind's `message` depth, and when the place, the step or the last cell's place is outside the block. Nothing is sent. The thread is woken with the bit above its answer set, and its completing turn overruns: the thread is stopped and the fault is up, as for any overrun ([Faults](core.md#faults)).
+
+**Its cost in cycles,** counted from the source: for *n* cells of the stack and a run of *r*, *n* + 2*r* + 12 + *b* from the park to the completing turn at the earliest, where *b* is how many bits *r* − 1 takes (5 for a run of 17 to 32 cells). An edge of 18 patches with one cell before it is 54 cycles.
+
 ## What holds a sender back
 
 | Cause | Signal to look at | Effect on the sending thread |
@@ -147,7 +184,7 @@ The queue has one head, so a message for a busy destination holds back messages 
 
 ## A message too long, and a stack too short
 
-The compiler refuses a `send` of more than 16 cells and a `spawn` that hands over more than 15. The build refuses a program whose longest message is more than the kind states (`program.messageCells` against `depths.message`, where a spawn counts the word's address as a cell). That check is all `depths.message` does: the message is never held in registers, so it sizes nothing in the core.
+The compiler refuses a `send` of more than 16 cells and a `spawn` that hands over more than 15. The build refuses a program whose longest message is more than the kind states (`program.messageCells` against `depths.message`, where a spawn counts the word's address as a cell). The message is never held in registers, so without runs that check is all `depths.message` does and it sizes nothing in the core. With runs it is also the most cells a message with a run may have, held at run time, and it sets the width of the run's count.
 
 A `SendCells` or `SpawnCells` that asks for more cells than the data stack holds is not sent (`message_short`: the data pointer is less than what the instruction would drop). It does not ask and does not park. It overruns in that turn, which is a fault like any other overrun: the thread is stopped, `fault` goes up and stays up, and a report with the thread and the address is queued if there is room ([Faults](core.md#faults)).
 

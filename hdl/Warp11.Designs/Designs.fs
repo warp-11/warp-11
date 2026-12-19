@@ -2794,6 +2794,43 @@ let messageGridToy =
             let grid = messageGrid "grid" 2 2 [ for network, _, _, _ in taps -> network ]
             grid.undelivered ==> undelivered)
 
+/// The same six nodes on a ring of `build`.
+let messageRingToyOf (name: string) (build: MessageRingBuild) =
+    let beat = messageLayout messageCellWidth
+
+    defModule
+        name
+        (fun p ->
+            ([ for node in 0 .. messageNodes - 1 -> streamInputPortsAs p $"send_%d{node}" beat ],
+             [ for node in 0 .. messageNodes - 1 -> streamOutputPortsAs p $"receive_%d{node}" beat ],
+             [ for node in 0 .. messageNodes - 1 -> p.outPort $"number_%d{node}" messageNodeBits ],
+             p.outPort "undelivered" 1))
+        (fun (sends, receives, numbers, undelivered) ->
+            let taps = [ for node in 0 .. messageNodes - 1 -> messageTap |> instanceNamed $"tap_%d{node}" ]
+
+            for (_, send, receive, number), (sent, received, numbered) in List.zip taps (List.zip3 sends receives numbers) do
+                streamSource sent |> streamToInputPorts send
+                streamOfOutputPorts receive |> streamSink received
+                number ==> numbered
+
+            let ring = messageRing "ring" build [ for network, _, _, _ in taps -> network ]
+            ring.undelivered ==> undelivered)
+
+/// The longest message the message toys are sent: a destination and three
+/// cells.
+let messageLongest = 4
+
+/// Six nodes on a ring, each node's sending and receiving brought to the
+/// top, as `messageGridToy` has them on a grid: what is on its way past a
+/// node waits in block RAM, and what is for a node in a queue of its own.
+let messageRingToy =
+    messageRingToyOf "MessageRingToy" { waiting = 128; taking = 16; longest = messageLongest }
+
+/// The same with queues as small as the ring allows and none for taking,
+/// so that the ring is often full.
+let messageRingTightToy =
+    messageRingToyOf "MessageRingTightToy" { waiting = 16; taking = 0; longest = messageLongest }
+
 /// What `messageSumNode` works out: who to answer and two numbers in, who
 /// to answer and their sum out.
 let messageSum: Fu.Fu<Expr * Expr * Expr, Expr * Expr> =

@@ -249,12 +249,12 @@ let private valueTests =
                   Expect.equal (sim.Peek "outC") c "Field C should round-trip"
                   Expect.equal (sim.Peek "outD") d "Field D should round-trip" ]
 
-/// Messages of one to four cells from every node of `messageGridToy` to
+/// Messages of one to four cells from every node of a message toy to
 /// nodes drawn at random, one in twelve to a node that is not there. Each
 /// carries its sender and a count, so what arrives can be told apart.
-let private messagesThrough (seed: int) (stalls: bool) =
+let private messagesThrough (toy: ModuleDef) (seed: int) (stalls: bool) =
     let random = System.Random seed
-    let sim = Sim(messageGridToy.def, checkAsserts = true)
+    let sim = Sim(toy, checkAsserts = true)
     sim.Reset()
     let shift = messageCellWidth - messageNodeBits
 
@@ -307,26 +307,96 @@ let private messagesThrough (seed: int) (stalls: bool) =
 
     sent, List.ofArray arrived, sim.Peek "undelivered" = 1UL, [ for node in 0 .. messageNodes - 1 -> int (sim.Peek $"number_%d{node}") ], sim.ViolationCount
 
+/// Every node of a message toy sending as fast as it is let, most of its
+/// messages the longest there are, to nodes drawn at random, each node
+/// taking in one cycle of `takeOneIn`. Returns how many arrived, how many
+/// were sent, whether each node got exactly its own, and the cycles; it
+/// gives up when nothing has arrived for a long while.
+let private messagesFlatOut (toy: ModuleDef) (seed: int) (takeOneIn: int) =
+    let random = System.Random seed
+    let sim = Sim(toy, checkAsserts = true)
+    sim.Reset()
+    let shift = messageCellWidth - messageNodeBits
+    let each = 200
+
+    let sent =
+        [ for source in 0 .. messageNodes - 1 ->
+              [ for count in 0 .. each - 1 ->
+                    let cells = if random.Next 4 = 0 then random.Next messageLongest else messageLongest - 1
+                    [ (uint64 (random.Next messageNodes) <<< shift) ||| uint64 (source * 256 + count) ] @ [ for _ in 1..cells -> uint64 (random.Next 65536) ] ] ]
+
+    let waiting = sent |> List.map (List.collect (fun message -> [ for at, cell in List.indexed message -> cell, at = message.Length - 1 ])) |> Array.ofList
+    let partial = Array.create messageNodes ([]: uint64 list)
+    let arrived = Array.create messageNodes ([]: uint64 list list)
+    let owed = messageNodes * each
+    let mutable cycles, got, idle = 0, 0, 0
+
+    while got < owed && idle < 5000 do
+        let ready = [| for _ in 0 .. messageNodes - 1 -> random.Next takeOneIn = 0 |]
+
+        for node in 0 .. messageNodes - 1 do
+            sim.Poke($"send_%d{node}_valid", (if waiting[node].IsEmpty then 0UL else 1UL))
+
+            if not waiting[node].IsEmpty then
+                sim.Poke($"send_%d{node}_cell", fst waiting[node].Head)
+                sim.Poke($"send_%d{node}_last", (if snd waiting[node].Head then 1UL else 0UL))
+
+            sim.Poke($"receive_%d{node}_ready", (if ready[node] then 1UL else 0UL))
+
+        idle <- idle + 1
+
+        for node in 0 .. messageNodes - 1 do
+            if not waiting[node].IsEmpty && sim.Peek $"send_%d{node}_ready" = 1UL then
+                waiting[node] <- waiting[node].Tail
+
+            if ready[node] && sim.Peek $"receive_%d{node}_valid" = 1UL then
+                partial[node] <- partial[node] @ [ sim.Peek $"receive_%d{node}_cell" ]
+
+                if sim.Peek $"receive_%d{node}_last" = 1UL then
+                    arrived[node] <- partial[node] :: arrived[node]
+                    partial[node] <- []
+                    got <- got + 1
+                    idle <- 0
+
+        sim.Tick()
+        cycles <- cycles + 1
+
+    let right =
+        [ for node in 0 .. messageNodes - 1 -> List.sort arrived[node] = (sent |> List.concat |> List.filter (fun message -> int (message.Head >>> shift) = node) |> List.sort) ]
+        |> List.forall id
+
+    got, owed, right, sim.ViolationCount
+
 let private messageTests =
     let shift = messageCellWidth - messageNodeBits
 
     testList
-        "Messages on a grid"
-        [ testCase "every message arrives whole at the node it names, in its sender's order, and nowhere else" <| fun _ ->
-              for seed, stalls in [ 1, false; 2, true; 3, true ] do
-                  let sent, arrived, undelivered, numbers, violations = messagesThrough seed stalls
-                  Expect.equal violations 0 "The design's own claims should hold"
-                  Expect.sequenceEqual numbers [ 0 .. messageNodes - 1 ] "Each node should be told its place in the list"
+        "Messages between nodes"
+        [ for network, toy in [ "a grid", messageGridToy.def; "a ring", messageRingToy.def; "a ring that is often full", messageRingTightToy.def ] ->
+              testCase $"on {network} every message arrives whole at the node it names, in its sender's order, and nowhere else" <| fun _ ->
+                  for seed, stalls in [ 1, false; 2, true; 3, true ] do
+                      let sent, arrived, undelivered, numbers, violations = messagesThrough toy seed stalls
+                      Expect.equal violations 0 "The design's own claims should hold"
+                      Expect.sequenceEqual numbers [ 0 .. messageNodes - 1 ] "Each node should be told its place in the list"
 
-                  for node in 0 .. messageNodes - 1 do
-                      let meant = sent |> List.concat |> List.filter (fun message -> int (message.Head >>> shift) = node)
-                      Expect.sequenceEqual (List.sort arrived[node]) (List.sort meant) $"Node %d{node} should get the messages for it, each whole (seed %d{seed})"
+                      for node in 0 .. messageNodes - 1 do
+                          let meant = sent |> List.concat |> List.filter (fun message -> int (message.Head >>> shift) = node)
+                          Expect.sequenceEqual (List.sort arrived[node]) (List.sort meant) $"Node %d{node} should get the messages for it, each whole (seed %d{seed})"
 
-                      for source in 0 .. messageNodes - 1 do
-                          let from (messages: uint64 list list) = messages |> List.filter (fun message -> int ((message.Head >>> 8) &&& 0xFUL) = source)
-                          Expect.sequenceEqual (from arrived[node]) (from meant) $"Node %d{node} should get node %d{source}'s messages in the order sent (seed %d{seed})"
+                          for source in 0 .. messageNodes - 1 do
+                              let from (messages: uint64 list list) = messages |> List.filter (fun message -> int ((message.Head >>> 8) &&& 0xFUL) = source)
+                              Expect.sequenceEqual (from arrived[node]) (from meant) $"Node %d{node} should get node %d{source}'s messages in the order sent (seed %d{seed})"
 
-                  Expect.isTrue undelivered "A message to a node that is not there should be dropped and shown" ]
+                      Expect.isTrue undelivered "A message to a node that is not there should be dropped and shown"
+
+          for network, toy in [ "a grid", messageGridToy.def; "a ring", messageRingToy.def; "a ring that is often full", messageRingTightToy.def ] ->
+              testCase $"on {network} with every node sending as fast as it is let, nothing stops and nothing is lost" <| fun _ ->
+                  for seed in 1..3 do
+                      for takeOneIn in [ 1; 3; 8 ] do
+                          let got, owed, right, violations = messagesFlatOut toy seed takeOneIn
+                          Expect.equal got owed $"Every message should arrive (seed %d{seed}, a node taking one cycle in %d{takeOneIn})"
+                          Expect.isTrue right "Each node should get exactly the messages for it, each whole"
+                          Expect.equal violations 0 "The design's own claims should hold" ]
 
 let private wrappingTests =
     let mask = (1UL <<< wrappingWidth) - 1UL

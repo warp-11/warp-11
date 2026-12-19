@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<experiments>
+  <experiment name="bench" repetitions="3" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1000">
+    <setup>setup repeat 2000 [ go ] setup reset-timer</setup>
+    <go>go</go>
+    <metrics>
+      <metric>timer</metric>
+    </metrics>
+    <constants>
+      <enumeratedValueSet variable="population"><value value="125"></value></enumeratedValueSet>
+      <enumeratedValueSet variable="diffusion-rate"><value value="50"></value></enumeratedValueSet>
+      <enumeratedValueSet variable="evaporation-rate"><value value="10"></value></enumeratedValueSet>
+    </constants>
+  </experiment>
+  <experiment name="piles" repetitions="40" sequentialRunOrder="true" runMetricsEveryStep="true" timeLimit="5000">
+    <setup>setup</setup>
+    <go>go</go>
+    <exitCondition>sum [food] of patches = 0</exitCondition>
+    <metrics>
+      <metric>sum [food] of patches with [food-source-number = 1]</metric>
+      <metric>sum [food] of patches with [food-source-number = 2]</metric>
+      <metric>sum [food] of patches with [food-source-number = 3]</metric>
+    </metrics>
+    <constants>
+      <enumeratedValueSet variable="population"><value value="125"></value></enumeratedValueSet>
+      <enumeratedValueSet variable="diffusion-rate"><value value="50"></value></enumeratedValueSet>
+      <enumeratedValueSet variable="evaporation-rate"><value value="10"></value></enumeratedValueSet>
+    </constants>
+  </experiment>
+</experiments>

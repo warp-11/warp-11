@@ -1,7 +1,9 @@
 // The Minority Game on several cores of a KV260, through the session the
 // window uses: setup, go forever for three seconds, and the board held to
 // the game in F#. Build Warp11.ForthView first.
-//   dotnet fsi minority-cores-board.fsx <address> <cores> <traders> [unit]
+//   dotnet fsi minority-cores-board.fsx <address> <cores> <traders> [unit|group] [ring] [slots2]
+// as the build was written: how the turns are taken, the cores on a ring
+// in place of the grid, two slots a core where there are four.
 #r "../../Warp11.ForthView/bin/Debug/net10.0/Warp11.dll"
 #r "../../Warp11.ForthView/bin/Debug/net10.0/Warp11.Host.dll"
 #r "../../Warp11.ForthView/bin/Debug/net10.0/Warp11.Forth.dll"
@@ -10,9 +12,14 @@ open Warp11.ForthView.Workbench
 let address = fsi.CommandLineArgs[1]
 let onCores = int (fsi.CommandLineArgs[2])
 let traders = int (fsi.CommandLineArgs[3])
-let turns = if fsi.CommandLineArgs.Length > 4 then Warp11.Forth.MinorityCores.ByUnit else Warp11.Forth.MinorityCores.InForth
-let game = Warp11.Forth.MinorityCores.boardGameOf traders onCores turns
-let core = coresBoardCore address onCores traders turns
+let said (word: string) = fsi.CommandLineArgs |> Array.skip 4 |> Array.contains word
+let turns =
+    if said "unit" then Warp11.Forth.MinorityCores.ByUnit
+    elif said "group" then Warp11.Forth.MinorityCores.ByGroup
+    else Warp11.Forth.MinorityCores.InForth
+let network = if said "ring" then Warp11.Forth.OnCores.ringOfCores else Warp11.Forth.OnCores.Grid
+let game = { Warp11.Forth.MinorityCores.boardGameOf traders onCores turns with slots = (if said "slots2" then 2 else 4) }
+let core = coresBoardCoreOn address network game
 let bench = Workbench core
 let watch = System.Diagnostics.Stopwatch.StartNew()
 printfn "load: %A (%.1f s)" (bench.Load core.sample) watch.Elapsed.TotalSeconds

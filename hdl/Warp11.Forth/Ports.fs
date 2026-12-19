@@ -110,6 +110,25 @@ type ExternalOperation =
     | UseBlock
     /// The thread stops where it is and whoever is debugging is told.
     | Break
+    /// A message sent from the stack and then from the block the thread
+    /// has in use: `cells` cells of the stack, and after them a run of the
+    /// block's cells. Above the stack's cells are the run's first place,
+    /// its step and its count, and on top where the message goes. The
+    /// thread waits off the core while the run is read from the block. A
+    /// run that is empty, longer than a message may be, or not inside the
+    /// block sends nothing and stops the thread.
+    | SendRun of cells: int
+    /// The first `cells` cells of the message at the head of the thread's
+    /// mailbox, onto its stack; the cells after them stay where they are,
+    /// for a `ReceiveRun`. A message with no cell after them stops the
+    /// thread.
+    | ReceiveHead of cells: int
+    /// The cells of the message at the head of the thread's mailbox, each
+    /// written to the block the thread has in use: the first at the place
+    /// under the top, each after it a step on, the step on top. What is
+    /// left is how many there were. With no cell waiting, or a cell that
+    /// falls outside the block, the thread is stopped.
+    | ReceiveRun
 
 /// How wide an index over `words` entries is.
 let indexWidthOf (words: int) = bitsToHold words
@@ -167,6 +186,9 @@ let private checkKind (kind: ForthKind) =
 /// count is an external operation of every kind.
 let messageCellsMost = 16
 
+/// The most cells of the stack a message has before a run of a block.
+let runCellsMost = 7
+
 /// The external operations of a core kind, in the order their index counts.
 let externalOperations (kind: ForthKind) : ExternalOperation list =
     checkKind kind
@@ -213,7 +235,17 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
           for allocator in 0 .. allocatorsMost - 1 do
               yield Allocate allocator
 
-          yield! [ Free; BlockPlace; UseBlock ] ]
+          yield! [ Free; BlockPlace; UseBlock ]
+
+          // After every other, so that a core built without them has the
+          // encodings it had.
+          for cells in 0..runCellsMost do
+              yield SendRun cells
+
+          for cells in 1..runCellsMost do
+              yield ReceiveHead cells
+
+          yield ReceiveRun ]
 
     if operations.Length > externalOperationsMost then
         failwith
@@ -236,13 +268,16 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
     | OwnName
     | Allocate _
     | OwnCore -> shaped true 1
-    | ReceiveCells _ -> shaped true 0
+    | ReceiveCells _
+    | ReceiveHead _ -> shaped true 0
     | PutField _
     | Offer _
     | Free
     | UseBlock
     | WriteWord _ -> shaped false -1
-    | BlockPlace -> shaped true -1
+    | BlockPlace
+    | ReceiveRun -> shaped true -1
+    | SendRun _
     | SendCells _
     | SpawnCells _ -> shaped true -1
     | EndThread

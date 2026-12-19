@@ -1,8 +1,8 @@
 # The message network
 
-Everything that talks in a Forth design talks by messages: cores, the placing unit, the lanes, the host. This page says what a message is on the wires, how the grid of routers carries it, how a group of leaves shares one place on the grid, and what all of that costs.
+Everything that talks in a Forth design talks by messages: cores, the placing unit, the lanes, the host. This page says what a message is on the wires, how the grid of routers carries it, how a ring carries it for a quarter of the grid's area, how a group of leaves shares one place on the grid, and what all of that costs.
 
-Source: `hdl/Warp11/Messages.fs` (the library), `hdl/Warp11.Forth/Cluster.fs` (which nodes are on the grid), `hdl/Warp11.Forth/Mandelbrot.fs` (the lane groups). Toys and checks: `hdl/Warp11.Designs`, "node answers messages" and "leaves share one node".
+Source: `hdl/Warp11/Messages.fs` (the library), `hdl/Warp11.Forth/OnCores.fs` (a model's choice of grid or ring), `hdl/Warp11.Forth/Cluster.fs` (which nodes are on the grid), `hdl/Warp11.Forth/Mandelbrot.fs` (the lane groups). Toys and checks: `hdl/Warp11.Designs`, "node answers messages" and "leaves share one node".
 
 The grid runs on the KV260 in the Mandelbrot example and in the Minority Game on sixteen cores. Leaf groups run on the KV260 in the Mandelbrot example. The host's bridge runs on the iCEBreaker and the KV260, in front of a core's debug port.
 
@@ -128,6 +128,42 @@ b -> d : the second message's first beat
 - **A sender chooses its destination knowing nothing about who is busy.** The network delivers to the node named and does not steer by load. A program with a great deal of work shares it out itself, as the Mandelbrot program does: a storing thread says when it is ready, and a row is asked for only then.
 
 A node that can be full for a long time should have a queue of its own in front of it, so that what waits for it does not wait in the grid. The Mandelbrot farm has one at each lane group ([the farm](lanes.md#the-farm)). The one measurement of the effect is of an earlier build of that example, which had eight lane groups and no such queue (simulator, 2026-12-11): requests for a group whose lanes were all busy waited in the grid and held back requests for another group in the same column, and the lanes stood with no row 25.2% of the time.
+
+## A ring in place of the grid: `messageRing`
+
+The same nodes can be connected in a ring. A node's number is its place in the list as it is on the grid, so a design chooses either and no node or program can tell (`OnCores.Network`: `Grid` or `Ring`).
+
+```flow
+From the node before :: one registered stage -> For this node? :: decided on the message's first cell and held to its last -> Its queue :: what is going past waits here, in memory -> Merge :: the queue's messages and the node's own, a message at a time -> To the node after :: one registered stage
+```
+
+- **What is going past a node waits in a queue** (`waiting` beats): LUT memory up to 64 beats, block RAM above. So a message waits in memory and not on the links.
+- **What is for a node** goes to it, through a second queue where the build asks for one (`taking`). With that queue a node that is slow to take does not hold up what is going past.
+- **A node's own messages** join between two of the queue's, whole.
+- **A node begins a message of its own only while the next node's queue has room** for it, for one message that may pass first, and for a beat more. Without that rule a ring whose queues were all full could not move. `longest` states the longest message, and a queue holds two of them and three beats at least.
+- **A message for a node that is not there** is dropped where it would have joined, and `undelivered` goes up.
+
+What it costs beside the grid, the network alone with nodes that are nothing but their ports, 32-bit cells, synthesised out of context for the KV260 on 2026-12-18:
+
+| Network | 16 nodes | 32 nodes |
+| --- | --- | --- |
+| The grid, four columns | 6,234 LUTs, 4,957 flip-flops | 10,555 LUTs, 6,289 flip-flops |
+| A ring, queues of 512 beats in block RAM | 1,578 LUTs, 2,289 flip-flops, 8 block RAM tiles | 3,317 LUTs, 4,577 flip-flops, 16 tiles |
+| A ring, queues of 64 beats in LUT memory | 1,580 LUTs, 1,009 flip-flops | 3,188 LUTs, 2,017 flip-flops |
+
+What it does to a model, in the simulator on the same day, sixteen cores:
+
+| Model | Cycles a tick on the grid | On a ring |
+| --- | ---: | ---: |
+| Ants, 125 ants on 71 by 71 patches | 76,700 | 76,747 |
+| The Minority Game, 501 traders, an actor a core | 6,344 | 6,496 |
+| The same with a unit beside each core for the turns | 3,618 | 5,848 |
+
+- **A message has further to go:** round the ring one way, half of it on the mean, where the grid is about three routers.
+- **An answer from the node before goes all the way round.** A unit beside each core is the case: the core's message is one node on, and the unit's answer is thirty-one. That design wants its units reached some other way.
+- **With every node sending as fast as it can,** six nodes on a ring carry 1.5 beats a cycle where the grid carries 2.9. With each node taking in one cycle of three, the ring with a queue for taking carries 1.5 and the grid 1.0, since on the grid a node that is not ready holds up others.
+
+The ring has run in the simulator only. The toy is `messageRingToy` in `hdl/Warp11.Designs`.
 
 ## Leaves: several units sharing one place
 

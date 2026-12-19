@@ -79,7 +79,7 @@ let private depthsOf (game: CoresGame) =
         | InForth
         | ByGroup -> 8
         | ByUnit -> turnOperands.Length
-      outgoing = 128
+      outgoing = 64
       incoming = 2 }
 
 let coresKind (game: CoresGame) : ForthKind<CoresPorts> =
@@ -514,7 +514,13 @@ let buildOf (game: CoresGame) : ForthBuild =
         | ByUnit -> berths game
         | ByGroup -> 0
 
-    let threads = 1 <<< bitsToHold (held + 3)
+    // An actor a core has no thread but its foreman and, on the first
+    // core, the observer's: each has a slot, and none is ever put away.
+    let threads =
+        match game.turns with
+        | ByGroup -> 2
+        | InForth
+        | ByUnit -> 1 <<< bitsToHold (held + 3)
 
     { ForthBuild.allBlock game.slots with
         records = InLutMemory
@@ -523,8 +529,9 @@ let buildOf (game: CoresGame) : ForthBuild =
         answers = InLutMemory
         ring = InLutMemory
         tables = InLutMemory
+        blocks = InUltra
         threads = max threads (1 <<< bitsToHold game.slots)
-        store = 16 * threads
+        store = max 64 (16 * threads)
         stay = 1024
         mailPool = max (4 * threads) (2 * (depthsOf game).mailbox)
         nodeBits = max 4 (bitsToHold (max (game.cores + 1) (nodesOf game)))
@@ -536,143 +543,73 @@ let private livingOn (game: CoresGame) (core: int) : Trader[] =
     [| for index, trader in Array.indexed game.market.traders do
            if index % game.cores = core then yield trader |]
 
-/// A node that is nothing but its ports: the host's end of the debug
-/// ports' own grid.
-let private hostTap (cellWidth: int) (nodeBits: int) =
-    defModule
-        "ForthHostTap"
-        (fun p ->
-            (messagePorts p "network" cellWidth nodeBits,
-             streamInputPortsAs p "send" (messageLayout cellWidth),
-             streamOutputPortsAs p "receive" (messageLayout cellWidth)))
-        (fun (network, send, receive) ->
-            streamSource send |> streamSink network.leaving
-            streamSource network.arriving |> streamSink receive)
-
-type CoresIo =
-    { debug: OnBoard.ReplIo
-      variables: OnBoard.VariablesIo
-      undelivered: Expr -> unit }
-
-/// The cores on a grid of their own for the program's messages, their
-/// debug ports on a second with the host's bridge, and each core's
-/// memories and units beside it. Nothing runs until the host starts a
-/// word.
-let designOf (game: CoresGame) (source: string) : BoardTop.Design =
+/// The cores and their units connected as `network` says, and each core's
+/// memories and units beside it.
+let designOn (network: OnCores.Network) (game: CoresGame) (source: string) : BoardTop.Design =
     let build = buildOf game
     let kind = coresKind game
-    let program = compileWith kind.kind source (Repl.definedIn source)
-    let cellWidth = kind.kind.cellWidth
-    let columns = max 1 (min 4 game.cores)
 
-    BoardTop.design
-        (match game.turns with
-         | InForth -> "ForthMinorityCores"
-         | ByUnit -> "ForthMinorityCoresUnit"
-         | ByGroup -> "ForthMinorityCoresGroup")
-        (fun n ->
-            { debug = OnBoard.debugNeeds n cellWidth
-              variables = OnBoard.variablesNeeds n cellWidth variableWords
-              undelivered = n.valueOut ("undelivered", unsignedInt 1) })
-        (fun io ->
-            let all = [ for core in 0 .. game.cores - 1 -> forthCore build kind program |> instanceNamed $"core_%d{core}" ]
-            let turners =
-                match game.turns with
-                | InForth
-                | ByGroup -> []
-                | ByUnit -> [ for core in 0 .. game.cores - 1 -> turnNode cellWidth build.nodeBits |> instanceNamed $"turner_%d{core}" ]
+    let name =
+        match game.turns with
+        | InForth -> "ForthMinorityCores"
+        | ByUnit -> "ForthMinorityCoresUnit"
+        | ByGroup -> "ForthMinorityCoresGroup"
 
+    let connect (all: ForthCore<CoresPorts> list) =
+        match game.turns with
+        | InForth
+        | ByGroup -> OnCores.networkOf network "grid" game.cores 1 [ for core in all -> core.messages ]
+        | ByUnit ->
             // A core and its unit are at one router.
-            let grid =
-                match turners with
-                | [] -> messageGrid "grid" columns 1 [ for core in all -> core.messages ]
-                | _ ->
-                    for core, turner in List.zip all turners do
-                        core.ports.turner |> Option.iter (fun wanted -> turner.address ==> wanted)
+            let turners = [ for core in 0 .. game.cores - 1 -> turnNode kind.kind.cellWidth build.nodeBits |> instanceNamed $"turner_%d{core}" ]
 
-                    messageGrid "grid" columns 2 [ for core, turner in List.zip all turners do yield! [ core.messages; turner.messages ] ]
+            for core, turner in List.zip all turners do
+                core.ports.turner |> Option.iter (fun wanted -> turner.address ==> wanted)
 
-            // The debug ports and the host's bridge, the host node zero.
-            let network, tapSend, tapReceive = hostTap cellWidth build.nodeBits |> instanceNamed "tap"
-            let toTap, status = streamOfOutputPorts tapReceive |> messageBridgeOver io.debug.controls cellWidth
-            toTap |> streamToInputPorts tapSend
-            messageGrid "debug" columns 1 (network :: (all |> List.choose (fun core -> core.debug))) |> ignore
-            io.debug.sendReady status.sendReady
-            io.debug.arrived status.arrived
-            io.debug.arrivedLast status.arrivedLast
-            io.debug.arrivedCell status.arrivedCell
+            OnCores.networkOf network "grid" game.cores 2 [ for core, turner in List.zip all turners do yield! [ core.messages; turner.messages ] ]
 
-            match all |> List.choose (fun core -> core.breaking) with
-            | [] -> ()
-            | breaks ->
-                let breaking = wireBit "any_breaking"
-                List.reduce (|||) breaks ==> breaking
-                for core in all do core.freeze |> Option.iter (fun freeze -> breaking ==> freeze)
+    OnCores.designOf network name game.cores build kind variableWords source connect (fun all serveData at core ->
+        let living = livingOn game at
+        let room = berths game
 
-            let addresses = [ for core in all -> core.address ]
+        let says =
+            match game.turns with
+            | InForth -> blockRom $"says_words_%d{at}" 1 (romWords (room * tableWords) (fun values -> fillSays values living))
+            | ByUnit
+            | ByGroup ->
+                blockRom
+                    $"says_words_%d{at}"
+                    strategies
+                    (romWords (room * histories) (fun values ->
+                        for index, trader in Array.indexed living do
+                            for past in 0 .. histories - 1 do
+                                values[index * histories + past] <-
+                                    [ 0 .. strategies - 1 ] |> List.sumBy (fun strategy -> uint64 trader.says[strategy, past] <<< strategy)))
+        serveReadWindow core.ports.says (blockReadWindow $"says_%d{at}" says)
+        let setup = blockRom $"setup_words_%d{at}" 32 (romWords (room * setupWords) (fun values -> fillSetup values living))
+        serveReadWindow core.ports.setup (blockReadWindow $"setup_%d{at}" setup)
+        let names = distributedMem $"names_words_%d{at}" (indexWidthOf (room + game.cores)) 32
+        serveWindow core.ports.names (lutReadWindow names) (memWriteWindow names)
 
-            for at, core in List.indexed all do
-                let living = livingOn game at
-                let room = berths game
+        OnCores.serveCores at all core.ports.cores
+        serveData core.ports.data
 
-                let says =
-                    match game.turns with
-                    | InForth -> blockRom $"says_words_%d{at}" 1 (romWords (room * tableWords) (fun values -> fillSays values living))
-                    | ByUnit
-                    | ByGroup ->
-                        blockRom
-                            $"says_words_%d{at}"
-                            strategies
-                            (romWords (room * histories) (fun values ->
-                                for index, trader in Array.indexed living do
-                                    for past in 0 .. histories - 1 do
-                                        values[index * histories + past] <-
-                                            [ 0 .. strategies - 1 ] |> List.sumBy (fun strategy -> uint64 trader.says[strategy, past] <<< strategy)))
-                serveReadWindow core.ports.says (blockReadWindow $"says_%d{at}" says)
-                let setup = blockRom $"setup_words_%d{at}" 32 (romWords (room * setupWords) (fun values -> fillSetup values living))
-                serveReadWindow core.ports.setup (blockReadWindow $"setup_%d{at}" setup)
-                let names = distributedMem $"names_words_%d{at}" (indexWidthOf (room + game.cores)) 32
-                serveWindow core.ports.names (lutReadWindow names) (memWriteWindow names)
+        serveSocket core.ports.scramble (scrambleUnit $"core_%d{at}_")
+        serveSocket core.ports.scale (scaleUnit $"core_%d{at}_"))
 
-                // Any core as somewhere to start a thread: its address,
-                // chosen by its number.
-                serveReadWindow
-                    core.ports.cores
-                    { words = game.cores
-                      wordWidth = cellWidth
-                      read =
-                        fun requests ->
-                            requests
-                            |> streamMapTo (layout1 ("word", cellWidth)) (fun index ->
-                                let wanted = wire $"cores_asked_%d{at}" (indexWidthOf game.cores)
-                                index ==> wanted
-                                selectIndexed wanted addresses) }
+let topOn (network: OnCores.Network) (game: CoresGame) (source: string) : BoardTop.BoardTop =
+    BoardTop.boardTop kv260 viaRegisters (designOn network game source)
 
-                if at = 0 then
-                    OnBoard.variablesBehind io.variables program cellWidth variableWords core.ports.data
-                else
-                    let data = distributedMem $"data_words_%d{at}" (indexWidthOf variableWords) 32
-                    serveWindow core.ports.data (lutReadWindow data) (memWriteWindow data)
-
-                serveSocket core.ports.scramble (scrambleUnit $"core_%d{at}_")
-                serveSocket core.ports.scale (scaleUnit $"core_%d{at}_")
-
-            io.debug.fault (all |> List.map (fun core -> core.fault) |> List.reduce (|||))
-            io.undelivered (all |> List.fold (fun any core -> any ||| core.undelivered) grid.undelivered))
-
-let topOf (game: CoresGame) (source: string) : BoardTop.BoardTop =
-    BoardTop.boardTop kv260 viaRegisters (designOf game source)
+/// The same on a grid of routers, which is what the board builds have.
+let designOf (game: CoresGame) (source: string) : BoardTop.Design = designOn OnCores.Grid game source
+let topOf (game: CoresGame) (source: string) : BoardTop.BoardTop = topOn OnCores.Grid game source
 
 /// The console at a `topOf` reached through `client`: a session a core,
 /// the first core's first, which is the observer's.
-let consoleOf (client: AxiLiteClient) (game: CoresGame) (source: string) : Repl.Console =
-    let build = buildOf game
-    let kind = (coresKind game).kind
-    let link = Repl.DebugLink(Repl.MessageLink(client, OnBoard.bridgeRegs (topOf game source)))
-    let address (node: int) = uint64 node <<< (kind.cellWidth - build.nodeBits)
-    let laid = Repl.definedIn source
+let consoleOn (network: OnCores.Network) (client: AxiLiteClient) (game: CoresGame) (source: string) : Repl.Console =
+    OnCores.consoleOf client (topOn network game source) game.cores (buildOf game) (coresKind game).kind source
 
-    Repl.Console(link, [ for core in 0 .. game.cores - 1 -> Repl.Session(link, kind, build, source, laid, address (core + 1), address 0, core) ])
+let consoleOf (client: AxiLiteClient) (game: CoresGame) (source: string) : Repl.Console = consoleOn OnCores.Grid client game source
 
 /// A game for the simulator: eleven traders on two cores.
 let simulatedGame = { market = marketOf 11 3; cores = 2; slots = 2; turns = InForth }

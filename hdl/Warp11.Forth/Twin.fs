@@ -157,11 +157,19 @@ let drive (twin: Twin) (state: TwinState) : Drive =
             | Some(Window(_, words, word, _)) ->
                 Writing(port, state.top &&& cellMask (indexWidthOf words), fieldOfCell word next)
             | _ -> failwith $"'{port}' is not a window"
-        | ReceiveCells _ -> Receiving
+        | ReceiveCells _
+        | ReceiveHead _
+        | ReceiveRun -> Receiving
+        // The run's cells are the core's memory, which the twin does not
+        // have: what it shows is where the message goes and the cells
+        // from the stack.
+        | SendRun cells when state.dataPointer >= cells + 4 ->
+            Sending(state.top :: [ for place in state.dataPointer - cells - 2 .. state.dataPointer - 3 -> state.dataStack[place] ])
         | SendCells cells when state.dataPointer >= cells + 1 -> Sending(sentMessage state cells)
         | SpawnCells cells when state.dataPointer >= cells + 2 -> Sending(spawnMessage state cells)
         | SendCells _
         | SpawnCells _
+        | SendRun _
         | PushDestination _
         | OwnName
         | OwnCore
@@ -325,7 +333,22 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
 
             { finishBy newTop -(cells + 2) with
                 sent = state.sent @ [ spawnMessage state cells ] }
-        | ReceiveCells cells ->
+        | SendRun _ when answer.accepted ->
+            raise (StackFault $"`send-run` at pc %d{state.pc} of a run that is empty, longer than a message may be, or not inside the block in use")
+        | ReceiveRun when answer.complete && answer.accepted ->
+            raise (StackFault $"`receive-run` at pc %d{state.pc} with no message waiting, or of cells that do not fit the block in use")
+        | ReceiveHead _ when answer.complete && answer.accepted ->
+            raise (StackFault $"`receive-head` at pc %d{state.pc} of a message with no cell after the ones it takes")
+        | SendRun cells ->
+            let newTop = dropped (state.dataPointer - cells - 3)
+
+            { finishBy newTop -(cells + 4) with
+                sent = state.sent @ [ state.top :: [ for place in state.dataPointer - cells - 2 .. state.dataPointer - 3 -> state.dataStack[place] ] ] }
+        // How many cells the run had is the answer of whoever keeps the
+        // core's memory.
+        | ReceiveRun -> if answer.complete then finishBy answer.result -1 else state
+        | ReceiveCells cells
+        | ReceiveHead cells ->
             if not answer.complete then
                 state
             elif answer.message.Length <> cells then

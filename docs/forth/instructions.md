@@ -120,9 +120,9 @@ What a core can reach beyond its stacks is its kind's ports, and each port becom
 | A window | `Exchange` with one operand if it can be read, then `WriteWord` if it can be written. |
 | A memory that takes runs of up to *m* words | The same as a stream out of *m* + 2 fields: `PutField` for the count and for each word, fields 1 to *m* + 1, then `Offer`, whose own top is the place. |
 | A destination | `PushDestination`. |
-| Every kind, after its ports | `OwnName`, `OwnCore`, `EndThread`, `Break`; then `ReceiveCells` for each count from 1 to 16, `SendCells` for each count from 1 to 16, and `SpawnCells` for each count from 0 to 15; then `OwnBlock` for each of four allocators, `Allocate` for each of four, `Free`, `BlockPlace` and `UseBlock`. |
+| Every kind, after its ports | `OwnName`, `OwnCore`, `EndThread`, `Break`; then `ReceiveCells` for each count from 1 to 16, `SendCells` for each count from 1 to 16, and `SpawnCells` for each count from 0 to 15; then `OwnBlock` for each of four allocators, `Allocate` for each of four, `Free`, `BlockPlace` and `UseBlock`; then `SendRun` for each count from 0 to 7, `ReceiveHead` for each count from 1 to 7, and `ReceiveRun`. |
 
-The most cells a message may have is 16 (`messageCellsMost`). The count of a message's cells is in the operation and not on the stack, so a send, a spawn or a receive of any length is one instruction. A program declares at most four allocators (`allocatorsMost`), and which one is in the operation too. The sixty-three leave a kind 65 of the 128 for its ports.
+The most cells a message may have is 16 (`messageCellsMost`). The count of a message's cells is in the operation and not on the stack, so a send, a spawn or a receive of any length is one instruction. A program declares at most four allocators (`allocatorsMost`), and which one is in the operation too. A message with a run of a block has up to 7 cells of the stack before the run (`runCellsMost`). The seventy-nine leave a kind 49 of the 128 for its ports.
 
 ### The shape of each
 
@@ -174,6 +174,9 @@ The kind declares four ports in this order (`kindOf` in `Mandelbrot.fs`): the st
 | 69 | `Free` | `free` | `0x7345` |  |
 | 70 | `BlockPlace` | part of `block@` and `block!` | `0x7746` |  |
 | 71 | `UseBlock` | `use` | `0x7347` |  |
+| 72 to 79 | `SendRun` 0 to 7 | `send-run` | `0x7748 to 0x774F` | Sends cells of the stack and then a run of the block in use. A core has this and the two below when its build has `runs`, which the Mandelbrot build has not. |
+| 80 to 86 | `ReceiveHead` 1 to 7 | `receive-head` | `0x7450 to 0x7456` | Pushes the first cells of the oldest waiting message and leaves the rest. |
+| 87 | `ReceiveRun` | `receive-run` | `0x7757` | Writes the cells of the oldest waiting message into the block in use. |
 
 The encoded column is `encode` of `externalInstruction` for each index, with the returns bit clear. Where the compiler folds a word's exit into one of these, bit 11 is set as well.
 
@@ -186,6 +189,9 @@ The compiler writes each of these as plain instructions in the word's body. Noth
 | `with a b dest send` | one `SendCells 2` | Stack: a, b, dest. The thread parks with all three where they are. A sender beside the core reads dest and then a and b from the thread's stack, and the message leaves as \[dest; a; b\], in the order written. When the thread is woken all three are dropped. |
 | `with a b where spawn word` | the literal of the word's address, then one `SpawnCells 2` | Stack: a, b, where, and then the address on top. The message leaves as \[where; address of word; a; b\], and all four are dropped. The core it reaches starts a thread at that address with a and b on its stack, b on top. |
 | `receive ( x y )` | one `ReceiveCells 2` | The comment's names are the count of the message's cells; a `receive` with no comment is `ReceiveCells 1`. The thread parks once and is woken with the whole message pushed in the order it was sent, so y is on top. A message with another number of cells stops the thread with a fault. |
+| `with a place step count dest send-run` | one `SendRun 1` | Stack: a, place, step, count, dest. The message leaves as \[dest; a; the cell at place of the block in use; the cell a step on; and so on for count\], and all five are dropped. The sender reads the run from the memory of blocks ([A run of a block](sending.md#a-run-of-a-block)). |
+| `receive-head ( x )` | one `ReceiveHead 1` | Pushes the first cell of the oldest waiting message. The cells after it stay in the mailbox for the next `receive-run`, `receive` or `receive-head`. |
+| `place step receive-run` | one `ReceiveRun` | Stack: place, step. The cells at the head of the mailbox are written to the block in use, the first at place and each after it a step on; place and step are dropped and how many cells there were is pushed ([The first cells, and the rest into a block](receiving.md#the-first-cells-and-the-rest-into-a-block)). |
 | `self` | one `OwnName` | Pushes the running thread's name: its node, its number and its generation count. See [The message network](network.md) for the layout of a name. |
 | `this-core` | one `OwnCore` | Pushes this core's address with the creator bit set. |
 | `name` of a destination port | one `PushDestination` | Pushes the address the parent wired to that port. |
@@ -193,7 +199,7 @@ The compiler writes each of these as plain instructions in the word's body. Noth
 | `name!`, a window | `WriteWord`, then a drop | Stack: word, index. Both are gone afterwards. |
 | `with place w0 w1 name store`, a memory that takes runs | `PutField` for each word, the last written first; the literal of how many words; `PutField` for the count; `Offer` | Stack: place, w0, w1. The run leaves as the place, the count and the words, and the thread parks until the design has taken it. A run of *n* words is *n* + 3 instructions: seven for the picture's four cells. The compiler refuses a run of no words or of more than the port was declared to take. |
 
-`with` itself compiles to nothing. It marks the stack depth so that `send`, `spawn` and `store` can count the cells written since, and the compiler refuses a `spawn` that hands over a different number of cells than the word's stack comment says it takes. It also refuses a `send` of more than 16 cells, a `spawn` that hands over more than 15, and a `receive` whose comment names more than 16.
+`with` itself compiles to nothing. It marks the stack depth so that `send`, `spawn` and `store` can count the cells written since, and the compiler refuses a `spawn` that hands over a different number of cells than the word's stack comment says it takes. It also refuses a `send` of more than 16 cells, a `spawn` that hands over more than 15, a `receive` whose comment names more than 16, and a `send-run` with more than 7 cells before its run or a `receive-head` of more than 7.
 
 Each message word is one instruction. The thread is handed to a machine beside the core and brought back when the machine is done, so the core spends no turn on a cell of a message. The sender, and what happens when several threads of a core send at once, are on [Sending](sending.md); how a whole message is written onto a parked thread's stack is on [Receiving and mailboxes](receiving.md). What a core does with a message that starts a thread is on [Threads and scheduling](threads.md).
 

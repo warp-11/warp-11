@@ -180,11 +180,15 @@ let forthKindOf (kind: Warp11.Forth.Ports.ForthKind) (depths: StackDepths) : For
             | Runs(portName, words, word, most) -> k.runs portName words word most |> ignore
             | Destination portName -> k.destination portName |> ignore)
 
-/// Where one of the layer's memories lives. Either is read in the cycle
+/// Where one of the layer's memories lives. Each is read in the cycle
 /// after it is addressed, so a program and the turn cannot tell.
 type MemoryStorage =
     | InBlock
     | InLutMemory
+    /// UltraRAM, on a part that has it: a block is 288 Kb, so it is for a
+    /// core's large memories. It cannot be built holding anything, so not
+    /// for the program.
+    | InUltra
 
 /// A machine beside the core that has a parked thread's data stack: while
 /// it `holds`, the stack of the thread in `slot` is read at `at`, the word
@@ -197,6 +201,46 @@ type private StackLease =
       cell: Expr
       writes: Expr
       read: Expr }
+
+/// The memory of blocks as two machines beside the core have it, between
+/// the turn's uses of it. A read is asked with `readWants` at `readAt`, and
+/// `read` has the cell the cycle after one in which `readGranted` was up.
+/// A write is asked with `writeWants`, and is made in any cycle in which
+/// `writeBusy` is down.
+type private BlockLease =
+    { readWants: Expr
+      readAt: Expr
+      readGranted: Expr
+      read: Expr
+      writeWants: Expr
+      writeAt: Expr
+      writeCell: Expr
+      writeBusy: Expr }
+
+/// What the sender keeps of a message that has a run of a block, and the
+/// states it passes through for one.
+type private RunSender =
+    { /// The message in hand has a run.
+      now: Expr
+      /// Cells of the run still to send, the step from one to the next, and
+      /// the next one's place in the block.
+      left: Expr
+      step: Expr
+      rel: Expr
+      /// A cell read and not yet taken.
+      cell: Expr
+      /// The run is not one that may be sent.
+      bad: Expr
+      aimsCount: Expr
+      takesCount: Expr
+      takesStep: Expr
+      takesPlace: Expr
+      checks: Expr
+      asks: Expr
+      gets: Expr
+      holds: Expr
+      /// The check has ended and found the run bad, this cycle.
+      refuses: Expr }
 
 /// How a core and its layer are built. The application states it.
 type ForthBuild =
@@ -250,6 +294,11 @@ type ForthBuild =
       /// Instructions the code memory holds when it can be written, a
       /// power of two; the program's own size otherwise.
       codeWords: int
+      /// Whether a thread may send a run of a block's cells as a message and
+      /// receive one into a block (`send-run`, `receive-head`,
+      /// `receive-run`): the sender and the mailbox machine then reach the
+      /// memory of blocks, between the turn's own uses of it.
+      runs: bool
       /// Cycles a thread may keep the core while another waits its turn. A
       /// thread runs an instruction a cycle for that long, and for as long
       /// after as nothing waits; it gives way at once to a thread that is
@@ -280,6 +329,7 @@ type ForthBuild =
           reports = 0
           debug = false
           codeWords = 0
+          runs = false
           slice = 256 }
 
     /// How this build lays a thread's name in a cell of `cellWidth` bits.
@@ -444,13 +494,15 @@ let private memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) 
     match storage with
     | InBlock -> blockMem name addressBits wordBits
     | InLutMemory -> distributedMem name addressBits wordBits
+    | InUltra -> ultraMem name addressBits wordBits
 
 /// The word at `address`, a cycle later, as a wire called `name`.
 let private readOf (storage: MemoryStorage) (memory: Mem) (name: string) (wordBits: int) (address: Expr) : Expr =
     let word = wire name wordBits
 
     match storage with
-    | InBlock -> (memReadPort memory address).data ==> word
+    | InBlock
+    | InUltra -> (memReadPort memory address).data ==> word
     | InLutMemory ->
         let held = reg $"{name}_held" wordBits
         memRead memory address ==> held
@@ -608,6 +660,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 | true, InLutMemory -> preloadedDistributedMem "code" fetchBits instructionWidth words
                 | false, InBlock -> blockRom "code" instructionWidth words
                 | false, InLutMemory -> distributedRom "code" instructionWidth words
+                | _, InUltra -> failwith $"core kind '{name}': the program is built into its memory, and UltraRAM cannot be built holding anything"
 
             let wakeValid = wireBit "wake_valid"
             let wakeSlot = wire "wake_slot" slotBits
@@ -1327,15 +1380,43 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                       | SpawnCells cells -> yield index, cells, true
                       | _ -> () ]
 
+            // A message with a run of a block after its cells from the
+            // stack: three cells more to drop, the run's place, step and
+            // count.
+            let usesRuns =
+                program.instructions
+                |> Array.exists (fun instruction ->
+                    match instruction with
+                    | External e ->
+                        match operations[e.index] with
+                        | SendRun _
+                        | ReceiveHead _
+                        | ReceiveRun -> true
+                        | _ -> false
+                    | _ -> false)
+
+            if usesRuns && not build.runs then
+                failwith $"core kind '{name}': the program sends or receives a run of a block, and the build does not have `runs`"
+
+            if build.runs && program.allocators.IsEmpty then
+                failwith $"core kind '{name}': a build with `runs` needs a program with an allocator, for the block a run is of"
+
+            let sendRuns =
+                [ if build.runs then
+                      for index, operation in indexed do
+                          match operation with
+                          | SendRun cells -> yield index, cells
+                          | _ -> () ]
+
             let messageCountBits = bitsToHold (messageCellsMost + 1)
             let isMessage = wireBit "is_message"
-            anyOf [ for index, _, _ in messages -> index ] ==> isMessage
+            anyOf ([ for index, _, _ in messages -> index ] @ List.map fst sendRuns) ==> isMessage
             let isSpawn = wireBit "is_spawn"
             anyOf [ for index, _, spawns in messages do if spawns then yield index ] ==> isSpawn
             let messageCount = wire "message_cells" messageCountBits
 
-            (lit 0UL messageCountBits, messages)
-            ||> List.fold (fun rest (index, cells, _) -> mux (named index) (lit (uint64 cells) messageCountBits) rest)
+            (lit 0UL messageCountBits, [ for index, cells, _ in messages -> index, cells ] @ sendRuns)
+            ||> List.fold (fun rest (index, cells) -> mux (named index) (lit (uint64 cells) messageCountBits) rest)
             ==> messageCount
             // A message drops its cells and its destination, and a thread
             // made drops its address as well. One that asks for more cells
@@ -1343,8 +1424,8 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let dropBits = bitsToHold (messageCellsMost + 2)
             let messageDrop = wire "message_drop" dropBits
 
-            (lit 0UL dropBits, messages)
-            ||> List.fold (fun rest (index, cells, spawns) -> mux (named index) (lit (uint64 (cells + (if spawns then 2 else 1))) dropBits) rest)
+            (lit 0UL dropBits, [ for index, cells, spawns in messages -> index, cells + (if spawns then 2 else 1) ] @ [ for index, cells in sendRuns -> index, cells + 4 ])
+            ||> List.fold (fun rest (index, drop) -> mux (named index) (lit (uint64 drop) dropBits) rest)
             ==> messageDrop
             let dropsMessage = wireBit "drops_message"
             (isExternal &&& isMessage) ==> dropsMessage
@@ -1359,11 +1440,19 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             named (indexOf OwnCore) ==> isOwnCore
             let isEnd = wireBit "is_end"
             named (indexOf EndThread) ==> isEnd
+            let receiveHeads =
+                [ if build.runs then
+                      for index, operation in indexed do
+                          match operation with
+                          | ReceiveHead cells -> yield index, cells
+                          | _ -> () ]
+
             let receives =
                 [ for index, operation in indexed do
                       match operation with
                       | ReceiveCells cells -> yield index, cells
                       | _ -> () ]
+                @ receiveHeads
 
             let isReceive = wireBit "is_receive"
             anyOf (List.map fst receives) ==> isReceive
@@ -1381,10 +1470,28 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
             let parkedPointers = [ for slot in 0 .. slots - 1 -> reg $"receive_pointer_%d{slot}" dataBits ]
             let parkedCounts = [ for slot in 0 .. slots - 1 -> reg $"receive_count_%d{slot}" messageCountBits ]
 
+            // With runs: whether the message is sent from a block, whether a
+            // `receive` takes only a message's first cells, and whether it
+            // takes the rest into a block.
+            let runSends, headReceives, runReceives =
+                if build.runs then
+                    let runSends = wireBit "is_send_run"
+                    anyOf (List.map fst sendRuns) ==> runSends
+                    let headReceives = wireBit "is_receive_head"
+                    anyOf (List.map fst receiveHeads) ==> headReceives
+                    let runReceives = wireBit "is_receive_run"
+                    named (indexOf ReceiveRun) ==> runReceives
+                    Some(runSends :> Expr), Some(headReceives :> Expr), Some(runReceives :> Expr)
+                else
+                    None, None, None
+
+            let parkedHeads = [ if build.runs then for slot in 0 .. slots - 1 -> regBit $"receive_head_%d{slot}" ]
+
             for slot in 0 .. slots - 1 do
                 If (receiveParks &&& eq slot3 (uint64 slot)) (fun () ->
                     dataPointer ==> parkedPointers[slot]
-                    receiveCount ==> parkedCounts[slot])
+                    receiveCount ==> parkedCounts[slot]
+                    headReceives |> Option.iter (fun heads -> heads ==> parkedHeads[slot]))
             let bound =
                 [ for port, pins in reached do
                       for pin in pins do
@@ -1627,6 +1734,28 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 | Some path -> pick path ||| rest
                 | None -> rest
 
+            let blockLease =
+                if build.runs then
+                    Some
+                        { readWants = wireBit "run_read_wants"
+                          readAt = wire "run_read_at" blockBits
+                          readGranted = wireBit "run_read_granted"
+                          read = wire "run_read" cellWidth
+                          writeWants = wireBit "run_write_wants"
+                          writeAt = wire "run_write_at" blockBits
+                          writeCell = wire "run_write_cell" cellWidth
+                          writeBusy = wireBit "run_write_busy" }
+                else
+                    None
+
+            /// A value as so many bits: its low bits, or zeros above it.
+            let fitted (bits: int) (value: Expr) = if width value >= bits then slice (bits - 1) 0 value else pad bits value
+
+            /// Whether a cell has anything above its low `bits`.
+            let above (bits: int) (cell: Expr) = if width cell > bits then bnot (eq (slice (width cell - 1) bits cell) 0UL) else lit 0UL 1
+
+            let runBits = bitsToHold (kind.depths.message + 1)
+
             let isImmediate = wireBit "is_immediate"
             withOwn (fun path -> path.is) (isOwnName ||| isOwnCore ||| isEnd ||| isBound ||| ownBlockNow) ==> isImmediate
             let isPut = wireBit "is_put"
@@ -1719,7 +1848,11 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                           ready = outReady
                           layout = messageLayout cellWidth }
 
-            (asks &&& isReceive) ==> receiveAsks
+            (asks
+             &&& (match runReceives with
+                  | Some runs -> isReceive ||| runs
+                  | None -> isReceive))
+            ==> receiveAsks
 
             let completes = wireBit "completes"
 
@@ -1918,15 +2051,24 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let sendParks = wireBit "send_parks"
                   (asks &&& isMessage) ==> sendParks
                   let ringBits = bitsToHold slots
-                  let parkedWidth = 1 + messageCountBits + dataBits + cellWidth + slotBits
+                  let parkedWidth = (if build.runs then 1 else 0) + 1 + messageCountBits + dataBits + cellWidth + slotBits
                   let ring = memoryOf build.ring "send_ring" ringBits parkedWidth
                   let ringHead = reg "send_ring_head" ringBits
                   let ringTail = reg "send_ring_tail" ringBits
                   let ringCount = reg "send_ring_count" (ringBits + 1)
-                  memWrite ring ringTail (cat isSpawn (cat messageCount (cat dataPointer (cat top slot3)))) sendParks
+                  let parkedWord = cat isSpawn (cat messageCount (cat dataPointer (cat top slot3)))
+
+                  memWrite
+                      ring
+                      ringTail
+                      (match runSends with
+                       | Some runs -> cat runs parkedWord
+                       | None -> parkedWord)
+                      sendParks
                   If sendParks (fun () -> (ringTail + 1UL) ==> ringTail)
                   let parked = readOf build.ring ring "send_ring_read" parkedWidth ringHead
-                  let state = reg "send_state" 3
+                  let stateBits = if build.runs then 4 else 3
+                  let state = reg "send_state" stateBits
                   let is (code: uint64) = eq state code
                   let idle, aimsMaker, heads, addresses, carries, wakes, fetches = is 0UL, is 1UL, is 2UL, is 3UL, is 4UL, is 5UL, is 6UL
 
@@ -1941,20 +2083,76 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let under = reg "send_under" dataBits
                   let left = reg "send_left" messageCountBits
                   let spawns = regBit "send_spawns"
+
+                  // A message with a run: the run's count, step and place
+                  // are read from the stack under the destination, the run
+                  // is held to its block, and then each of its cells is
+                  // read from the block and offered after the stack's.
+                  let run =
+                      match blockLease with
+                      | Some _ ->
+                          Some
+                              { now = regBit "send_run"
+                                left = reg "send_run_left" runBits
+                                step = reg "send_run_step" blockBits
+                                rel = reg "send_run_place" blockBits
+                                cell = reg "send_run_cell" cellWidth
+                                bad = regBit "send_run_bad"
+                                aimsCount = is 7UL
+                                takesCount = is 8UL
+                                takesStep = is 9UL
+                                takesPlace = is 10UL
+                                checks = is 11UL
+                                asks = is 12UL
+                                gets = is 13UL
+                                holds = is 14UL
+                                refuses = wireBit "send_run_refuses" }
+                      | None -> None
+
                   bnot (idle ||| fetches) ==> sending.holds
                   let outReady = wireBit "send_out_ready"
                   registerStreamReady outReady
                   let moves = wireBit "send_moves"
-                  ((heads ||| addresses ||| carries) &&& outReady) ==> moves
+
+                  ((match run with
+                    | Some run -> heads ||| addresses ||| carries ||| run.gets ||| run.holds
+                    | None -> heads ||| addresses ||| carries)
+                   &&& outReady)
+                  ==> moves
+
                   let outCell = wire "send_out_cell" cellWidth
-                  mux heads (mux spawns sending.read sentTop) (mux addresses sentTop sending.read) ==> outCell
-                  let outLast = wireBit "send_out_last"
-                  ((addresses &&& eq left 0UL) ||| (carries &&& eq left 1UL)) ==> outLast
 
                   mux
-                      (aimsMaker ||| (heads &&& spawns))
-                      pointer
-                      (mux (wakes ||| (moves &&& outLast)) under (mux (carries &&& moves) (at + 1UL) at))
+                      heads
+                      (mux spawns sending.read sentTop)
+                      (mux
+                          addresses
+                          sentTop
+                          (match run, blockLease with
+                           | Some run, Some lease -> mux run.gets lease.read (mux run.holds run.cell sending.read)
+                           | _ -> sending.read))
+                  ==> outCell
+
+                  let outLast = wireBit "send_out_last"
+
+                  (match run with
+                   | Some run -> (addresses &&& eq left 0UL) ||| (carries &&& eq left 1UL &&& bnot run.now) ||| ((run.gets ||| run.holds) &&& eq run.left 1UL)
+                   | None -> (addresses &&& eq left 0UL) ||| (carries &&& eq left 1UL))
+                  ==> outLast
+
+                  let stackAt =
+                      mux
+                          (aimsMaker ||| (heads &&& spawns))
+                          pointer
+                          (mux (wakes ||| (moves &&& outLast)) under (mux (carries &&& moves) (at + 1UL) at))
+
+                  (match run with
+                   | Some run ->
+                       mux
+                           run.aimsCount
+                           pointer
+                           (mux run.takesCount (pointer - 1UL) (mux run.takesStep (pointer - 2UL) (mux (run.asks ||| run.gets ||| run.holds ||| run.refuses) under stackAt)))
+                   | None -> stackAt)
                   ==> sending.at
 
                   let taken = wire "send_taken_pointer" dataBits
@@ -1964,34 +2162,140 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let takenCells = wire "send_taken_cells" dataBits
                   (if dataBits >= messageCountBits then pad dataBits takenCount else slice (dataBits - 1) 0 takenCount) ==> takenCells
                   let takenSpawns = wireBit "send_taken_spawns"
-                  slice (parkedWidth - 1) (parkedWidth - 1) parked ==> takenSpawns
+                  slice (messageCountBits + dataBits + cellWidth + slotBits) (messageCountBits + dataBits + cellWidth + slotBits) parked ==> takenSpawns
                   let landed = wireBit "send_landed"
 
-                  ifElse
-                      [ idle &&& bnot (eq ringCount 0UL), (fun () -> 6UL ==> state)
-                        fetches,
-                        (fun () ->
-                            slice (slotBits - 1) 0 parked ==> sending.slot
-                            slice (slotBits + cellWidth - 1) slotBits parked ==> sentTop
-                            taken ==> pointer
-                            takenCount ==> left
-                            takenSpawns ==> spawns
-                            mux takenSpawns (taken - takenCells) (taken - takenCells + 1UL) ==> at
-                            mux takenSpawns (taken - takenCells - 1UL) (taken - takenCells) ==> under
-                            mux takenSpawns (lit 1UL 3) (lit 2UL 3) ==> state)
-                        aimsMaker, (fun () -> 2UL ==> state)
-                        heads &&& moves, (fun () -> mux spawns (lit 3UL 3) (lit 4UL 3) ==> state)
-                        addresses &&& moves, (fun () -> mux outLast (lit 5UL 3) (lit 4UL 3) ==> state)
-                        carries &&& moves,
-                        (fun () ->
-                            (at + 1UL) ==> at
-                            (left - 1UL) ==> left
-                            If outLast (fun () -> 5UL ==> state))
-                        wakes &&& landed, (fun () -> 0UL ==> state) ]
+                  match run, blockLease with
+                  | Some run, Some lease ->
+                      let takenRun = wireBit "send_taken_run"
+                      slice (parkedWidth - 1) (parkedWidth - 1) parked ==> takenRun
+                      // Under a run's destination are its count, its step
+                      // and its place, and the stack's cells are under those.
+                      let takenUnder = wire "send_taken_under" dataBits
+                      mux takenRun (taken - 3UL) taken ==> takenUnder
+                      let usedAt = wire "send_run_block" blockBits
+                      selectIndexed sending.slot [ for at in useAts -> at :> Expr ] ==> usedAt
+                      let usedHas = wireBit "send_run_block_there"
+                      selectIndexed sending.slot [ for has in useHases -> has :> Expr ] ==> usedHas
+                      let width' = blockBits + runBits + 1
+                      let limit = wire "send_run_limit" width'
+                      let usedCells = wire "send_run_cells" cellWidth
+                      cellsOf (selectIndexed sending.slot [ for from in useOfs -> from :> Expr ]) ==> usedCells
+                      fitted width' usedCells ==> limit
+                      // The last place of the run, worked out a bit of its
+                      // count a cycle.
+                      let reach = reg "send_run_reach" width'
+                      let doubled = reg "send_run_doubled" width'
+                      let counted = reg "send_run_counted" runBits
+                      let ended = wireBit "send_run_checked"
+                      eq counted 0UL ==> ended
+                      (run.checks &&& ended &&& (run.bad ||| bnot (lt reach limit))) ==> run.refuses
+                      let most = lit (uint64 kind.depths.message) cellWidth
+                      let lasts = wireBit "send_run_last"
+                      eq run.left 1UL ==> lasts
+                      run.asks ==> lease.readWants
+                      (usedAt + run.rel) ==> lease.readAt
+
+                      let moved () =
+                          ifElse
+                              [ lasts, (fun () -> 5UL ==> state)
+                                lit 1UL 1,
+                                (fun () ->
+                                    (run.left - 1UL) ==> run.left
+                                    (run.rel + run.step) ==> run.rel
+                                    12UL ==> state) ]
+
+                      ifElse
+                          [ idle &&& bnot (eq ringCount 0UL), (fun () -> 6UL ==> state)
+                            fetches,
+                            (fun () ->
+                                slice (slotBits - 1) 0 parked ==> sending.slot
+                                slice (slotBits + cellWidth - 1) slotBits parked ==> sentTop
+                                taken ==> pointer
+                                takenCount ==> left
+                                takenSpawns ==> spawns
+                                takenRun ==> run.now
+                                0UL ==> run.bad
+                                mux takenSpawns (takenUnder - takenCells) (takenUnder - takenCells + 1UL) ==> at
+                                mux takenSpawns (takenUnder - takenCells - 1UL) (takenUnder - takenCells) ==> under
+                                mux takenRun (lit 7UL stateBits) (mux takenSpawns (lit 1UL stateBits) (lit 2UL stateBits)) ==> state)
+                            aimsMaker, (fun () -> 2UL ==> state)
+                            run.aimsCount, (fun () -> 8UL ==> state)
+                            run.takesCount,
+                            (fun () ->
+                                fitted runBits sending.read ==> run.left
+                                (eq sending.read 0UL ||| lt most sending.read ||| lt most (sending.read + pad cellWidth left)) ==> run.bad
+                                9UL ==> state)
+                            run.takesStep,
+                            (fun () ->
+                                fitted blockBits sending.read ==> run.step
+                                If (above blockBits sending.read) (fun () -> 1UL ==> run.bad)
+                                10UL ==> state)
+                            run.takesPlace,
+                            (fun () ->
+                                fitted blockBits sending.read ==> run.rel
+                                fitted width' (fitted blockBits sending.read) ==> reach
+                                pad width' run.step ==> doubled
+                                (run.left - 1UL) ==> counted
+                                If (above blockBits sending.read ||| bnot usedHas) (fun () -> 1UL ==> run.bad)
+                                11UL ==> state)
+                            run.checks &&& bnot ended,
+                            (fun () ->
+                                If (slice 0 0 counted) (fun () -> (reach + doubled) ==> reach)
+                                cat (slice (width' - 2) 0 doubled) (lit 0UL 1) ==> doubled
+                                cat (lit 0UL 1) (slice (runBits - 1) 1 counted) ==> counted)
+                            run.refuses,
+                            (fun () ->
+                                1UL ==> run.bad
+                                5UL ==> state)
+                            run.checks, (fun () -> 2UL ==> state)
+                            heads &&& moves, (fun () -> mux spawns (lit 3UL stateBits) (mux (run.now &&& eq left 0UL) (lit 12UL stateBits) (lit 4UL stateBits)) ==> state)
+                            addresses &&& moves, (fun () -> mux outLast (lit 5UL stateBits) (lit 4UL stateBits) ==> state)
+                            carries &&& moves,
+                            (fun () ->
+                                (at + 1UL) ==> at
+                                (left - 1UL) ==> left
+
+                                ifElse
+                                    [ outLast, (fun () -> 5UL ==> state)
+                                      run.now &&& eq left 1UL, (fun () -> 12UL ==> state) ])
+                            run.asks &&& lease.readGranted, (fun () -> 13UL ==> state)
+                            run.gets &&& moves, moved
+                            run.gets,
+                            (fun () ->
+                                lease.read ==> run.cell
+                                14UL ==> state)
+                            run.holds &&& moves, moved
+                            wakes &&& landed, (fun () -> 0UL ==> state) ]
+                  | _ ->
+                      ifElse
+                          [ idle &&& bnot (eq ringCount 0UL), (fun () -> 6UL ==> state)
+                            fetches,
+                            (fun () ->
+                                slice (slotBits - 1) 0 parked ==> sending.slot
+                                slice (slotBits + cellWidth - 1) slotBits parked ==> sentTop
+                                taken ==> pointer
+                                takenCount ==> left
+                                takenSpawns ==> spawns
+                                mux takenSpawns (taken - takenCells) (taken - takenCells + 1UL) ==> at
+                                mux takenSpawns (taken - takenCells - 1UL) (taken - takenCells) ==> under
+                                mux takenSpawns (lit 1UL 3) (lit 2UL 3) ==> state)
+                            aimsMaker, (fun () -> 2UL ==> state)
+                            heads &&& moves, (fun () -> mux spawns (lit 3UL 3) (lit 4UL 3) ==> state)
+                            addresses &&& moves, (fun () -> mux outLast (lit 5UL 3) (lit 4UL 3) ==> state)
+                            carries &&& moves,
+                            (fun () ->
+                                (at + 1UL) ==> at
+                                (left - 1UL) ==> left
+                                If outLast (fun () -> 5UL ==> state))
+                            wakes &&& landed, (fun () -> 0UL ==> state) ]
 
                   let outgoing: Stream<Expr list> =
                       { payload = [ outCell; outLast ]
-                        valid = heads ||| addresses ||| carries
+                        valid =
+                          (match run with
+                           | Some run -> heads ||| addresses ||| carries ||| run.gets ||| run.holds
+                           | None -> heads ||| addresses ||| carries)
                         ready = outReady
                         layout = messageLayout cellWidth }
 
@@ -2014,7 +2318,14 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                       away |> streamSink io.messages.leaving
                   | _ -> ()
 
-                  yield sendParks, wakes, landed, sending.slot, asAnswer sending.read, None
+                  // The answer's bit above its cell says a run was not sent.
+                  let sentAnswer =
+                      match run with
+                      | Some run when answerWidth = cellWidth + 1 -> cat run.bad sending.read
+                      | Some run -> cat run.bad (cat (lit 0UL (answerWidth - cellWidth - 1)) sending.read)
+                      | None -> asAnswer sending.read
+
+                  yield sendParks, wakes, landed, sending.slot, sentAnswer, None
 
                   // Receiving. A core's mailboxes are chains of cells in one
                   // pool. A cell that arrives for a thread is written to a
@@ -2170,8 +2481,20 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let isResetKind = eq mailKind 2UL
                   let gives = wireBit "mail_gives"
                   (mailLooks &&& isReceiveKind &&& holds) ==> gives
+                  // With runs: a `receive-run` under way, which writes a
+                  // message's cells to a block and not to the stack, and
+                  // what it was asked with.
+                  let runWalk =
+                      match blockLease with
+                      | Some _ -> Some(regBit "mail_run")
+                      | None -> None
+
                   let waits = wireBit "mail_waits"
-                  (mailLooks &&& isReceiveKind &&& bnot holds) ==> waits
+
+                  (match runWalk with
+                   | Some run -> mailLooks &&& isReceiveKind &&& bnot holds &&& bnot run
+                   | None -> mailLooks &&& isReceiveKind &&& bnot holds)
+                  ==> waits
                   let resets = wireBit "mail_resets"
                   (mailLooks &&& isResetKind) ==> resets
                   let dropsDead = wireBit "mail_drops"
@@ -2189,8 +2512,23 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   (mailLooks &&& isFileKind &&& known &&& bnot mailWaiting &&& fits &&& holds &&& landLinks) ==> joinWaits
                   let joins = wireBit "mail_joins"
                   (mailLooks &&& isFileKind &&& known &&& bnot mailWaiting &&& fits &&& bnot joinWaits) ==> joins
+                  // A cell of a run is written when the turn is not writing
+                  // the memory of blocks, and the walk waits a cycle when
+                  // it is.
+                  let runWaits =
+                      match runWalk, blockLease with
+                      | Some run, Some lease ->
+                          let waits = wireBit "mail_run_waits"
+                          (eq mailState 2UL &&& run &&& lease.writeBusy) ==> waits
+                          Some waits
+                      | _ -> None
+
                   let frees = wireBit "mail_frees"
-                  eq mailState 2UL ==> frees
+
+                  (match runWaits with
+                   | Some waits -> eq mailState 2UL &&& bnot waits
+                   | None -> eq mailState 2UL)
+                  ==> frees
                   (joins ||| dropsDead ||| hands) ==> unfiled.ready
                   let mailFiling = wireBit "mail_filing"
                   (bnot (eq mailState 0UL) &&& isFileKind) ==> mailFiling
@@ -2232,22 +2570,99 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                   let storedLast = wireBit "mail_stored_last"
                   slice cellWidth cellWidth stored ==> storedLast
                   let handsOn = wireBit "mail_hands_on"
-                  (hands &&& bnot storedLast) ==> handsOn
+
+                  // Where the hand-over ends: at a message's last cell, or,
+                  // for a `receive-head`, when it has the cells it asked
+                  // for, which must leave some of the message behind them.
+                  let reachedNow = eq (mux hands (lit 1UL messageCountBits) (got + 1UL)) (mux hands (selectIndexed handsSlot parkedCounts) wanted)
+
+                  let headWalk =
+                      match blockLease with
+                      | Some _ -> Some(regBit "mail_takes_head")
+                      | None -> None
+
+                  let stops, whole =
+                      match headWalk with
+                      | Some head ->
+                          let reached = wireBit "deliver_reached"
+                          reachedNow ==> reached
+                          let heads = wireBit "deliver_heads"
+                          mux hands (selectIndexed handsSlot [ for parked in parkedHeads -> parked :> Expr ]) head ==> heads
+                          let stops = wireBit "deliver_stops"
+                          (storedLast ||| (heads &&& reached)) ==> stops
+                          let whole = wireBit "deliver_whole"
+                          (reached &&& bnot (heads &&& storedLast)) ==> whole
+                          stops :> Expr, whole
+                      | None ->
+                          storedLast :> Expr, wireBit "deliver_whole"
+
+                  (hands &&& bnot stops) ==> handsOn
                   // The cell after the one in hand is read as that one is
                   // dealt with.
-                  mux (frees ||| handsOn) link (mux mailLooks mailHead recordHead) ==> firstAt
-                  ((frees ||| hands) &&& bnot storedLast) ==> delivering.writes
+                  (match runWaits with
+                   | Some waits -> mux waits walkAt (mux (frees ||| handsOn) link (mux mailLooks mailHead recordHead))
+                   | None -> mux (frees ||| handsOn) link (mux mailLooks mailHead recordHead))
+                  ==> firstAt
+
+                  (match runWalk with
+                   | Some run -> (frees ||| hands) &&& bnot stops &&& bnot run
+                   | None -> (frees ||| hands) &&& bnot stops)
+                  ==> delivering.writes
+
                   mux hands handsSlot mailSlot ==> delivering.slot
                   mux hands (selectIndexed handsSlot parkedPointers + 2UL) place ==> delivering.at
                   slice (cellWidth - 1) 0 stored ==> delivering.cell
 
-                  // The answer's bit above its cell says the message had
-                  // as many cells as the thread's `receive` says.
-                  let whole = wireBit "deliver_whole"
+                  if headWalk.IsNone then
+                      reachedNow ==> whole
 
-                  eq (mux hands (lit 1UL messageCountBits) (got + 1UL)) (mux hands (selectIndexed handsSlot parkedCounts) wanted)
-                  ==> whole
-                  let handed = cat whole (slice (cellWidth - 1) 0 stored)
+                  // The answer's bit above its cell says the message had
+                  // as many cells as the thread's `receive` says; for a
+                  // run, that every cell was written inside its block,
+                  // and the cell is how many there were.
+                  let handed =
+                      match runWalk, blockLease with
+                      | Some run, Some lease ->
+                          let width' = blockBits + 1
+                          let rel = reg "mail_run_place" width'
+                          let step = reg "mail_run_step" blockBits
+                          let start = reg "mail_run_block" blockBits
+                          let limit = reg "mail_run_limit" width'
+                          let bad = regBit "mail_run_bad"
+                          let count = reg "mail_run_count" poolCountBits
+                          let inside = wireBit "mail_run_inside"
+                          (bnot bad &&& lt rel limit) ==> inside
+                          (eq mailState 2UL &&& run &&& inside) ==> lease.writeWants
+                          (start + slice (blockBits - 1) 0 rel) ==> lease.writeAt
+                          let usedCells = wire "mail_run_cells" cellWidth
+                          cellsOf useOf ==> usedCells
+                          let counted = wire "mail_run_counted" poolCountBits
+                          (count + 1UL) ==> counted
+                          slice (cellWidth - 1) 0 stored ==> lease.writeCell
+
+                          ifElse
+                              [ parks,
+                                (fun () ->
+                                    (match runReceives with
+                                     | Some runs -> runs
+                                     | None -> lit 0UL 1)
+                                    ==> run
+
+                                    fitted width' (fitted blockBits next) ==> rel
+                                    fitted blockBits top ==> step
+                                    useAt ==> start
+                                    fitted width' usedCells ==> limit
+                                    (bnot useHas ||| above blockBits next ||| above blockBits top) ==> bad
+                                    0UL ==> count)
+                                frees &&& run,
+                                (fun () ->
+                                    (rel + pad width' step) ==> rel
+                                    (count + 1UL) ==> count
+                                    If (bnot inside) (fun () -> 1UL ==> bad))
+                                landed, (fun () -> 0UL ==> run) ]
+
+                          mux run (cat inside (fitted cellWidth counted)) (cat whole (slice (cellWidth - 1) 0 stored))
+                      | _ -> cat whole (slice (cellWidth - 1) 0 stored)
 
                   ifElse
                       [ dropsDead,
@@ -2312,6 +2727,12 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                                       (mux leaves (marked threads.leaveForced one quiet) (mux backs (unmarked quiet) (marked queued away asItIs)))))))
                       (frees ||| (mailLooks &&& bnot gives))
 
+                  headWalk
+                  |> Option.iter (fun head ->
+                      ifElse
+                          [ handsOn, (fun () -> selectIndexed handsSlot [ for parked in parkedHeads -> parked :> Expr ] ==> head)
+                            mailLooks, (fun () -> selectIndexed mailSlot [ for parked in parkedHeads -> parked :> Expr ] ==> head) ])
+
                   ifElse
                       [ handsOn,
                         (fun () ->
@@ -2329,7 +2750,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                             (selectIndexed mailSlot parkedPointers + 2UL) ==> place
                             0UL ==> got
                             selectIndexed mailSlot parkedCounts ==> wanted)
-                        frees &&& bnot storedLast,
+                        frees &&& bnot stops,
                         (fun () ->
                             link ==> walkAt
                             (heldCount - 1UL) ==> heldCount
@@ -2367,11 +2788,23 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                                 recordNumber ==> mailNumber)
                         yield mailStalled &&& mailIdle &&& unfiled.valid &&& bnot known, (fun () -> 0UL ==> mailStalled)
                         yield gives, (fun () -> 2UL ==> mailState)
+
+                        // A `receive-run` with no cell waiting is answered
+                        // at once, with nothing taken, and stops its thread.
+                        match runWalk with
+                        | Some run ->
+                            yield
+                                mailLooks &&& isReceiveKind &&& bnot holds &&& run,
+                                (fun () ->
+                                    lit 0UL (cellWidth + 1) ==> mailCell
+                                    3UL ==> mailState)
+                        | None -> ()
+
                         yield
                             hands,
                             (fun () ->
                                 handed ==> mailCell
-                                mux storedLast (lit 3UL 2) (lit 2UL 2) ==> mailState
+                                mux stops (lit 3UL 2) (lit 2UL 2) ==> mailState
                                 // The thread to wake is in the slot its number
                                 // is placed in.
                                 handsSlot ==> mailSlot)
@@ -2381,7 +2814,7 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                                 If (bnot joinWaits) (fun () -> 0UL ==> mailState)
                                 If refuses (fun () -> 1UL ==> mailStalled))
                         yield
-                            frees &&& storedLast,
+                            frees &&& stops,
                             (fun () ->
                                 handed ==> mailCell
                                 3UL ==> mailState)
@@ -2588,7 +3021,15 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                           (lt (lit (uint64 kind.depths.data) (max dataBits dropBits + 1)) pointerTaken ||| bnot (slice (answerWidth - 1) (answerWidth - 1) answer))
                           (leaves dataMove dataPointer kind.depths.data))
                   ||| leaves returnMove returnPointer kind.depths.returns
-                  ||| withOwn (fun path -> path.faults) (ownBlockFaults ||| blockFaults)))
+                  ||| (match runSends, runReceives with
+                       | Some sends, Some receives ->
+                           // The answer's top bit: up for a run that was not
+                           // sent, down for one that did not go into its
+                           // block.
+                           (isExternal &&& awaiting &&& sends &&& slice (answerWidth - 1) (answerWidth - 1) answer)
+                           ||| (isExternal &&& awaiting &&& receives &&& bnot (slice (answerWidth - 1) (answerWidth - 1) answer))
+                           ||| withOwn (fun path -> path.faults) (ownBlockFaults ||| blockFaults)
+                       | _ -> withOwn (fun path -> path.faults) (ownBlockFaults ||| blockFaults))))
             ==> overruns
 
             (runs &&& bnot overruns) ==> completes
@@ -2707,9 +3148,27 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
                 let handedCell = reg "own_handed_cell" cellWidth
                 (asking &&& path.writes &&& eq path.at aheadAt) ==> handed
                 written ==> handedCell
-                let read = readOf build.blocks path.memory "own_read" cellWidth (mux path.aims path.at (mux debugHas debugAt (mux asking aheadAt path.at)))
-                mux handed handedCell read ==> path.cell
-                memWrite path.memory path.at written (completes &&& path.writes))
+                match blockLease with
+                | Some lease ->
+                    // The turn's reads and writes go first; a machine
+                    // beside the core has the memory in any other cycle.
+                    let aiming = wireBit "own_aiming"
+                    (turn &&& path.aims) ==> aiming
+                    (lease.readWants &&& bnot aiming &&& bnot debugHas &&& bnot asking) ==> lease.readGranted
+
+                    let read =
+                        readOf build.blocks path.memory "own_read" cellWidth (mux aiming path.at (mux debugHas debugAt (mux asking aheadAt (mux lease.readWants lease.readAt path.at))))
+
+                    read ==> lease.read
+                    mux handed handedCell read ==> path.cell
+                    let writing = wireBit "own_writing"
+                    (turn &&& path.writes) ==> writing
+                    writing ==> lease.writeBusy
+                    memWrite path.memory (mux writing path.at lease.writeAt) (mux writing written lease.writeCell) ((completes &&& path.writes) ||| (lease.writeWants &&& bnot writing))
+                | None ->
+                    let read = readOf build.blocks path.memory "own_read" cellWidth (mux path.aims path.at (mux debugHas debugAt (mux asking aheadAt path.at)))
+                    mux handed handedCell read ==> path.cell
+                    memWrite path.memory path.at written (completes &&& path.writes))
 
             // A block taken is the slot's thread's own; a thread made
             // has none; a thread that ends gives its block back.
@@ -2838,385 +3297,439 @@ let forthCore (build: ForthBuild) (kind: ForthKind<'ports>) (program: ForthProgr
 
             cat (generation + 1UL) threads.number ==> threads.given
 
-            // The controller beside the core. A thread that has no slot and
-            // a reason to run waits in a ring. When a slot is free the
-            // controller brings the first of them back: its record from the
-            // table, its stacks' cells from the store into the slot's own
-            // memories, and one borrowed turn to set it going. When none is
-            // free it puts a thread away to make one: a thread asleep in
-            // `receive` with no mail first, and failing that one that has
-            // had its slot for the build's `stay` and is waiting its turn.
-            let storeBits = bitsToHold build.store
-            let storeCountBits = bitsToHold (build.store + 1)
-            let wordBits = storeBits + cellWidth
-            let store = memoryOf build.stackStore "stack_store" storeBits wordBits
-            let saved = memoryOf build.tables "thread_saved" numberBits (storeBits + baseWidth)
-            let readyRing = memoryOf build.ring "ready_ring" numberBits numberBits
-            let state = reg "away_state" 4
-            let is (code: uint64) = eq state code
+            // With no more threads than slots every thread has a slot of its
+            // own for as long as it lives, and nothing below is built: the
+            // controller, the store, the saved records and the ring of those
+            // ready.
+            if build.threads > slots then
+                // The controller beside the core. A thread that has no slot and
+                // a reason to run waits in a ring. When a slot is free the
+                // controller brings the first of them back: its record from the
+                // table, its stacks' cells from the store into the slot's own
+                // memories, and one borrowed turn to set it going. When none is
+                // free it puts a thread away to make one: a thread asleep in
+                // `receive` with no mail first, and failing that one that has
+                // had its slot for the build's `stay` and is waiting its turn.
+                let storeBits = bitsToHold build.store
+                let storeCountBits = bitsToHold (build.store + 1)
+                let wordBits = storeBits + cellWidth
+                let store = memoryOf build.stackStore "stack_store" storeBits wordBits
+                let saved = memoryOf build.tables "thread_saved" numberBits (storeBits + baseWidth)
+                let readyRing = memoryOf build.ring "ready_ring" numberBits numberBits
+                let state = reg "away_state" 4
+                let is (code: uint64) = eq state code
 
-            // The ring of threads that are away and ready to run.
-            let readyHead = reg "ready_head" numberBits
-            let readyTail = reg "ready_tail" numberBits
-            let readyCount = reg "ready_count" (bitsToHold (build.threads + 1))
-            let readyRead = readOf build.ring readyRing "ready_read" numberBits readyHead
-            memWrite readyRing readyTail threads.readyPushed threads.readyPush
-            If threads.readyPush (fun () -> (readyTail + 1UL) ==> readyTail)
-            let readyPops = wireBit "ready_pops"
-            is 1UL ==> readyPops
-            If readyPops (fun () -> (readyHead + 1UL) ==> readyHead)
+                // The ring of threads that are away and ready to run.
+                let readyHead = reg "ready_head" numberBits
+                let readyTail = reg "ready_tail" numberBits
+                let readyCount = reg "ready_count" (bitsToHold (build.threads + 1))
+                let readyRead = readOf build.ring readyRing "ready_read" numberBits readyHead
+                memWrite readyRing readyTail threads.readyPushed threads.readyPush
+                If threads.readyPush (fun () -> (readyTail + 1UL) ==> readyTail)
+                let readyPops = wireBit "ready_pops"
+                is 1UL ==> readyPops
+                If readyPops (fun () -> (readyHead + 1UL) ==> readyHead)
 
-            ifElse
-                [ threads.readyPush &&& bnot readyPops, (fun () -> (readyCount + 1UL) ==> readyCount)
-                  readyPops &&& bnot threads.readyPush, (fun () -> (readyCount - 1UL) ==> readyCount) ]
+                ifElse
+                    [ threads.readyPush &&& bnot readyPops, (fun () -> (readyCount + 1UL) ==> readyCount)
+                      readyPops &&& bnot threads.readyPush, (fun () -> (readyCount - 1UL) ==> readyCount) ]
 
-            // What is known of each slot: whether a thread is in it,
-            // which, whether it is asleep, whether it has had its stay,
-            // and whether a fault has stopped it there.
-            let stayBits = bitsToHold (build.stay + 1)
-            let stayLeft = reg "stay_left" stayBits
-            let expires = wireBit "stay_expires"
-            eq stayLeft 0UL ==> expires
-            mux expires (lit (uint64 build.stay) stayBits) (stayLeft - 1UL) ==> stayLeft
-            let commits = wireBit "away_commits"
-            let occupied = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_occupied" ]
-            let asleep = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_asleep" ]
-            let ripe = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_ripe" ]
-            let stuck = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_stuck" ]
-            let numberIn = [ for slot in 0 .. slots - 1 -> reg $"slot_%d{slot}_number" numberBits ]
+                // What is known of each slot: whether a thread is in it,
+                // which, whether it is asleep, whether it has had its stay,
+                // and whether a fault has stopped it there.
+                let stayBits = bitsToHold (build.stay + 1)
+                let stayLeft = reg "stay_left" stayBits
+                let expires = wireBit "stay_expires"
+                eq stayLeft 0UL ==> expires
+                mux expires (lit (uint64 build.stay) stayBits) (stayLeft - 1UL) ==> stayLeft
+                let commits = wireBit "away_commits"
+                let occupied = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_occupied" ]
+                let asleep = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_asleep" ]
+                let ripe = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_ripe" ]
+                let stuck = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_stuck" ]
+                let numberIn = [ for slot in 0 .. slots - 1 -> reg $"slot_%d{slot}_number" numberBits ]
 
-            // The controller's own side of the borrowed turn: the shared
-            // wires themselves where no debugger shares them.
-            let sharedSlot, sharedWants, sharedTake, sharedKind, sharedHeld, sharedDone, sharedResumed =
-                debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed
+                // The controller's own side of the borrowed turn: the shared
+                // wires themselves where no debugger shares them.
+                let sharedSlot, sharedWants, sharedTake, sharedKind, sharedHeld, sharedDone, sharedResumed =
+                    debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed
 
-            let debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed =
+                let debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed =
+                    match borrowers with
+                    | Some b -> b.awaySlot, b.awayWants, b.awayTake, b.awayKind, b.awayHeld, b.awayDone, b.awayResumed
+                    | None -> debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed
+
+                // A thread the debugger has stopped, or that is at a break,
+                // keeps its slot: the controller passes it over.
+                let pinned =
+                    match borrowers with
+                    | None -> []
+                    | Some b ->
+                        // Two reasons, kept apart: letting a thread go from
+                        // a break takes two commands, and the first must not
+                        // leave it nobody's while it still waits there.
+                        let stoppedThere = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_stopped" ]
+                        let atBreak = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_at_break" ]
+
+                        [ for slot in 0 .. slots - 1 ->
+                              let here = eq slot3 (uint64 slot)
+                              let asked = eq b.debuggerSlot (uint64 slot)
+                              let leaves = ((starts ||| resumed ||| ends) &&& here) ||| (commits &&& eq threads.slot (uint64 slot))
+
+                              ifElse
+                                  [ leaves, (fun () -> 0UL ==> stoppedThere[slot])
+                                    (b.stopAsked &&& asked) ||| (b.stopTurn &&& here), (fun () -> 1UL ==> stoppedThere[slot])
+                                    b.stopLifted &&& asked, (fun () -> 0UL ==> stoppedThere[slot]) ]
+
+                              ifElse
+                                  [ leaves, (fun () -> 0UL ==> atBreak[slot])
+                                    b.breakTurn &&& here, (fun () -> 1UL ==> atBreak[slot])
+                                    (b.breakLeft &&& asked) ||| (b.breakLeftTurn &&& here), (fun () -> 0UL ==> atBreak[slot]) ]
+
+                              let pinned = wireBit $"slot_%d{slot}_pinned"
+                              (stoppedThere[slot] ||| atBreak[slot]) ==> pinned
+                              pinned ]
+
+                let free (slot: int) (wanted: Expr) =
+                    match pinned with
+                    | [] -> wanted
+                    | _ -> wanted &&& bnot pinned[slot]
+
+                for slot in 0 .. slots - 1 do
+                    let here = eq slot3 (uint64 slot)
+                    let theirs = eq threads.slot (uint64 slot)
+
+                    ifElse
+                        [ (starts ||| resumed) &&& here,
+                          (fun () ->
+                              1UL ==> occupied[slot]
+                              0UL ==> asleep[slot]
+                              0UL ==> ripe[slot]
+                              mux resumed threads.thread threads.madeNumber ==> numberIn[slot])
+                          (ends &&& here) ||| (commits &&& theirs),
+                          (fun () ->
+                              0UL ==> occupied[slot]
+                              0UL ==> asleep[slot]
+                              0UL ==> ripe[slot])
+                          (threads.left ||| threads.stayed) &&& theirs, (fun () -> 0UL ==> asleep[slot])
+                          threads.wakes &&& eq threads.wakesSlot (uint64 slot), (fun () -> 0UL ==> asleep[slot])
+                          threads.sleeps &&& eq mailSlot (uint64 slot), (fun () -> 1UL ==> asleep[slot])
+                          expires &&& occupied[slot], (fun () -> 1UL ==> ripe[slot]) ]
+
+                    If (overruns &&& here) (fun () -> 1UL ==> stuck[slot])
+
+                // Whom to put away: the lowest slot whose thread is asleep,
+                // and failing that the lowest whose thread has had its stay.
+                let lowest (wanted: Expr list) =
+                    let any = wanted |> List.reduce (|||)
+
+                    let which =
+                        List.indexed wanted
+                        |> List.rev
+                        |> List.fold (fun chosen (slot, wants) -> mux wants (lit (uint64 slot) slotBits) chosen) (lit 0UL slotBits)
+
+                    any, which
+
+                let sleepers = [ for slot in 0 .. slots - 1 -> free slot (asleep[slot] &&& occupied[slot] &&& bnot stuck[slot]) ]
+                let stayers = [ for slot in 0 .. slots - 1 -> free slot (ripe[slot] &&& occupied[slot] &&& bnot stuck[slot] &&& bnot asleep[slot]) ]
+                let anyAsleep, asleepSlot = lowest sleepers
+                let anyRipe, ripeSlot = lowest stayers
+                let victim = wire "away_victim" slotBits
+                mux anyAsleep asleepSlot ripeSlot ==> victim
+
+                // The store: a cell an entry, each with the place of the cell
+                // saved before it, so a stack comes back last cell first.
+                // Cells never used are counted out; those given back are a
+                // list threaded through the same places.
+                let storeFresh = reg "store_fresh" storeCountBits
+                let storeFreeHead = reg "store_free_head" storeBits
+                let storeFreeCount = reg "store_free_count" storeCountBits
+                let chainAt = reg "away_chain_at" storeBits
+                let before = reg "away_saved_before" storeBits
+                let phase = regBit "away_phase"
+                let indexBits = 1 + max dataBits returnBits
+                let index = reg "away_index" indexBits
+                let dataLeft = reg "away_data_left" dataBits
+                let returnLeft = reg "away_return_left" returnBits
+                let looking = regBit "away_looking"
+                let evicting = regBit "away_evicting"
+                let loading = is 4UL
+                let savingData = is 12UL
+                let savingReturn = is 13UL
+                let saving = savingData ||| savingReturn
+                let storeAt = wire "store_at" storeBits
+                mux loading chainAt storeFreeHead ==> storeAt
+                let storeRead = readOf build.stackStore store "store_read" wordBits storeAt
+                let storeCell = slice (cellWidth - 1) 0 storeRead
+                let storeLink = slice (wordBits - 1) cellWidth storeRead
+                let fromFresh = wireBit "store_from_fresh"
+                bnot (eq storeFresh (uint64 build.store)) ==> fromFresh
+                let taken = wire "store_taken" storeBits
+                mux fromFresh (slice (storeBits - 1) 0 storeFresh) storeFreeHead ==> taken
+                let need = uint64 (kind.depths.data + kind.depths.returns)
+                let roomBits = storeCountBits + 1
+                let room = wire "store_room" roomBits
+                (lit (uint64 build.store) roomBits - pad roomBits storeFresh + pad roomBits storeFreeCount) ==> room
+                let roomy = wireBit "store_roomy"
+                bnot (lt room (lit need roomBits)) ==> roomy
+
+                // The record put away, by its fields.
+                let recordData = wire "away_record_data" dataBits
+                dataPointerOf threads.record ==> recordData
+                let recordReturn = wire "away_record_return" returnBits
+                returnPointerOf threads.record ==> recordReturn
+                let savedRead = readOf build.tables saved "thread_saved_read" (storeBits + baseWidth) threads.thread
+                let savedRecord = wire "away_saved_record" baseWidth
+                slice (baseWidth - 1) 0 savedRead ==> savedRecord
+
+                // A cell out of a slot's stack and into the store takes two
+                // cycles, and so does a cell back.
+                let savedData = wireBit "away_saved_data"
+                eq index (pad indexBits recordData + 1UL) ==> savedData
+                let savedReturn = wireBit "away_saved_return"
+                eq index (pad indexBits recordReturn + 1UL) ==> savedReturn
+                let savesCell = wireBit "away_saves_cell"
+                (phase &&& ((savingData &&& bnot savedData) ||| (savingReturn &&& bnot savedReturn))) ==> savesCell
+                let returnsLeft = wireBit "away_returns_left"
+                bnot (eq returnLeft 0UL) ==> returnsLeft
+                let cellsLeft = wireBit "away_cells_left"
+                (returnsLeft ||| bnot (eq dataLeft 0UL)) ==> cellsLeft
+                let loadsCell = wireBit "away_loads_cell"
+                (loading &&& phase &&& cellsLeft) ==> loadsCell
+
+                memWrite
+                    store
+                    (mux loading chainAt taken)
+                    (mux loading (cat storeFreeHead (lit 0UL cellWidth)) (cat before (mux savingData threads.dataRead threads.returnRead)))
+                    (savesCell ||| loadsCell)
+
+                (loading ||| saving) ==> threads.owns
+                let stackWidth = max dataBits returnBits
+                mux loading (mux returnsLeft (pad stackWidth returnLeft) (pad stackWidth dataLeft)) (slice (stackWidth - 1) 0 index) ==> threads.stackAt
+                storeCell ==> threads.cell
+                (loadsCell &&& bnot returnsLeft) ==> threads.writesData
+                (loadsCell &&& returnsLeft) ==> threads.writesReturn
+                memWrite saved threads.thread (cat before threads.record) (is 14UL)
+
+                // The borrowed turn: to look at a thread asleep in its slot
+                // before it is put away, and to set one brought back going.
+                // A thread that has had its stay is stopped as it comes to
+                // its turn, with no instruction half done.
+                let borrows = wireBit "away_borrows"
+                (is 5UL ||| is 8UL) ==> borrows
+                borrows ==> debugWants
+                (borrows &&& bnot wakeValid &&& bnot buildTake &&& canTake) ==> debugTake
+                threads.slot ==> debugSlot
+                mux looking (lit 3UL 2) (lit 1UL 2) ==> debugKind
+                let holds = wireBit "away_holds_claim"
+                claims |> Seq.fold (|||) (lit 0UL 1) ==> holds
+                let stopped = wireBit "away_stopped"
+                // Where the debugger holds the same thread at the same turn,
+                // the thread is the debugger's.
+                (match borrowers with
+                 | Some b -> turnThere &&& evicting &&& eq slot3 threads.slot &&& bnot awaiting &&& bnot holds &&& bnot b.debuggerHeld
+                 | None -> turnThere &&& evicting &&& eq slot3 threads.slot &&& bnot awaiting &&& bnot holds)
+                ==> stopped
+                stopped ==> stopHeld
+
+                // A slot given back and a slot taken.
+                (is 14UL &&& bnot ends) ==> commits
+                (ends ||| commits) ==> threads.released
+                mux ends slot3 threads.slot ==> threads.releasedSlot
+                let noneFree = wireBit "away_none_free"
+                (bnot freeThere &&& eq freeCount 0UL &&& bnot freeFetching) ==> noneFree
+                let starved = wireBit "away_maker_starved"
+                (buildWanted &&& bnot buildActive &&& threads.free) ==> starved
+                let brings = wireBit "away_brings"
+                let quiet =
+                    match borrowers with
+                    | Some b -> is 0UL &&& bnot b.debuggerBusy
+                    | None -> is 0UL
+
+                (quiet &&& bnot (eq readyCount 0UL) &&& freeThere &&& bnot buildWants) ==> brings
+                (buildFirst ||| brings) ==> threads.claimed
+                let evicts = wireBit "away_evicts"
+                (quiet &&& bnot brings &&& noneFree &&& (bnot (eq readyCount 0UL) ||| starved) &&& roomy &&& (anyAsleep ||| anyRipe)) ==> evicts
+                is 2UL ==> threads.backAsks
+                is 3UL ==> threads.arrives
+                (is 7UL ||| is 11UL) ==> threads.leaveAsks
+                let taking = pack pc top dataPointer returnPointer (zero 1) generation
+                let victimOccupied = selectIndexed threads.slot occupied
+
+                // The thread chosen is no longer to be had: it has ended, or
+                // the debugger has it.
+                let victimGone =
+                    match pinned with
+                    | [] -> bnot victimOccupied
+                    | _ -> bnot victimOccupied ||| selectIndexed threads.slot pinned
+
+                borrowers
+                |> Option.iter (fun b ->
+                    is 0UL ==> b.awayIdle
+                    selectIndexed b.debuggerSlot occupied ==> b.occupiedThere
+                    let shared = wireBit "borrow_is_away"
+
+                    ifElse
+                        [ b.awayTake, (fun () -> 1UL ==> b.byAway)
+                          b.debuggerTake, (fun () -> 0UL ==> b.byAway) ]
+
+                    ((b.awayTake ||| b.byAway) &&& bnot b.debuggerTake) ==> shared
+                    (b.awayTake ||| b.debuggerTake) ==> sharedTake
+                    (b.awayWants ||| b.debuggerWants) ==> sharedWants
+                    mux shared b.awaySlot b.debuggerSlot ==> sharedSlot
+                    mux shared b.awayKind b.debuggerKind ==> sharedKind
+                    (b.awayHeld ||| b.debuggerHeld) ==> sharedHeld
+                    (sharedDone &&& b.byAway) ==> b.awayDone
+                    (sharedDone &&& bnot b.byAway) ==> b.debuggerDone
+                    (sharedResumed &&& b.byAway) ==> b.awayResumed)
+                let victimAsleep = selectIndexed threads.slot asleep
+
+                let startSaving () =
+                    1UL ==> index
+                    0UL ==> phase
+                    12UL ==> state
+
+                ifElse
+                    [ // Bringing a thread back.
+                      brings,
+                      (fun () ->
+                          freeSlot ==> threads.slot
+                          1UL ==> state)
+                      is 1UL,
+                      (fun () ->
+                          readyRead ==> threads.thread
+                          2UL ==> state)
+                      is 2UL &&& threads.backed, (fun () -> 3UL ==> state)
+                      is 3UL,
+                      (fun () ->
+                          savedRecord ==> threads.record
+                          slice (storeBits + baseWidth - 1) baseWidth savedRead ==> chainAt
+                          dataPointerOf savedRecord ==> dataLeft
+                          returnPointerOf savedRecord ==> returnLeft
+                          0UL ==> phase
+                          4UL ==> state)
+                      loading &&& bnot cellsLeft, (fun () -> 5UL ==> state)
+                      loading &&& bnot phase, (fun () -> 1UL ==> phase)
+                      loading,
+                      (fun () ->
+                          0UL ==> phase
+                          storeLink ==> chainAt
+                          chainAt ==> storeFreeHead
+                          (storeFreeCount + 1UL) ==> storeFreeCount
+                          ifElse [ returnsLeft, (fun () -> (returnLeft - 1UL) ==> returnLeft); otherwise, (fun () -> (dataLeft - 1UL) ==> dataLeft) ])
+                      is 5UL &&& debugTake, (fun () -> 6UL ==> state)
+                      is 6UL &&& resumed, (fun () -> 0UL ==> state)
+                      // Putting a thread away.
+                      evicts,
+                      (fun () ->
+                          victim ==> threads.slot
+                          selectIndexed victim numberIn ==> threads.thread
+
+                          ifElse
+                              [ anyAsleep,
+                                (fun () ->
+                                    0UL ==> threads.leaveForced
+                                    7UL ==> state)
+                                otherwise,
+                                (fun () ->
+                                    1UL ==> evicting
+                                    10UL ==> state) ])
+                      is 7UL &&& threads.left,
+                      (fun () ->
+                          1UL ==> looking
+                          8UL ==> state)
+                      is 7UL &&& threads.stayed, (fun () -> 0UL ==> state)
+                      is 8UL &&& debugTake, (fun () -> 9UL ==> state)
+                      is 9UL &&& debugDone,
+                      (fun () ->
+                          taking ==> threads.record
+                          0UL ==> looking
+                          startSaving ())
+                      is 10UL &&& stopped,
+                      (fun () ->
+                          taking ==> threads.record
+                          0UL ==> evicting
+                          1UL ==> threads.leaveForced
+                          11UL ==> state)
+                      is 10UL &&& victimGone,
+                      (fun () ->
+                          0UL ==> evicting
+                          0UL ==> state)
+                      is 10UL &&& victimAsleep,
+                      (fun () ->
+                          0UL ==> evicting
+                          0UL ==> threads.leaveForced
+                          7UL ==> state)
+                      is 11UL &&& threads.left, startSaving
+                      savingData &&& savedData,
+                      (fun () ->
+                          1UL ==> index
+                          0UL ==> phase
+                          13UL ==> state)
+                      savingReturn &&& savedReturn, (fun () -> 14UL ==> state)
+                      saving &&& bnot phase, (fun () -> 1UL ==> phase)
+                      saving,
+                      (fun () ->
+                          0UL ==> phase
+                          (index + 1UL) ==> index
+                          taken ==> before
+
+                          ifElse
+                              [ fromFresh, (fun () -> (storeFresh + 1UL) ==> storeFresh)
+                                otherwise,
+                                (fun () ->
+                                    storeLink ==> storeFreeHead
+                                    (storeFreeCount - 1UL) ==> storeFreeCount) ])
+                      commits, (fun () -> 0UL ==> state) ]
+            else
+                // No thread is ever put away. The stacks are the turn's and
+                // the machines' beside it, a slot is given back only as its
+                // thread ends, and a turn is borrowed by the debugger alone.
+                lit 0UL 1 ==> threads.owns
+                lit 0UL (max dataBits returnBits) ==> threads.stackAt
+                lit 0UL cellWidth ==> threads.cell
+                lit 0UL 1 ==> threads.writesData
+                lit 0UL 1 ==> threads.writesReturn
+                ends ==> threads.released
+                slot3 ==> threads.releasedSlot
+                buildFirst ==> threads.claimed
+                lit 0UL 1 ==> threads.backAsks
+                lit 0UL 1 ==> threads.arrives
+                lit 0UL 1 ==> threads.leaveAsks
+
                 match borrowers with
-                | Some b -> b.awaySlot, b.awayWants, b.awayTake, b.awayKind, b.awayHeld, b.awayDone, b.awayResumed
-                | None -> debugSlot, debugWants, debugTake, debugKind, stopHeld, debugDone, resumed
-
-            // A thread the debugger has stopped, or that is at a break,
-            // keeps its slot: the controller passes it over.
-            let pinned =
-                match borrowers with
-                | None -> []
+                | None ->
+                    lit 0UL 1 ==> debugWants
+                    lit 0UL 1 ==> debugTake
+                    lit 0UL slotBits ==> debugSlot
+                    lit 0UL 2 ==> debugKind
+                    lit 0UL 1 ==> stopHeld
                 | Some b ->
-                    // Two reasons, kept apart: letting a thread go from
-                    // a break takes two commands, and the first must not
-                    // leave it nobody's while it still waits there.
-                    let stoppedThere = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_stopped" ]
-                    let atBreak = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_at_break" ]
+                    // Which slots hold a thread, for the debugger.
+                    let occupied = [ for slot in 0 .. slots - 1 -> regBit $"slot_%d{slot}_occupied" ]
 
-                    [ for slot in 0 .. slots - 1 ->
-                          let here = eq slot3 (uint64 slot)
-                          let asked = eq b.debuggerSlot (uint64 slot)
-                          let leaves = ((starts ||| resumed ||| ends) &&& here) ||| (commits &&& eq threads.slot (uint64 slot))
+                    for slot in 0 .. slots - 1 do
+                        let here = eq slot3 (uint64 slot)
 
-                          ifElse
-                              [ leaves, (fun () -> 0UL ==> stoppedThere[slot])
-                                (b.stopAsked &&& asked) ||| (b.stopTurn &&& here), (fun () -> 1UL ==> stoppedThere[slot])
-                                b.stopLifted &&& asked, (fun () -> 0UL ==> stoppedThere[slot]) ]
+                        ifElse
+                            [ starts &&& here, (fun () -> 1UL ==> occupied[slot])
+                              ends &&& here, (fun () -> 0UL ==> occupied[slot]) ]
 
-                          ifElse
-                              [ leaves, (fun () -> 0UL ==> atBreak[slot])
-                                b.breakTurn &&& here, (fun () -> 1UL ==> atBreak[slot])
-                                (b.breakLeft &&& asked) ||| (b.breakLeftTurn &&& here), (fun () -> 0UL ==> atBreak[slot]) ]
-
-                          let pinned = wireBit $"slot_%d{slot}_pinned"
-                          (stoppedThere[slot] ||| atBreak[slot]) ==> pinned
-                          pinned ]
-
-            let free (slot: int) (wanted: Expr) =
-                match pinned with
-                | [] -> wanted
-                | _ -> wanted &&& bnot pinned[slot]
-
-            for slot in 0 .. slots - 1 do
-                let here = eq slot3 (uint64 slot)
-                let theirs = eq threads.slot (uint64 slot)
-
-                ifElse
-                    [ (starts ||| resumed) &&& here,
-                      (fun () ->
-                          1UL ==> occupied[slot]
-                          0UL ==> asleep[slot]
-                          0UL ==> ripe[slot]
-                          mux resumed threads.thread threads.madeNumber ==> numberIn[slot])
-                      (ends &&& here) ||| (commits &&& theirs),
-                      (fun () ->
-                          0UL ==> occupied[slot]
-                          0UL ==> asleep[slot]
-                          0UL ==> ripe[slot])
-                      (threads.left ||| threads.stayed) &&& theirs, (fun () -> 0UL ==> asleep[slot])
-                      threads.wakes &&& eq threads.wakesSlot (uint64 slot), (fun () -> 0UL ==> asleep[slot])
-                      threads.sleeps &&& eq mailSlot (uint64 slot), (fun () -> 1UL ==> asleep[slot])
-                      expires &&& occupied[slot], (fun () -> 1UL ==> ripe[slot]) ]
-
-                If (overruns &&& here) (fun () -> 1UL ==> stuck[slot])
-
-            // Whom to put away: the lowest slot whose thread is asleep,
-            // and failing that the lowest whose thread has had its stay.
-            let lowest (wanted: Expr list) =
-                let any = wanted |> List.reduce (|||)
-
-                let which =
-                    List.indexed wanted
-                    |> List.rev
-                    |> List.fold (fun chosen (slot, wants) -> mux wants (lit (uint64 slot) slotBits) chosen) (lit 0UL slotBits)
-
-                any, which
-
-            let sleepers = [ for slot in 0 .. slots - 1 -> free slot (asleep[slot] &&& occupied[slot] &&& bnot stuck[slot]) ]
-            let stayers = [ for slot in 0 .. slots - 1 -> free slot (ripe[slot] &&& occupied[slot] &&& bnot stuck[slot] &&& bnot asleep[slot]) ]
-            let anyAsleep, asleepSlot = lowest sleepers
-            let anyRipe, ripeSlot = lowest stayers
-            let victim = wire "away_victim" slotBits
-            mux anyAsleep asleepSlot ripeSlot ==> victim
-
-            // The store: a cell an entry, each with the place of the cell
-            // saved before it, so a stack comes back last cell first.
-            // Cells never used are counted out; those given back are a
-            // list threaded through the same places.
-            let storeFresh = reg "store_fresh" storeCountBits
-            let storeFreeHead = reg "store_free_head" storeBits
-            let storeFreeCount = reg "store_free_count" storeCountBits
-            let chainAt = reg "away_chain_at" storeBits
-            let before = reg "away_saved_before" storeBits
-            let phase = regBit "away_phase"
-            let indexBits = 1 + max dataBits returnBits
-            let index = reg "away_index" indexBits
-            let dataLeft = reg "away_data_left" dataBits
-            let returnLeft = reg "away_return_left" returnBits
-            let looking = regBit "away_looking"
-            let evicting = regBit "away_evicting"
-            let loading = is 4UL
-            let savingData = is 12UL
-            let savingReturn = is 13UL
-            let saving = savingData ||| savingReturn
-            let storeAt = wire "store_at" storeBits
-            mux loading chainAt storeFreeHead ==> storeAt
-            let storeRead = readOf build.stackStore store "store_read" wordBits storeAt
-            let storeCell = slice (cellWidth - 1) 0 storeRead
-            let storeLink = slice (wordBits - 1) cellWidth storeRead
-            let fromFresh = wireBit "store_from_fresh"
-            bnot (eq storeFresh (uint64 build.store)) ==> fromFresh
-            let taken = wire "store_taken" storeBits
-            mux fromFresh (slice (storeBits - 1) 0 storeFresh) storeFreeHead ==> taken
-            let need = uint64 (kind.depths.data + kind.depths.returns)
-            let roomBits = storeCountBits + 1
-            let room = wire "store_room" roomBits
-            (lit (uint64 build.store) roomBits - pad roomBits storeFresh + pad roomBits storeFreeCount) ==> room
-            let roomy = wireBit "store_roomy"
-            bnot (lt room (lit need roomBits)) ==> roomy
-
-            // The record put away, by its fields.
-            let recordData = wire "away_record_data" dataBits
-            dataPointerOf threads.record ==> recordData
-            let recordReturn = wire "away_record_return" returnBits
-            returnPointerOf threads.record ==> recordReturn
-            let savedRead = readOf build.tables saved "thread_saved_read" (storeBits + baseWidth) threads.thread
-            let savedRecord = wire "away_saved_record" baseWidth
-            slice (baseWidth - 1) 0 savedRead ==> savedRecord
-
-            // A cell out of a slot's stack and into the store takes two
-            // cycles, and so does a cell back.
-            let savedData = wireBit "away_saved_data"
-            eq index (pad indexBits recordData + 1UL) ==> savedData
-            let savedReturn = wireBit "away_saved_return"
-            eq index (pad indexBits recordReturn + 1UL) ==> savedReturn
-            let savesCell = wireBit "away_saves_cell"
-            (phase &&& ((savingData &&& bnot savedData) ||| (savingReturn &&& bnot savedReturn))) ==> savesCell
-            let returnsLeft = wireBit "away_returns_left"
-            bnot (eq returnLeft 0UL) ==> returnsLeft
-            let cellsLeft = wireBit "away_cells_left"
-            (returnsLeft ||| bnot (eq dataLeft 0UL)) ==> cellsLeft
-            let loadsCell = wireBit "away_loads_cell"
-            (loading &&& phase &&& cellsLeft) ==> loadsCell
-
-            memWrite
-                store
-                (mux loading chainAt taken)
-                (mux loading (cat storeFreeHead (lit 0UL cellWidth)) (cat before (mux savingData threads.dataRead threads.returnRead)))
-                (savesCell ||| loadsCell)
-
-            (loading ||| saving) ==> threads.owns
-            let stackWidth = max dataBits returnBits
-            mux loading (mux returnsLeft (pad stackWidth returnLeft) (pad stackWidth dataLeft)) (slice (stackWidth - 1) 0 index) ==> threads.stackAt
-            storeCell ==> threads.cell
-            (loadsCell &&& bnot returnsLeft) ==> threads.writesData
-            (loadsCell &&& returnsLeft) ==> threads.writesReturn
-            memWrite saved threads.thread (cat before threads.record) (is 14UL)
-
-            // The borrowed turn: to look at a thread asleep in its slot
-            // before it is put away, and to set one brought back going.
-            // A thread that has had its stay is stopped as it comes to
-            // its turn, with no instruction half done.
-            let borrows = wireBit "away_borrows"
-            (is 5UL ||| is 8UL) ==> borrows
-            borrows ==> debugWants
-            (borrows &&& bnot wakeValid &&& bnot buildTake &&& canTake) ==> debugTake
-            threads.slot ==> debugSlot
-            mux looking (lit 3UL 2) (lit 1UL 2) ==> debugKind
-            let holds = wireBit "away_holds_claim"
-            claims |> Seq.fold (|||) (lit 0UL 1) ==> holds
-            let stopped = wireBit "away_stopped"
-            // Where the debugger holds the same thread at the same turn,
-            // the thread is the debugger's.
-            (match borrowers with
-             | Some b -> turnThere &&& evicting &&& eq slot3 threads.slot &&& bnot awaiting &&& bnot holds &&& bnot b.debuggerHeld
-             | None -> turnThere &&& evicting &&& eq slot3 threads.slot &&& bnot awaiting &&& bnot holds)
-            ==> stopped
-            stopped ==> stopHeld
-
-            // A slot given back and a slot taken.
-            (is 14UL &&& bnot ends) ==> commits
-            (ends ||| commits) ==> threads.released
-            mux ends slot3 threads.slot ==> threads.releasedSlot
-            let noneFree = wireBit "away_none_free"
-            (bnot freeThere &&& eq freeCount 0UL &&& bnot freeFetching) ==> noneFree
-            let starved = wireBit "away_maker_starved"
-            (buildWanted &&& bnot buildActive &&& threads.free) ==> starved
-            let brings = wireBit "away_brings"
-            let quiet =
-                match borrowers with
-                | Some b -> is 0UL &&& bnot b.debuggerBusy
-                | None -> is 0UL
-
-            (quiet &&& bnot (eq readyCount 0UL) &&& freeThere &&& bnot buildWants) ==> brings
-            (buildFirst ||| brings) ==> threads.claimed
-            let evicts = wireBit "away_evicts"
-            (quiet &&& bnot brings &&& noneFree &&& (bnot (eq readyCount 0UL) ||| starved) &&& roomy &&& (anyAsleep ||| anyRipe)) ==> evicts
-            is 2UL ==> threads.backAsks
-            is 3UL ==> threads.arrives
-            (is 7UL ||| is 11UL) ==> threads.leaveAsks
-            let taking = pack pc top dataPointer returnPointer (zero 1) generation
-            let victimOccupied = selectIndexed threads.slot occupied
-
-            // The thread chosen is no longer to be had: it has ended, or
-            // the debugger has it.
-            let victimGone =
-                match pinned with
-                | [] -> bnot victimOccupied
-                | _ -> bnot victimOccupied ||| selectIndexed threads.slot pinned
-
-            borrowers
-            |> Option.iter (fun b ->
-                is 0UL ==> b.awayIdle
-                selectIndexed b.debuggerSlot occupied ==> b.occupiedThere
-                let shared = wireBit "borrow_is_away"
-
-                ifElse
-                    [ b.awayTake, (fun () -> 1UL ==> b.byAway)
-                      b.debuggerTake, (fun () -> 0UL ==> b.byAway) ]
-
-                ((b.awayTake ||| b.byAway) &&& bnot b.debuggerTake) ==> shared
-                (b.awayTake ||| b.debuggerTake) ==> sharedTake
-                (b.awayWants ||| b.debuggerWants) ==> sharedWants
-                mux shared b.awaySlot b.debuggerSlot ==> sharedSlot
-                mux shared b.awayKind b.debuggerKind ==> sharedKind
-                (b.awayHeld ||| b.debuggerHeld) ==> sharedHeld
-                (sharedDone &&& b.byAway) ==> b.awayDone
-                (sharedDone &&& bnot b.byAway) ==> b.debuggerDone
-                (sharedResumed &&& b.byAway) ==> b.awayResumed)
-            let victimAsleep = selectIndexed threads.slot asleep
-
-            let startSaving () =
-                1UL ==> index
-                0UL ==> phase
-                12UL ==> state
-
-            ifElse
-                [ // Bringing a thread back.
-                  brings,
-                  (fun () ->
-                      freeSlot ==> threads.slot
-                      1UL ==> state)
-                  is 1UL,
-                  (fun () ->
-                      readyRead ==> threads.thread
-                      2UL ==> state)
-                  is 2UL &&& threads.backed, (fun () -> 3UL ==> state)
-                  is 3UL,
-                  (fun () ->
-                      savedRecord ==> threads.record
-                      slice (storeBits + baseWidth - 1) baseWidth savedRead ==> chainAt
-                      dataPointerOf savedRecord ==> dataLeft
-                      returnPointerOf savedRecord ==> returnLeft
-                      0UL ==> phase
-                      4UL ==> state)
-                  loading &&& bnot cellsLeft, (fun () -> 5UL ==> state)
-                  loading &&& bnot phase, (fun () -> 1UL ==> phase)
-                  loading,
-                  (fun () ->
-                      0UL ==> phase
-                      storeLink ==> chainAt
-                      chainAt ==> storeFreeHead
-                      (storeFreeCount + 1UL) ==> storeFreeCount
-                      ifElse [ returnsLeft, (fun () -> (returnLeft - 1UL) ==> returnLeft); otherwise, (fun () -> (dataLeft - 1UL) ==> dataLeft) ])
-                  is 5UL &&& debugTake, (fun () -> 6UL ==> state)
-                  is 6UL &&& resumed, (fun () -> 0UL ==> state)
-                  // Putting a thread away.
-                  evicts,
-                  (fun () ->
-                      victim ==> threads.slot
-                      selectIndexed victim numberIn ==> threads.thread
-
-                      ifElse
-                          [ anyAsleep,
-                            (fun () ->
-                                0UL ==> threads.leaveForced
-                                7UL ==> state)
-                            otherwise,
-                            (fun () ->
-                                1UL ==> evicting
-                                10UL ==> state) ])
-                  is 7UL &&& threads.left,
-                  (fun () ->
-                      1UL ==> looking
-                      8UL ==> state)
-                  is 7UL &&& threads.stayed, (fun () -> 0UL ==> state)
-                  is 8UL &&& debugTake, (fun () -> 9UL ==> state)
-                  is 9UL &&& debugDone,
-                  (fun () ->
-                      taking ==> threads.record
-                      0UL ==> looking
-                      startSaving ())
-                  is 10UL &&& stopped,
-                  (fun () ->
-                      taking ==> threads.record
-                      0UL ==> evicting
-                      1UL ==> threads.leaveForced
-                      11UL ==> state)
-                  is 10UL &&& victimGone,
-                  (fun () ->
-                      0UL ==> evicting
-                      0UL ==> state)
-                  is 10UL &&& victimAsleep,
-                  (fun () ->
-                      0UL ==> evicting
-                      0UL ==> threads.leaveForced
-                      7UL ==> state)
-                  is 11UL &&& threads.left, startSaving
-                  savingData &&& savedData,
-                  (fun () ->
-                      1UL ==> index
-                      0UL ==> phase
-                      13UL ==> state)
-                  savingReturn &&& savedReturn, (fun () -> 14UL ==> state)
-                  saving &&& bnot phase, (fun () -> 1UL ==> phase)
-                  saving,
-                  (fun () ->
-                      0UL ==> phase
-                      (index + 1UL) ==> index
-                      taken ==> before
-
-                      ifElse
-                          [ fromFresh, (fun () -> (storeFresh + 1UL) ==> storeFresh)
-                            otherwise,
-                            (fun () ->
-                                storeLink ==> storeFreeHead
-                                (storeFreeCount - 1UL) ==> storeFreeCount) ])
-                  commits, (fun () -> 0UL ==> state) ]
+                    lit 0UL 1 ==> b.awayWants
+                    lit 0UL 1 ==> b.awayTake
+                    lit 0UL slotBits ==> b.awaySlot
+                    lit 0UL 2 ==> b.awayKind
+                    lit 0UL 1 ==> b.awayHeld
+                    lit 0UL 1 ==> b.awayDone
+                    lit 0UL 1 ==> b.awayResumed
+                    lit 1UL 1 ==> b.awayIdle
+                    selectIndexed b.debuggerSlot occupied ==> b.occupiedThere
+                    b.debuggerTake ==> debugTake
+                    b.debuggerWants ==> debugWants
+                    b.debuggerSlot ==> debugSlot
+                    b.debuggerKind ==> debugKind
+                    b.debuggerHeld ==> stopHeld
+                    debugDone ==> b.debuggerDone
 
             (rejoined ||| (starts &&& last3) ||| (stacks &&& last3) ||| (completes &&& bnot ends &&& bnot stays) ||| retries) ==> push
             slot3 ==> pushed)

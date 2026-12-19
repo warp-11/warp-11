@@ -30,6 +30,9 @@ dotnet run --project Warp11.Forth -- emit-parent out/ 64    # a core in a parent
 | `Programs.fs`, `Cases.fs` | the check programs — gcd, a running sum of squares, every operation — with their inputs and what must come out |
 | `LayerChecks.fs`, `Main.fs` | the checks |
 | `Minority.fs` | the Minority Game, the first model on threads: the game in plain F#; a trader in Forth that keeps its state in cells of its own; an observer in Forth that spawns the traders, runs each round and gathers what they choose; traders on the twin held to the game; and the whole game on one core with fewer slots than traders, every round and every score the game's |
+| `OnCores.fs` | what a model on several cores shares with any other: the cores on a grid, their debug ports on a second, the first core's variables where the host reaches them |
+| `MinorityCores.fs` | the Minority Game on several cores: a thread a trader, a unit for the turns, or an actor a core for its traders |
+| `Ants.fs`, `AntsCores.fs` | ants that carry food and lay a scent: the model in plain F#, and in Forth with an actor a tile of the world |
 
 ## A core
 
@@ -129,10 +132,24 @@ first cell the destination), which is how the first thread starts. A thread ends
 never takes apart. `with 10 20 friend send` sends one message of two
 cells; `receive` takes one whole message and leaves its cells as the
 sender wrote them. The comment after `receive` is optional, and tells
-the compiler how many cells to count on. A message of n cells is n + 1
-instructions: the core collects it whole and sends it back to back. One
-to a thread that has ended is dropped, and `undelivered` goes up and
-stays up.
+the compiler how many cells to count on. A message is one instruction
+whatever its length: the thread waits off the core while a sender beside
+it reads the cells from its stack. One to a thread that has ended is
+dropped, and `undelivered` goes up and stays up.
+
+**A run of a block.** In a build with `runs`, a message's cells may come
+straight from the block the thread has in use, and go straight into one:
+
+```forth
+with 7  edge 1 18  friend send-run    \ 7, then 18 cells from `edge` on, a step of 1
+receive-head ( what )                 \ the message's first cell; the rest waits
+edge 1 receive-run drop               \ the rest into the block, from `edge` on
+```
+
+`send-run` takes up to seven cells of the stack, then the run's place,
+step and count, then the destination. `receive-run` leaves how many
+cells there were. A run that is not inside its block stops the thread.
+The Ants model sends a tile's edge and an ant this way.
 
 **Several cores.** A core's `messages` is a `MessagePorts` of the
 library's (`Warp11/Messages.fs`), and `messageGrid` connects any number of

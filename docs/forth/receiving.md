@@ -262,6 +262,39 @@ m -> t : its cells are written onto the thread's stack and its last cell wakes t
 
 The count is the instruction's, and the message has a length of its own: the machine walks to the message's last mark whatever the count. So the answer carries one bit above its cell, bit 32 of `mail_cell`, that says the message had as many cells as the instruction says (`deliver_whole`: `deliver_got` plus one against `deliver_wanted`). The check is made at the thread's completing turn. If the bit is clear, or the data pointer would pass the stack's depth, that turn overruns. It is the receiving thread's fault, and it is reported with the thread and the address like any overrun ([Faults](core.md#faults)).
 
+## The first cells, and the rest into a block
+
+A message may be taken in two parts: its first cells onto the stack, and the cells after them into the block the thread has in use. A core has these words when its build says so (`runs`), with [`send-run`](sending.md#a-run-of-a-block).
+
+```
+receive-head ( what )
+edge 1 receive-run
+```
+
+| Word | Operation | Stack | What the machine does |
+| --- | --- | --- | --- |
+| `receive-head ( what )` | `ReceiveHead 1`; the comment's names are the count, 1 to 7 | pushes the count of cells | As `receive`, and it stops when it has the count (`deliver_stops`). The cells after them stay where they are, at the head of the thread's mailbox. A thread with no mail waits. |
+| `edge 1 receive-run` | `ReceiveRun` | the place and the step are dropped, and how many cells there were is pushed | Walks the message at the head of the mailbox to its last mark, a cell a cycle, and writes each to the memory of blocks: the first at `edge` in the block in use, each after it a step on. |
+
+The turn that parks a `receive-run` keeps the place, the step, and the start and the size of the block the thread has in use (`mail_run_place`, `mail_run_step`, `mail_run_block`, `mail_run_limit`). The machine writes the memory of blocks in any cycle the turn is not writing it; in a cycle the turn is, the walk stands still (`mail_run_waits`).
+
+What is left at the head of a mailbox after a `receive-head` is taken by whichever of `receive-run`, `receive` or `receive-head` comes next: it ends at the message's last mark like any message. So a program can read what a message is and then choose how to take the rest:
+
+```
+: hear ( -- )
+  receive-head ( what )
+  dup 0= if drop  edge 1 receive-run drop  else
+  1 = if  receive ( x y )  ...  then then ;
+```
+
+Each of these stops the thread with a fault at its completing turn:
+
+| What | Why |
+| --- | --- |
+| A `receive-head` of a message that ends within the cells it takes, or at the last of them | The answer's bit says so (`deliver_whole` is down). A message taken in parts has at least one cell after its first. |
+| A `receive-run` with nothing in the mailbox | It does not wait. The cells it is for are there already when a `receive-head` took the ones before them, because a message is filed whole. |
+| A `receive-run` with no block in use, or a cell whose place is outside the block | The cells before that one are written, that one and those after it are not, and all of the message is taken from the mailbox. |
+
 ## The limit, and a full mailbox
 
 A thread may hold `mailbox` cells of messages, 7 in the Mandelbrot build. The rule is applied when a message is filed, not when it lands:
@@ -325,7 +358,7 @@ A message that makes a thread does not reset anything, but its first beat is sti
 
 | Limit | In this build | At the limit |
 | --- | --- | --- |
-| Cells in a message, its destination not counted | 16 (`messageCellsMost`) | The compiler refuses the `receive`. |
+| Cells in a message, its destination not counted | 16 (`messageCellsMost`) | The compiler refuses the `receive`. A message with a run of a block may be as long as the kind's `message` depth, and is taken with `receive-head` and `receive-run`. |
 | Cells of messages one thread may hold | 7 (the kind's `mailbox` depth) | A message that would pass it is refused at filing, and no message is filed for any thread of the core until some thread's `receive` is taken ([above](#the-limit-and-a-full-mailbox)). An empty mailbox takes a message of any length. |
 | Cells in the pool, for all the core's threads | 64 (`mailPool`) | No beat lands until a cell is given back. |
 | Messages landed and not yet filed | 2 (the kind's `incoming` depth) | The last beat of the next message waits in the merge. |

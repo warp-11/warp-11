@@ -4,11 +4,11 @@ Everything that holds state: a core's memories, what a word of each holds, which
 
 Source: `hdl/Warp11.Forth/Layer.fs` (`ForthBuild`, `forthCore`, the `memoryOf` lines), `Benchmarks.fs` (`boardBuild`), `Mandelbrot.fs`, `MinorityCores.fs`, `Placer.fs`, `hdl/Warp11/Messages.fs`, `hdl/Warp11/Ring.fs`.
 
-The core described here runs on the KV260 as the sixteen cores of the Minority Game. The Mandelbrot example on this core is checked in the simulator and has not been built for a board. No memory is UltraRAM: a memory of a core is block RAM or LUT memory.
+The core described here runs on the KV260 as the sixteen cores of the Minority Game. The Mandelbrot example on this core is checked in the simulator and has not been built for a board. A memory of a core is block RAM, LUT memory or, for the blocks, UltraRAM, which the builds with an actor a core have run with on the KV260 since 2026-12-19.
 
 ## What decides what a memory is made of
 
-The application does. `ForthBuild` names a storage for each family of a core's memories, each `InBlock` or `InLutMemory`.
+The application does. `ForthBuild` names a storage for each family of a core's memories: `InBlock`, `InLutMemory`, or `InUltra` on a part that has UltraRAM. An UltraRAM block is 288 Kb and cannot be built holding anything, so it is for a core's large memories and not for the program.
 
 | Setting | Memories |
 | --- | --- |
@@ -25,9 +25,9 @@ The application does. `ForthBuild` names a storage for each family of a core's m
 
 Either way a word is read in the cycle after it is addressed (`readOf` puts a register after a LUT memory), so neither a program nor the core's timing changes with the choice.
 
-`ForthBuild.allBlock slots` puts every memory in block RAM. `boardBuild` moves six families to LUT memory: `records`, `dataStack`, `returnStack`, `answers`, `ring` and `tables`. That leaves block RAM for the code, the pool, the store and the blocks. The Minority Game's cores (`MinorityCores.buildOf`) make the same six choices.
+`ForthBuild.allBlock slots` puts every memory in block RAM. `boardBuild` moves six families to LUT memory: `records`, `dataStack`, `returnStack`, `answers`, `ring` and `tables`. That leaves block RAM for the code, the pool, the store and the blocks. The Minority Game's cores (`MinorityCores.buildOf`) and the ants' (`AntsCores.buildOf`) make the same six choices and put the blocks in UltraRAM, a block a core. With an actor a core they also state a slot for every thread, so the store is not built, and block RAM is left for the code and the pool.
 
-Queues made with `streamFifo` choose for themselves from their depth: registers at 2 beats, LUT memory up to 64, block RAM above.
+Queues made with `streamFifo` choose for themselves from their depth: registers at 2 beats, LUT memory up to 64, block RAM above. The two models state 64 beats for `send_queue`, and a ring's queue at a node is 64 unless its longest message needs more (`OnCores.waitingFor`).
 
 ## The sizes a build states
 
@@ -84,6 +84,17 @@ In the table, `bits(n)` is the bits that tell `n` things apart, one at least (`b
 | `arrive_queue` | 2 | cell + 1 | its own pointers | Two beats between the network and the core. | 2 × 33, registers |
 
 What uses each memory is on the page of its part: the slots, the thread table and the run queue on [Threads and scheduling](threads.md), the store and the controller on [Threads put away](threads-put-away.md), the pool on [Receiving and mailboxes](receiving.md), `send_ring` on [Sending](sending.md), and own cells and blocks on [Instructions](instructions.md).
+
+## Which part reaches which memory
+
+Five parts of a core read and write its memories: the turn, which runs one instruction a cycle in three stages, and four machines beside it. The figure has a lane for each part and a block for each memory. An arrow from a lane to a memory is one use of it, and the words on the arrow say at what step and whether it reads or writes.
+
+![Which part of a core reaches which memory, and at what step](../images/forth-memory-1.svg)
+
+- **Only the slots' stacks are reached by four parts at once.** That is why each slot's stacks are memories of their own: every part that reaches them has its own way in to each, chosen by slot, and what a slot costs is mostly that choosing. A core synthesised with 2, 4, 8 and 16 slots is 3,119, 3,652, 4,582 and 6,457 LUTs, about 235 to 270 a slot, of which the two memories are about 50.
+- **Every other memory has one or two parts at it.** The pool is written by landing and read by the mailbox machine, `send_ring` is written by the turn and read by the sender, and what a thread put away needs is the controller's alone.
+- **`own_cells` is shared by waiting.** It has one port to read and one to write, the turn's. The sender and the mailbox machine use them in cycles the turn does not ([A run of a block](sending.md#a-run-of-a-block)).
+- **No part of one core reaches a memory of another.** What passes between cores is messages.
 
 ## What a word of each memory holds
 
@@ -176,7 +187,8 @@ The larger registers. Names are the source's, so each can be looked at in the si
 | Mailbox machine | `mail_state`, `mail_kind`, `mail_slot`, `mail_number`, `mail_cell` (33), `mail_stalled`, `mail_walk_at`, `mail_held_tail`, `mail_held_count`, `deliver_place`, `deliver_got`, `deliver_wanted`, `mail_reclaim_left`, `mail_reclaim_at`, and for each slot `receive_pointer_k` and `receive_count_k` |
 | Sending | `send_state`, `send_slot`, `send_top` (32), `send_pointer`, `send_at`, `send_under`, `send_left`, `send_spawns`, `send_ring_head`, `send_ring_tail`, `send_ring_count`, the route's `send_route_inside` and `send_route_held`, the queue's pointers |
 | Blocks and own cells | For each slot `block_at_k`, `block_of_k`, `block_has_k` for the thread's own block and `use_at_k`, `use_of_k`, `use_has_k` for the block in use, loaded from `thread_block` when a thread is brought back. For each allocator `block_fresh_k`, `block_fresh_at_k`, `block_free_head_k`, `block_free_tail_k`, `block_free_count_k`. For a read of an own cell `own_aimed`, `own_asked`, `own_asked_slot`, `own_asked_place`, `own_handed`, `own_handed_cell`. |
-| The controller that puts threads away | `away_state`, `away_slot`, `away_thread`, `away_record` (62), `away_chain_at`, `away_saved_before`, `away_index`, `away_data_left`, `away_return_left`, `stay_left`, the ready ring's `ready_head`, `ready_tail`, `ready_count`, the store's `store_fresh`, `store_free_head`, `store_free_count`, and for each slot `slot_k_occupied`, `slot_k_asleep`, `slot_k_ripe`, `slot_k_stuck` and `slot_k_number` |
+| Runs of a block, in a build with `runs` | The sender's `send_run`, `send_run_left`, `send_run_step`, `send_run_place`, `send_run_cell` (a cell), `send_run_bad`, and for the check `send_run_reach`, `send_run_doubled`, `send_run_counted`. The mailbox machine's `mail_run`, `mail_takes_head`, `mail_run_place`, `mail_run_step`, `mail_run_block`, `mail_run_limit`, `mail_run_bad`, `mail_run_count`, and for each slot `receive_head_k`. |
+| The controller that puts threads away, in a core with more threads than slots | `away_state`, `away_slot`, `away_thread`, `away_record` (62), `away_chain_at`, `away_saved_before`, `away_index`, `away_data_left`, `away_return_left`, `stay_left`, the ready ring's `ready_head`, `ready_tail`, `ready_count`, the store's `store_fresh`, `store_free_head`, `store_free_count`, and for each slot `slot_k_occupied`, `slot_k_asleep`, `slot_k_ripe`, `slot_k_stuck` and `slot_k_number` |
 | The kind's ports | For a socket or the read side of a window `{port}_busy`, `{port}_requesting`, `{port}_asker` and a cell for each operand. For a stream the core takes beats from `{port}_busy` and `{port}_asker`. For a stream the core offers beats on `{port}_claimed`, `{port}_claimant`, `{port}_offering`, `{port}_gone` and a cell for each field. In the Mandelbrot kind those cells are `answer_value_cell` and, for the picture's runs, `picture_place_cell`, `picture_count_cell` and `picture_word0_cell` to `picture_word3_cell` (32 each). |
 | Reports | `reports_held`, `report_at`, the queue's pointers |
 | Signs | `fault_held`, `undelivered_held` |

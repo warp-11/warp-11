@@ -2,7 +2,8 @@
 // cores, in the simulator: what each core did every cycle, the cycles of
 // each word, each instruction of the trader's turn, and when each foreman
 // was told and had gathered its crew. Build Warp11.Forth first.
-//   dotnet fsi minority-cores-profile.fsx <cores> <traders> forth|unit|group <ticks> [slots]
+//   dotnet fsi minority-cores-profile.fsx <cores> <traders> forth|unit|group <ticks> [slots] [ring]
+// With `ring` the nodes are on a ring in place of the grid.
 #r "../bin/Debug/net10.0/Warp11.dll"
 #r "../bin/Debug/net10.0/Warp11.Forth.dll"
 open System.Collections.Generic
@@ -18,9 +19,10 @@ let turns =
     | _ -> MinorityCores.InForth
 let wanted = int fsi.CommandLineArgs[4]
 let slots = if fsi.CommandLineArgs.Length > 5 then int fsi.CommandLineArgs[5] else 4
+let network = if fsi.CommandLineArgs.Length > 6 && fsi.CommandLineArgs[6] = "ring" then OnCores.ringOfCores else OnCores.Grid
 let game: MinorityCores.CoresGame = { market = Minority.marketOf traders 3; cores = cores; slots = slots; turns = turns }
 let source = MinorityCores.sourceOf game traders
-let top = MinorityCores.topOf game source
+let top = MinorityCores.topOn network game source
 let sim = Sim(top.top, checkAsserts = true)
 sim.Reset()
 let session = (MinorityCores.consoleOf (SimAxi.client sim) game source).Session
@@ -41,7 +43,9 @@ session.Begin "begin go 0 until" |> ignore
 let goAt = startOf "go"
 let handles (name: string) = Array.init cores (fun core -> sim.Handle $"core_%d{core}_{name}")
 let turn, completes, parks, pc = handles "turn", handles "completes", handles "parks", handles "pc"
-let away, waiting, valid2 = handles "away_state", handles "ring_waiting", handles "valid_2"
+// A core with a slot for every thread has no controller to put one away.
+let putsAway = let build = MinorityCores.buildOf game in build.threads > build.slots
+let away, waiting, valid2 = (if putsAway then handles "away_state" else [||]), handles "ring_waiting", handles "valid_2"
 let kinds = [| "instruction"; "retry"; "park"; "moving a stack"; "switching"; "idle" |]
 let byKind = Array.init cores (fun _ -> Array.zeroCreate<int64> kinds.Length)
 let byWord = Dictionary<string * int, int64>()
@@ -85,7 +89,7 @@ while ticks < wanted do
                 if sim.PeekAt completes[core] = 1UL then 0
                 elif sim.PeekAt parks[core] = 1UL then 2
                 else 1
-            elif sim.PeekAt away[core] <> 0UL then 3
+            elif putsAway && sim.PeekAt away[core] <> 0UL then 3
             elif sim.PeekAt waiting[core] <> 0UL || sim.PeekAt valid2[core] = 1UL then 4
             else 5
 
@@ -111,7 +115,7 @@ while ticks < wanted do
 
 let aTick (count: int64) = float count / float wanted
 let counted (table: Dictionary<'key, int64>) (key: 'key) = aTick (table.GetValueOrDefault key)
-printfn "%A, %d cores, %d traders, %d slots a core: %.0f cycles a tick over %d ticks; fault %d, undelivered %d, violations %d" turns cores traders slots (aTick cycles) wanted (sim.Peek "fault") (sim.Peek "undelivered") sim.ViolationCount
+printfn "%A on %s, %d cores, %d traders, %d slots a core: %.0f cycles a tick over %d ticks; fault %d, undelivered %d, violations %d" turns (if network = OnCores.Grid then "a grid" else "a ring") cores traders slots (aTick cycles) wanted (sim.Peek "fault") (sim.Peek "undelivered") sim.ViolationCount
 printfn "\nCycles a tick on each core, by what the core did:"
 printfn "%-5s%s" "core" (kinds |> Array.map (sprintf "%16s") |> String.concat "")
 

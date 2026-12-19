@@ -160,6 +160,7 @@ let catalog =
           entry "Gain apply (log gain to a sample)" (nameof gainApplyStage) (fun () -> gainApplyStage.def)
           |> poking [ "sample", 1UL <<< (sampleWidth - 4) ]
           entry "Messages on a grid of routers (six nodes)" (nameof messageGridToy) (fun () -> messageGridToy.def)
+          entry "Messages on a ring with queues (six nodes)" (nameof messageRingToy) (fun () -> messageRingToy.def)
           |> poking [ "send_0_valid", 1UL; "send_0_cell", 0x5000UL; "send_0_last", 1UL; "receive_5_ready", 1UL ]
           entry "A unit as a message node (a sum)" (nameof messageSumNode) (fun () -> messageSumNode.def)
           |> poking [ "messages_node", 5UL; "messages_leaving_ready", 1UL ]

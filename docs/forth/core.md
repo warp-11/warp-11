@@ -4,7 +4,7 @@ A core keeps nothing of its own. Every thread that is at work lives in a slot: a
 
 Source: `hdl/Warp11.Forth/Layer.fs`, function `forthCore`, from the comment "Three stages" to the end of the file. Signal names below are the names in the simulator; inside the design they are under `core_N`.
 
-A core holds more threads than it has slots. Each thread is known by its number in a thread table, and a controller beside the core puts a thread away when its slot is wanted and brings it back when it has a reason to run ([Threads put away](threads-put-away.md)). Sending and receiving are also done beside the core: the instruction parks its thread, and a machine works on the thread's stack while the core runs other threads ([Sending](sending.md), [Receiving and mailboxes](receiving.md)).
+A core may hold more threads than it has slots. Each thread is known by its number in a thread table, and in a core built with more threads than slots a controller beside the core puts a thread away when its slot is wanted and brings it back when it has a reason to run ([Threads put away](threads-put-away.md)). Sending and receiving are also done beside the core: the instruction parks its thread, and a machine works on the thread's stack while the core runs other threads ([Sending](sending.md), [Receiving and mailboxes](receiving.md)).
 
 Where this page gives a size, it is of the Mandelbrot kind in the board's build as the source states them (`kindOf` in `Mandelbrot.fs`, `boardBuild` in `Benchmarks.fs`): cells of 32 bits, 8 slots a core, a table of 64 threads, data and return stacks of 63 cells, code addresses of 13 bits, a slice of 256 instructions.
 

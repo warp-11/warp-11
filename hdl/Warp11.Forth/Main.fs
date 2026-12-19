@@ -248,6 +248,12 @@ let private checks (together: bool) (only: string) =
         for label, run in Minority.checks do
             yield! check label run
 
+        for label, run in Ants.checks do
+            yield! check label run
+
+        for label, run in AntsCores.checks do
+            yield! check label run
+
         for label, run in KernelChecks.checks do
             yield! check label run ]
 
@@ -281,10 +287,18 @@ let main argv =
         printfn $"build with: {out.run}"
         printfn $"Warp 11 Forth: the Minority Game, %d{game.market.traders.Length} traders, %d{game.rounds} rounds, one core of %d{game.slots} slots"
         0
-    | "minority-cores-board" :: directory :: cores :: traders :: how when how = [] || how = [ "unit" ] ->
-        let turns = if how.IsEmpty then MinorityCores.InForth else MinorityCores.ByUnit
-        let game = MinorityCores.boardGameOf (int traders) (int cores) turns
-        let out = Warp11.Build.write directory (MinorityCores.topOf game (MinorityCores.boardSourceOf game))
+    | "minority-cores-board" :: directory :: cores :: traders :: how when how |> List.forall (fun word -> List.contains word [ "unit"; "group"; "ring"; "slots2" ]) ->
+        // `unit` or `group` says how the turns are taken, `ring` puts the
+        // cores on a ring in place of the grid, `slots2` gives a core two
+        // slots where it has four.
+        let turns =
+            if List.contains "unit" how then MinorityCores.ByUnit
+            elif List.contains "group" how then MinorityCores.ByGroup
+            else MinorityCores.InForth
+
+        let network = if List.contains "ring" how then OnCores.ringOfCores else OnCores.Grid
+        let game = { MinorityCores.boardGameOf (int traders) (int cores) turns with slots = (if List.contains "slots2" how then 2 else 4) }
+        let out = Warp11.Build.write directory (MinorityCores.topOn network game (MinorityCores.boardSourceOf game))
 
         for file in out.files do
             printfn $"wrote {file}"
@@ -292,6 +306,18 @@ let main argv =
         printfn $"build with: {out.run}"
         let build = MinorityCores.buildOf game
         printfn $"Warp 11 Forth: the Minority Game as a model on %d{game.cores} cores, %d{game.market.traders.Length} traders, %d{MinorityCores.berths game} a core at most; each core %d{build.slots} slots and a table of %d{build.threads} threads"
+        0
+    | "ants-cores-board" :: directory :: cores :: how when how = [] || how = [ "ring" ] ->
+        let network = if how.IsEmpty then OnCores.Grid else OnCores.ringOfCores
+        let tiled = AntsCores.tiledOf Ants.netLogos 1 (int cores)
+        let out = Warp11.Build.write directory (AntsCores.topOn network tiled (AntsCores.sourceOf tiled))
+
+        for file in out.files do
+            printfn $"wrote {file}"
+
+        printfn $"build with: {out.run}"
+        let settings = tiled.world.settings
+        printfn $"Warp 11 Forth: the ants on %d{tiled.cores} cores, a tile each, %d{settings.ants} ants on %d{settings.side} by %d{settings.side} patches"
         0
     | [ "minority-model-board"; directory ] ->
         let game = Minority.modelGame
@@ -342,6 +368,34 @@ let main argv =
             let after = (warmed, [ 1..rounds ]) ||> List.fold (fun before _ -> Minority.round before)
             let seconds = watch.Elapsed.TotalSeconds
             printfn $"  %d{traders} traders: %d{rounds} rounds in %.3f{seconds} s, %.0f{float rounds / seconds} a second (history %d{after.history})"
+
+        0
+    | [ "ants-software" ] ->
+        printfn "Warp 11 Forth: the ants in plain F#, on this computer, 1,000 ticks from the start"
+        let run () = (Ants.worldOf Ants.netLogos 1, [ 1..1000 ]) ||> List.fold (fun before _ -> Ants.tick before)
+        run () |> ignore
+        run () |> ignore
+
+        for _ in 1..3 do
+            let watch = System.Diagnostics.Stopwatch.StartNew()
+            let after = run ()
+            let seconds = watch.Elapsed.TotalSeconds
+            printfn $"  %.3f{seconds} s, %.0f{1000.0 / seconds} ticks a second (%d{after.stored} pieces stored)"
+
+        0
+    | [ "ants-piles"; runs ] ->
+        printfn "run,pile 1 empty,pile 2 empty,pile 3 empty,most scent on a patch"
+
+        for seed in 1 .. int runs do
+            let rec go (world: Ants.World) (empty: int option list) (most: int) =
+                let left = Ants.left world
+                let empty = List.map2 (fun at food -> if food = 0 then at |> Option.orElse (Some world.ticks) else None) empty left
+                let most = max most (Array.max world.scent)
+                if List.sum left = 0 || world.ticks >= 5000 then empty, most else go (Ants.tick world) empty most
+
+            let empty, most = go (Ants.worldOf Ants.netLogos seed) [ None; None; None ] 0
+            let shown = empty |> List.map (Option.map string >> Option.defaultValue "") |> String.concat ","
+            printfn $"%d{seed},{shown},%d{most / Ants.one}"
 
         0
     | [ "minority" ] ->

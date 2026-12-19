@@ -275,6 +275,39 @@ let coresBoardCore (address: string) (cores: int) (traders: int) (turns: Minorit
         (fun () -> MinorityCores.topOf game built)
         (fun client -> MinorityCores.consoleOf client game built)
 
+/// The Minority Game on a KV260 as `game` and `network` say: the app and
+/// its seam are named for how the turns are taken, as the build names them.
+let coresBoardCoreOn (address: string) (network: OnCores.Network) (game: MinorityCores.CoresGame) : Core =
+    let built = MinorityCores.boardSourceOf game
+
+    let named, how =
+        match game.turns with
+        | MinorityCores.InForth -> "", ""
+        | MinorityCores.ByUnit -> "-unit", ", a unit for the turns"
+        | MinorityCores.ByGroup -> "-group", ", an actor a core"
+
+    onKv260
+        address
+        $"the Minority Game on %d{game.cores} cores{how}, %d{game.market.traders.Length} traders, on the KV260 at {address}"
+        $"forth-minority-cores{named}-axi"
+        $"forth-minority-cores{named}"
+        built
+        (fun () -> MinorityCores.topOn network game built)
+        (fun client -> MinorityCores.consoleOn network client game built)
+
+/// The ants on a KV260, a tile a core.
+let antsBoardCore (address: string) (network: OnCores.Network) (tiled: AntsCores.TiledWorld) : Core =
+    let built = AntsCores.sourceOf tiled
+
+    onKv260
+        address
+        $"the ants on %d{tiled.cores} cores, a tile each, on the KV260 at {address}"
+        "forth-ants-axi"
+        "forth-ants"
+        built
+        (fun () -> AntsCores.topOn network tiled built)
+        (fun client -> AntsCores.consoleOn network client tiled built)
+
 let coresCore: Core = coresCoreOf MinorityCores.simulatedGame MinorityCores.simulatedSource
 
 /// The same with a unit beside each core that works out the turns.

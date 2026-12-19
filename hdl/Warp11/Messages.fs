@@ -13,6 +13,8 @@
 /// stage, a message holds its way from its first beat to its last, and a
 /// node that is not ready holds the message where it is. So nothing is lost
 /// and a message's cells arrive together and in order.
+/// `messageRing` is the nodes in a ring, each with a queue for what is going
+/// past it: far smaller, and further for a message to go.
 [<AutoOpen>]
 module Warp11.Messages
 
@@ -404,6 +406,171 @@ let messageGrid (name: string) (columns: int) (perRouter: int) (nodes: MessagePo
 
     let undelivered = regBit $"{name}_undelivered"
     If (List.reduce (|||) (List.ofSeq dropped)) (fun () -> 1UL ==> undelivered)
+    { undelivered = undelivered }
+
+/// How a ring of nodes is built.
+type MessageRingBuild =
+    { /// Beats that may wait at a node on their way past it, a power of two.
+      /// Over 64 they wait in block RAM; up to 64, in LUT memory.
+      waiting: int
+      /// Beats that may wait at a node for the node to take them, so that a
+      /// node slow to take does not hold up what is going past it. Zero for
+      /// none: the node's own readiness is then the ring's.
+      taking: int
+      /// Beats of the longest message any node sends, its destination
+      /// counted. A longer one is carried, and may leave the ring with no
+      /// room to move in.
+      longest: int }
+
+/// Beats a node's message may find on their way to the next node's queue
+/// when it is let onto the ring.
+let private ringMargin = 2
+
+/// A message of `own` is begun only while `room` is up, and once offered
+/// is not taken back.
+let private messageBegin (name: string) (room: Expr) (own: Stream<Expr list>) : Stream<Expr list> =
+    let committed = regBit $"{name}_committed"
+    let allowed = wireBit $"{name}_allowed"
+    (committed ||| room) ==> allowed
+    let ready = wireBit $"{name}_ready"
+    registerStreamReady ready
+    (ready &&& allowed) ==> own.ready
+
+    ifElse
+        [ own.valid &&& allowed &&& ready, (fun () -> bnot own.payload[1] ==> committed)
+          own.valid &&& allowed, (fun () -> 1UL ==> committed) ]
+
+    { own with
+        valid = own.valid &&& allowed
+        ready = ready }
+
+/// `nodes` connected in a ring, each passing to the next. A node's number is
+/// its place in the list, as on a grid, so a design may have either and no
+/// node or program can tell.
+///
+/// A node takes the messages that are for it and puts the rest in a queue,
+/// which is what goes on to the next node; its own messages join the ring
+/// between two of the queue's, whole. So a message waits in a queue's
+/// memory and not on a link, and a link is one registered stage.
+///
+/// A ring whose queues are all full cannot move. A node therefore begins a
+/// message of its own only while the next node's queue has room for it,
+/// for one message that may be passing first, and for a beat more: some
+/// queue then always has room for a beat, and while one has, a beat moves.
+let messageRing (name: string) (build: MessageRingBuild) (nodes: MessagePorts list) : MessageNetwork =
+    if List.isEmpty nodes then
+        failwith $"messageRing '{name}' has no nodes"
+
+    let cellWidth = nodes.Head.cellWidth
+    let nodeBits = nodes.Head.nodeBits
+
+    for index, node in List.indexed nodes do
+        if node.cellWidth <> cellWidth || node.nodeBits <> nodeBits then
+            failwith
+                $"messageRing '{name}': node %d{index} has cells of %d{node.cellWidth} bits and node numbers of %d{node.nodeBits}; node 0 has %d{cellWidth} and %d{nodeBits}"
+
+    if nodes.Length > (1 <<< nodeBits) then
+        failwith $"messageRing '{name}': %d{nodes.Length} nodes, and node numbers of %d{nodeBits} bits"
+
+    let needed = 2 * build.longest + ringMargin + 1
+
+    if build.longest < 1 || build.waiting < needed then
+        failwith
+            $"messageRing '{name}': a queue of %d{build.waiting} beats, and messages of %d{build.longest}; a queue holds %d{needed} at least, two messages and %d{ringMargin + 1} beats"
+
+    for index, node in List.indexed nodes do
+        lit (uint64 index) nodeBits ==> node.node
+
+    let count = nodes.Length
+    let two = bitsToHold 2
+    // A queue holds a few beats more than its depth, in the stage its head
+    // is read through.
+    let heldBits = bitsToHold (2 * build.waiting)
+
+    // What reaches each node from the one before it, and whether its queue
+    // has room for a message begun behind it: both exist before any node
+    // is built.
+    let links =
+        [ for index in 0 .. count - 1 ->
+              let cell = wire $"{name}_%d{index}_from_ring_cell" cellWidth
+              let last = wireBit $"{name}_%d{index}_from_ring_last"
+              let valid = wireBit $"{name}_%d{index}_from_ring_valid"
+              let ready = wireBit $"{name}_%d{index}_from_ring_ready"
+              registerStreamReady ready
+
+              let arriving: Stream<Expr list> =
+                  { payload = [ cell; last ]
+                    valid = valid
+                    ready = ready
+                    layout = messageLayout cellWidth }
+
+              arriving ]
+
+    let rooms = [ for index in 0 .. count - 1 -> wireBit $"{name}_%d{index}_room" ]
+    let dropped = ResizeArray<Expr>()
+
+    for index, node in List.indexed nodes do
+        let prefix = $"{name}_%d{index}"
+
+        let numberOf (input: string) (cell: Expr) =
+            let number = wire $"{prefix}_{input}_number" nodeBits
+            slice (cellWidth - 1) (cellWidth - nodeBits) cell ==> number
+            number
+
+        // Off the ring: this node's, or on to the next.
+        let routed =
+            links[index]
+            |> messageRoute $"{prefix}_in" 2 (fun cell -> mux (eq (numberOf "in" cell) (uint64 index)) (lit 0UL two) (lit 1UL two))
+
+        let mine, passing = routed[0], routed[1]
+
+        (if build.taking > 0 then streamFifo $"{prefix}_taking" build.taking mine else mine)
+        |> streamToInputPorts node.arriving
+
+        let waiting = streamFifo $"{prefix}_waiting" build.waiting passing
+        let held = reg $"{prefix}_held" heldBits
+        let enters = wireBit $"{prefix}_enters"
+        (passing.valid &&& passing.ready) ==> enters
+        let leaves = wireBit $"{prefix}_leaves"
+        (waiting.valid &&& waiting.ready) ==> leaves
+
+        ifElse
+            [ enters &&& bnot leaves, (fun () -> (held + 1UL) ==> held)
+              leaves &&& bnot enters, (fun () -> (held - 1UL) ==> held) ]
+
+        lt held (lit (uint64 (build.waiting - needed + 1)) heldBits) ==> rooms[index]
+
+        // Onto the ring: a message for a node that is not there goes
+        // nowhere, and is shown.
+        let own =
+            if count = (1 <<< nodeBits) then
+                streamOfOutputPorts node.leaving
+            else
+                let sorted =
+                    streamOfOutputPorts node.leaving
+                    |> messageRoute $"{prefix}_own" 2 (fun cell ->
+                        mux (lt (numberOf "own" cell) (lit (uint64 count) nodeBits)) (lit 1UL two) (lit 0UL two))
+
+                lit 1UL 1 ==> sorted[0].ready
+                dropped.Add sorted[0].valid
+                sorted[1]
+
+        let onward =
+            messageMerge $"{prefix}_out" [ waiting; messageBegin $"{prefix}_begin" rooms[(index + 1) % count] own ]
+            |> connectAs Connection.Forward
+
+        let next = links[(index + 1) % count]
+        onward.payload[0] ==> next.payload[0]
+        onward.payload[1] ==> next.payload[1]
+        onward.valid ==> next.valid
+        next.ready ==> onward.ready
+
+    let undelivered = regBit $"{name}_undelivered"
+
+    match List.ofSeq dropped with
+    | [] -> ()
+    | any -> If (List.reduce (|||) any) (fun () -> 1UL ==> undelivered)
+
     { undelivered = undelivered }
 
 /// What `messageLeaves` hands back.

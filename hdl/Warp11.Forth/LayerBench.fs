@@ -256,6 +256,40 @@ let runLayer
             | _ -> None
         | _ -> None
 
+    /// The run a `send-run` is about, as the places of the bench's memory
+    /// it reads, if it is a run that may be sent: a block in use, a cell
+    /// at least, no longer with the stack's cells than a message may be,
+    /// and inside the block.
+    let runOf (slot: int) (state: TwinState) (cells: int) : int list option =
+        let count = state.dataStack[state.dataPointer]
+        let step = state.dataStack[state.dataPointer - 1]
+        let place = state.dataStack[state.dataPointer - 2]
+
+        match usingAt.TryGetValue numberIn[slot] with
+        | true, start when count >= 1UL && count + uint64 cells <= uint64 kind.depths.message ->
+            match allocatorAt start with
+            | Some(allocator, _) when place < uint64 blockCells && step < uint64 blockCells && place + (count - 1UL) * step < uint64 allocator.cells ->
+                Some [ for index in 0UL .. count - 1UL -> start + int (place + index * step) ]
+            | _ -> None
+        | _ -> None
+
+    /// The cells of the message at the head of a thread's mailbox, taken
+    /// from it: all of it, or its first `most`. With them, whether the
+    /// message ended there.
+    let takeMessage (number: int) (most: int option) : uint64 list * bool =
+        let waiting = mail[number]
+
+        let rec go (cells: uint64 list) =
+            let cell, last = waiting.Dequeue()
+            let cells = cell :: cells
+
+            if last || waiting.Count = 0 || most = Some cells.Length then
+                List.rev cells, last || waiting.Count = 0
+            else
+                go cells
+
+        go []
+
     let mutable startingAt: uint64 option = None
     let mutable building: int option = None
     let mutable startsWhole = false
@@ -282,7 +316,7 @@ let runLayer
     let trace = System.Collections.Generic.Queue<string>()
     // The first cycle of an own cell's read aims the stack's read and
     // completes nothing the twin can see.
-    let aims () = program.ownCells > 0 && up "own_aims"
+    let aims () = not program.allocators.IsEmpty && up "own_aims"
 
     let turnInner () : string option =
         let slot = int (sim.Peek "slot_3")
@@ -303,15 +337,38 @@ let runLayer
                         match twin.operations[e.index] with
                         | Exchange _ -> { quietAnswer with accepted = true; result = answered[slot] }
                         | TakeField(port, field, _) -> { quietAnswer with result = beats[(slot, port)][field] }
-                        | ReceiveCells _ when mail[numberIn[slot]].Count > 0 ->
-                            let waiting = mail[numberIn[slot]]
+                        | ReceiveCells _ when mail[numberIn[slot]].Count > 0 -> { quietAnswer with message = fst (takeMessage numberIn[slot] None) }
+                        | ReceiveHead cells when mail[numberIn[slot]].Count > 0 ->
+                            let taken, ended = takeMessage numberIn[slot] (Some cells)
+                            { quietAnswer with message = taken; accepted = ended }
+                        | ReceiveCells _
+                        | ReceiveHead _ -> { quietAnswer with complete = false }
+                        | SendRun cells -> { quietAnswer with accepted = (runOf slot state cells).IsNone }
+                        | ReceiveRun when mail[numberIn[slot]].Count > 0 ->
+                            // Each cell goes to the block in use, a step
+                            // on from the one before, until one falls
+                            // outside it.
+                            let taken, _ = takeMessage numberIn[slot] None
+                            let place = state.dataStack[state.dataPointer]
+                            let step = state.top
 
-                            let rec whole (cells: uint64 list) =
-                                let cell, last = waiting.Dequeue()
-                                if last || waiting.Count = 0 then List.rev (cell :: cells) else whole (cell :: cells)
+                            let limit =
+                                match usingAt.TryGetValue numberIn[slot] with
+                                | true, start when place < uint64 blockCells && step < uint64 blockCells ->
+                                    allocatorAt start |> Option.map (fun (allocator, _) -> start, uint64 allocator.cells)
+                                | _ -> None
 
-                            { quietAnswer with message = whole [] }
-                        | ReceiveCells _ -> { quietAnswer with complete = false }
+                            let fits =
+                                (true, List.indexed taken)
+                                ||> List.fold (fun fits (index, cell) ->
+                                    match limit with
+                                    | Some(start, cells) when fits && place + uint64 index * step < cells ->
+                                        blocks[start + int (place + uint64 index * step)] <- cell
+                                        true
+                                    | _ -> false)
+
+                            { quietAnswer with result = uint64 taken.Length; accepted = not fits }
+                        | ReceiveRun -> { quietAnswer with accepted = true }
                         | PushDestination port -> { quietAnswer with result = outside.Bound port }
                         | OwnBlock _ -> { quietAnswer with accepted = up "own_block_none" }
                         | Allocate _ -> { quietAnswer with accepted = up "own_block_none"; result = sim.Peek "new_top" }
@@ -444,7 +501,18 @@ let runLayer
                     None
                 | Receiving -> None
                 | Sending message ->
-                    enqueue (if (nameOfCell layout message.Head).node = benchNode then fromThreads else toOthers) message
+                    // A message with a run has the run's cells after the
+                    // stack's, as the block has them now; one that may not
+                    // be sent is not sent.
+                    let whole =
+                        match program.instructions[state.pc] with
+                        | External e ->
+                            match twin.operations[e.index] with
+                            | SendRun cells -> runOf slot state cells |> Option.map (fun places -> message @ [ for place in places -> blocks[place] ])
+                            | _ -> Some message
+                        | _ -> Some message
+
+                    whole |> Option.iter (enqueue (if (nameOfCell layout message.Head).node = benchNode then fromThreads else toOthers))
                     None
                 | Quiet -> Some $"slot %d{slot}, pc %d{state.pc}: the layer parks a thread the twin has nothing to wait for"
             | false, _ -> Some $"the layer parks slot %d{slot}, which holds no thread"
@@ -600,7 +668,7 @@ let runLayer
                   // A thread put away: its slot's twin goes with its number,
                   // and must be the thread the layer has taken. A thread
                   // brought back must be that thread still, cell for cell.
-                  if up "away_commits" then
+                  if build.threads > build.slots && up "away_commits" then
                       let slot = int (sim.Peek "away_slot")
                       let number = int (sim.Peek "away_thread")
 

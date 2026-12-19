@@ -115,8 +115,8 @@ let private receiveCounts (body: Token list) : Token list =
 
     let rec go (tokens: Token list) =
         match tokens with
-        | word :: comment :: rest when not word.comment && word.text = "receive" && comment.comment ->
-            { word with text = $"receive %d{max 1 (names comment.text)}" } :: go rest
+        | word :: comment :: rest when not word.comment && (word.text = "receive" || word.text = "receive-head") && comment.comment ->
+            { word with text = $"{word.text} %d{max 1 (names comment.text)}" } :: go rest
         | word :: rest when word.comment -> go rest
         | word :: rest -> word :: go rest
         | [] -> []
@@ -687,6 +687,19 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                     longestMessage.Value <- max longestMessage.Value cells
                     b |> emit [ builtIn line (SendCells cells) ] |> apply line "send" (simple (cells + 1) 0) 0
                 | _ -> mismatch "send" "with"
+            | "send-run" ->
+                match closeControl line "send-run" b with
+                | WithOpen(depth, _), b ->
+                    let cells = b.depth - depth - 4
+
+                    if cells < 0 then
+                        refuse line "`send-run` needs `with`, the message's first cells if it has any, the run's first place, its step and its count, and then its destination: `with 7 edge 1 18 friend send-run`"
+
+                    if cells > runCellsMost then
+                        refuse line $"`send-run` has %d{cells} cells before its run; a message has %d{runCellsMost} there at most"
+
+                    b |> emit [ builtIn line (SendRun cells) ] |> apply line "send-run" (simple (cells + 4) 0) 0
+                | _ -> mismatch "send-run" "with"
             | text when text.EndsWith " store" ->
                 let port = text.Substring(0, text.Length - 6)
 
@@ -802,6 +815,14 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
             | "this-core" -> b |> emit [ builtIn line OwnCore ] |> apply line "this-core" (simple 0 1) 0
             | "break" -> b |> emit [ builtIn line Break ]
             | "end-thread" -> { (b |> emit [ builtIn line EndThread ]) with alive = false }
+            | "receive-run" -> b |> emit [ builtIn line ReceiveRun ] |> apply line "receive-run" (simple 2 1) 0
+            | text when text = "receive-head" || text.StartsWith "receive-head " ->
+                let cells = if text = "receive-head" then 1 else int (text.Substring 13)
+
+                if cells < 1 || cells > runCellsMost then
+                    refuse line $"`receive-head` takes the first 1 to %d{runCellsMost} cells of a message; this says %d{cells}"
+
+                b |> emit [ builtIn line (ReceiveHead cells) ] |> apply line "receive-head" (simple 0 cells) 0
             | text when text.StartsWith "receive" && (text = "receive" || text.StartsWith "receive ") ->
                 let cells = if text = "receive" then 1 else int (text.Substring 8)
 

@@ -779,6 +779,96 @@ let private ownBuilds =
       "a table of 16 on 2 slots, blocks in LUTs", { luts (ForthBuild.allBlock 2) with threads = 16; store = 256; stay = 20; blocks = InLutMemory }
       "a table of 16 on 4 slots in block", { ForthBuild.allBlock 4 with threads = 16; store = 256; stay = 30 } ]
 
+let private runsOfBlocksSource =
+    """
+16 4 allocator rows
+
+: busy ( -- )
+  rows allocate use
+  0 0 field!
+  300 begin 0 field@ 1 + 0 field! 1 - dup 0= until drop ;
+
+: taker ( parent -- )
+  with self over send drop
+  rows allocate use
+  receive-head ( a b ) echo out
+  0 1 receive-run answer out
+  0 field@ answer out  3 field@ answer out
+  receive-head ( x ) answer out
+  4 1 receive-run answer out
+  4 field@ answer out  14 field@ answer out
+  receive ( a b c d ) + + + answer out
+  receive ( a b ) + answer out
+  receive-head ( x ) drop
+  1 5 receive-run answer out
+  6 field@ answer out  11 field@ answer out ;
+
+: giver ( taker -- )
+  >r
+  rows allocate use
+  16 begin 1 - dup 100 + over field! dup 0= until drop
+  with 7 8 2 3 4 r@ send-run
+  with 4 1 12 r@ send-run
+  with 9 0 5 3 r@ send-run
+  with 1 2 r@ send
+  with 0 1 4 r@ send-run
+  r> drop ;
+
+: main
+  with this-core spawn busy
+  with self this-core spawn taker
+  receive ( taker )
+  with dup this-core spawn giver
+  drop ;
+"""
+
+/// Runs of a block sent as messages and taken into another block: a run
+/// after cells of the stack and a run alone, with a step and without, a
+/// message's first cells taken apart from the rest, a run received as an
+/// ordinary message, and a third thread reading and writing a block of
+/// its own all the while. Held to the twin and to the bench's account of
+/// the memory at every instruction.
+let private runsOfBlocks (build: ForthBuild) (manner: Manner) () : string option =
+    let outside = Outside(messageKind, [], [])
+    let kind = forthKindOf messageKind { depths with message = 12; mailbox = 14 }
+    let build = { build with runs = true; mailPool = max build.mailPool 16 }
+    let run = runLayer build kind (compile messageKind runsOfBlocksSource) [ 0 ] outside manner 400000 (settled (fun () -> (outside.Delivered "answer").Length >= 12))
+    let got = outside.Delivered "answer" |> List.map List.head
+    let wanted = [ 4UL; 102UL; 111UL; 104UL; 11UL; 105UL; 115UL; 324UL; 3UL; 3UL; 102UL; 103UL ]
+
+    verdict
+        run
+        [ (if got <> wanted then Some $"the cells said are %A{got}; they must be %A{wanted}" else None)
+          (if outside.Delivered "echo" <> [ [ 7UL; 8UL ] ] then Some $"""the first cells said are %A{outside.Delivered "echo"}; they must be 7 and 8""" else None) ]
+
+/// A thread that does one thing a run does not allow, after saying 1: the
+/// core's fault stops it, and the twin says so too.
+let private runRefused (body: string) () : string option =
+    let source = $"""
+16 2 allocator rows
+: main 1 answer out {body} 2 answer out ;
+"""
+    let outside = Outside(messageKind, [], [])
+    let run = messageRun { ForthBuild.allBlock 4 with runs = true } source Prompt outside (fun () -> (outside.Delivered "answer").Length >= 2)
+    let got = outside.Delivered "answer" |> List.map List.head
+
+    run.divergence
+    |> Option.orElse (if not run.faulted then Some "the fault is not up" else None)
+    |> Option.orElse (if got <> [ 1UL ] then Some $"the thread said %A{got}; it must say 1 and be stopped" else None)
+
+let private runRefusals =
+    [ "a run sent with no block in use", "with 0 1 2 self send-run"
+      "a run of no cells", "rows allocate use with 0 1 0 self send-run"
+      "a run longer than a message may be", "rows allocate use with 0 1 5 self send-run"
+      "a run that with the stack's cells is longer than a message may be", "rows allocate use with 7 0 1 4 self send-run"
+      "a run that goes past the end of its block", "rows allocate use with 14 1 3 self send-run"
+      "a run whose step takes it out of its block", "rows allocate use with 0 8 3 self send-run"
+      "a run received with no message waiting", "rows allocate use 0 1 receive-run drop"
+      "a run received past the end of its block", "rows allocate use with 9 1 2 3 self send receive-head ( a ) drop 15 1 receive-run drop"
+      "a run received with no block in use", "with 9 1 2 self send receive-head ( a ) drop 0 1 receive-run drop"
+      "the first cells of a message that has no more", "with 1 2 self send receive-head ( a b ) drop drop"
+      "more first cells than a message has", "with 1 self send receive-head ( a b ) drop drop" ]
+
 /// A core whose threads share a pool of sixteen cells of messages, any
 /// one thread holding up to twelve of them.
 let private pooled (build: ForthBuild) (source: string) (manner: Manner) (outside: Outside) (reached: unit -> bool) =
@@ -1956,6 +2046,13 @@ let checks: (string * (unit -> string option)) list =
 
       for what, body in blockRefusals do
           yield $"layer: stopped by the fault: {what}", blockRefused (ForthBuild.allBlock 4) body
+
+      for label, build in ownBuilds do
+          for manner in manners do
+              yield $"layer: runs of a block are sent as messages and taken into a block ({label}, {describe manner})", runsOfBlocks build manner
+
+      for what, body in runRefusals do
+          yield $"layer: stopped by the fault: {what}", runRefused body
 
 
       yield "host: the REPL design as a board top, typed at through the registers the build lays", boardAnswers

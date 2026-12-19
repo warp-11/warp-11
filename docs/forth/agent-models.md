@@ -6,11 +6,11 @@ Source: `hdl/Warp11.Forth/Minority.fs` (the game in F#, the trader and the obser
 
 ## Where this stands
 
-Sixteen Forth cores on the KV260 run the Minority Game with 501 traders at 27,737 rounds a second (measured 2026-12-16): 24.9 times NetLogo on a laptop processor, and 3.0 times the same game written directly in F# on one thread of it. Every core is a soft core at 100 MHz that runs one instruction a cycle.
+Thirty-two Forth cores on the KV260 run the Minority Game with 501 traders at 28,918 rounds a second, all of it in Forth (measured 2026-12-19): 25.9 times NetLogo on a laptop processor, and 3.1 times the same game written directly in F# on one thread of it. Sixteen cores with a hardware unit beside each run it at 27,737 (2026-12-16). Every core is a soft core at 100 MHz that runs one instruction a cycle.
 
-- **On a board.** The game on one core; the same core as a model behind a window; and the game on sixteen cores, with the whole of a trader's turn in Forth and with a hardware unit beside each core that works the turn out. The figures on this page are from the KV260 unless they say otherwise.
+- **On a board.** The game on one core; the same core as a model behind a window; the game on sixteen cores, with the whole of a trader's turn in Forth and with a hardware unit beside each core that works the turn out; the game with an actor a core on sixteen cores and on thirty-two; and Ants on sixteen. The figures on this page are from the KV260 unless they say otherwise.
 - **In the simulator only.** The counts of [where a tick goes](#where-a-tick-goes), and sixteen cores with a trader each.
-- **Not built.** A clock faster than 100 MHz, more than sixteen cores, 1,501 traders on a board, and a model whose agents meet each other.
+- **Not built.** A clock faster than 100 MHz, more than thirty-two cores, 1,501 traders on a board, and [Ants](#ants-a-world-in-tiles) on more than sixteen cores.
 
 ## The Minority Game
 
@@ -219,7 +219,17 @@ Sixteen cores at one instruction a cycle complete about 1,430 million instructio
 
 A trader need not be a thread. In this form (`MinorityCores.ByGroup`) a core's foreman holds its traders itself, as records in one block of its core, and takes each one's turn in a loop. No message is a trader's: a foreman is told the round, passes it on, works, adds its traders' choices to the counts from the foremen under it, and answers with one count. The rule is the same Forth rule, reading a trader's fields from the block in use (`field@`), with what every trader is told worked out once a round and kept in the foreman's own cells.
 
-Counted in the simulator on 2026-12-17 with no unit, sixteen cores at four slots. It has not been built for a board. The history and the count of ones were the F# game's after each of 12 rounds with 501 traders.
+On the KV260 on 2026-12-19, with no unit, the cores on a ring, each core's blocks in UltraRAM and a slot for each of its threads, 501 traders:
+
+| Cores | Slots a core | Rounds a second | Cycles a round | Against NetLogo | Against plain F# on one thread | LUTs, of 117,120 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 4 | 16,880 | 5,924 | 15.1 times | 1.8 times | 48,416 (41%) |
+| 32 | 2 | 28,918 | 3,458 | 25.9 times | 3.1 times | 86,822 (74%) |
+| 32 | 4 | 28,922 | 3,458 | 25.9 times | 3.1 times | 94,930 (81%) |
+
+Each was counted over three seconds of `go` forever by the host's clock, one run, and held to the F# game where it stopped: at tick 51,307, 87,800 and 88,221, and again with 51 traders. Builds `forth-minority-cores-16-501-group-ring-lean`, `forth-minority-cores-32-501-group-ring-2slots` and `-4slots`.
+
+Counted in the simulator on 2026-12-17 with no unit, sixteen cores at four slots on the grid. The history and the count of ones were the F# game's after each of 12 rounds with 501 traders.
 
 | Traders | Cycles a tick | Rounds a second at 100 MHz | Against NetLogo | Against plain F# on one thread |
 | ---: | ---: | ---: | ---: | ---: |
@@ -233,6 +243,64 @@ That is 2.0 times the rate of a thread a trader with the turn in Forth (12,311 c
 - **Nothing is put away,** since a core has one actor, or two on the first core.
 - **The cores are the limit.** Eight cores with the same 501 traders take 11,792 cycles, 1.9 times as long.
 - **With one trader a core** a tick is 572 cycles, of which about 400 are the round going down the tree and the counts coming back.
+
+## Ants: a world in tiles
+
+The second model is after NetLogo's Ants (Wilensky 1997), written from its description: ants leave a nest, find food, carry it home and drop a scent that spreads over the patches, fades, and leads others to the food. It is the first here with a world. The source is `Ants.fs`, the model in plain F#, and `AntsCores.fs`, the same model in Forth. It runs in the simulator and, on sixteen cores, on the KV260.
+
+The world is cut into tiles, one a core, and a tile is one actor. The actor holds its patches and the ants that stand on them, in one block of its core. A tick is:
+
+```flow
+Act :: each ant in turn takes food if it stands on some, or smells, turns and steps; one with food drops scent where it stands -> Hand over :: an ant that stepped off the tile is sent to the actor whose tile it is on
+Give :: what each patch gives its neighbours is worked out, and the tiles' edges are exchanged -> Spread :: each patch keeps, gathers and fades -> Show :: the new scent along the edges is exchanged, for the next tick's ants to smell
+```
+
+- **What a patch is asked for is decided by the actor that holds it.** Two ants that find one piece of food stand on the same tile, and the one whose turn comes first takes it, so no message is needed to settle it.
+- **The order of the ants' turns is the tile's.** An actor takes its ants in the order it holds them, which changes as ants cross between tiles, and an ant smells scent dropped earlier in the tick only on its own tile. So a run depends on how the world is cut, as a run of NetLogo's depends on the order it asks its ants in.
+- **Each tick is held to the F# model.** Before a tick the order of the cores' ants is read from them; the model plays one tick from the same world in that order; after the tick every patch's scent and food and every ant on the cores is the model's. A run that goes its own way is still checked at every tick, from where it stands.
+- **Edges go in two steps,** left and right and then below and above, so that a corner reaches the tile diagonally across without a message of its own.
+- **An edge is one message.** Its patches go from the tile's block to the block of the tile beyond it without passing over a stack: the sender beside the core reads them and the mailbox machine of the other core writes them (`send-run` and `receive-run`, on [Sending](sending.md#a-run-of-a-block) and [Receiving](receiving.md#the-first-cells-and-the-rest-into-a-block)). An ant that crosses is sent the same way, its four cells from where they lie to where they will lie.
+
+The F# model is NetLogo's in behaviour. Over 300 runs of each, the tick at which the nearest, the middle and the furthest pile of food ran out was 209, 436 and 906 in NetLogo and 205, 414 and 903 in F# (medians).
+
+With NetLogo's own settings, 125 ants on 71 by 71 patches, measured on 2026-12-17 and, for the Forth cores, 2026-12-18:
+
+| What runs it | Ticks a second |
+| --- | ---: |
+| NetLogo 7.0.3, headless, one thread of an i7-11800H, the first 1,000 ticks | 1,610 |
+| Plain F#, one thread of the same processor, the first 1,000 ticks | 14,000 |
+| Sixteen Forth cores in the simulator, at 100 MHz, the first 2 ticks | 1,764 |
+| Sixteen Forth cores on the KV260, the first 800 ticks | 1,510 |
+| The same, the first 1,700 ticks | 1,680 |
+| The same, the first 6,300 ticks | 2,100 |
+
+On the board on 2026-12-19 (build `forth-ants-16-ring-lean`, the cores on a ring, 58,790 LUTs, 91.5 block RAM tiles) a tick is 66,200 cycles while the ants are finding food and carrying it, and less once it is gone. Every run ended with the tiles holding all 125 ants, and by tick 1,769 all 301 pieces of food were home. A run on the board is not held to the F# model tick by tick as one in the simulator is. So sixteen cores in Forth alone run Ants at about NetLogo's rate, and a ninth of plain F#'s.
+
+In the first ticks every ant is on the nest's tile, and that tile sets the length of the tick: 56,700 cycles.
+
+| Step of a tick | Cost, cycles of the tile's core | The nest's tile in the first ticks |
+| --- | --- | ---: |
+| Ants act | 540 to 620 an ant; 59 one that has not left the nest | 7,600 |
+| Looking for ants that have left the tile, both ways | 105 an ant | 13,300 |
+| What each patch gives | 24 a patch | 7,700 |
+| Spreading and fading | 77 a patch | 25,000 |
+| The two exchanges of edges | about 350 a side each, an edge of 18 to 20 patches | 2,800 |
+| The observer's part | | 600 |
+
+Measured in the simulator: the costs an ant and a patch on 2026-12-17, when taking food was a pass of its own and not part of an ant's turn, on one and four tiles of a world 23 patches a side with 10 and 30 ants out; the edges and the last column on 2026-12-18, the second tick on sixteen cores with 125 ants on 71 by 71. The ticks after the ants have spread out have not been measured at that size. On four cores with 12 ants on 23 by 23 a tick is 19,200 cycles, over 30 ticks.
+
+The Minority Game with an actor a core builds for the KV260 on thirty-two cores, and Ants on sixteen. Built on 2026-12-19, placed and routed with the timing met at 100 MHz, and not yet run on a board: the cores on a ring, each core's blocks in UltraRAM, its small memories in LUT memory, and no controller for putting threads away, since each core has a slot for every thread.
+
+| Design | LUTs, of 117,120 | Block RAM tiles, of 144 | UltraRAM blocks, of 64 | Clock reached |
+| --- | ---: | ---: | ---: | ---: |
+| The Minority Game, an actor a core, 16 cores of 4 slots | 48,416 (41%) | 56 | 16 | 106.1 MHz |
+| The same, 32 cores of 2 slots | 86,822 (74%) | 112 | 32 | 103.5 MHz |
+| The same, 32 cores of 4 slots | 94,930 (81%) | 112 | 32 | 101.1 MHz |
+| Ants, 16 cores of 4 slots | 58,790 (50%) | 91.5 | 16 | 104.9 MHz |
+
+Ants on thirty-two cores of two slots is 107,919 LUTs when synthesised (92%) and asks for 192 block RAM tiles, so it does not fit. On thirty-two cores in the simulator a tick of Ants is 48,600 cycles and of the Minority Game 3,702.
+
+A core built to send and receive runs of a block is 430 LUTs more than one that is not: 4,082 against 3,652, the Minority Game's core synthesised out of context for the KV260 on 2026-12-18.
 
 ## How each was measured
 

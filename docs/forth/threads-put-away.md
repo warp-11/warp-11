@@ -1,6 +1,6 @@
 # Threads put away
 
-A core can hold many more threads than it has slots. A thread that is not running has its record and its stacks put away in memory that is not on the core's turn, and a controller beside the core brings it back into a free slot when it has a reason to run. Every core has the thread table and the controller; in a core with as many threads as slots they have nothing to do.
+A core can hold many more threads than it has slots. A thread that is not running has its record and its stacks put away in memory that is not on the core's turn, and a controller beside the core brings it back into a free slot when it has a reason to run. Every core has the thread table. The controller, the store and the saved records are built only in a core whose table holds more threads than it has slots: with a slot for every thread nothing is ever put away, and a core built so is smaller (2,665 LUTs against 3,526 with four slots, 2,364 against 3,034 with two; the Minority Game's core with an actor a core, synthesised out of context for the KV260 on 2026-12-19).
 
 Source: `hdl/Warp11.Forth/Layer.fs`: the `ThreadTable` record and what is built from it (`threads`), `StackLease`, and the block that begins "The controller beside the core". `LayerBench.fs` has the twin that follows a thread as it moves, and `LayerChecks.fs` the checks.
 
@@ -13,7 +13,7 @@ Source: `hdl/Warp11.Forth/Layer.fs`: the `ThreadTable` record and what is built 
 | `store` | Cells the core has for the stacks of threads that are put away. It holds one thread's two stacks at least. |
 | `stay` | Cycles a thread has its slot, at most, before it is marked as having had its stay. A thread so marked may be put away while it still has work, for one that waits. |
 
-`ForthBuild.allBlock slots` gives a table of as many threads as slots (the next power of two, two at least), a store of `max 128 (16 * slots)` cells and a `stay` of 1,024. With as many threads as slots nothing is ever put away.
+`ForthBuild.allBlock slots` gives a table of as many threads as slots (the next power of two, two at least), a store of `max 128 (16 * slots)` cells and a `stay` of 1,024. With as many threads as slots nothing is ever put away, and what this page describes is not built.
 
 ## A core, drawn
 

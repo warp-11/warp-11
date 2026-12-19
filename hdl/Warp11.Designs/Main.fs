@@ -120,6 +120,7 @@ let private diffDesignsAtDefault () =
       audioGainChannelInPlace.def
       multiplyWrapping.def
       messageGridToy.def
+      messageRingToy.def
       messageSumNode.def
       messageLeavesToy.def
       eachChannelUneven.def

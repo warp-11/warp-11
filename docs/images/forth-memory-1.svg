@@ -1,0 +1,291 @@
+<svg viewBox="0 0 930 1589" width="930" xmlns="http://www.w3.org/2000/svg">
+<style>
+  text { font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #1d2126; }
+  .mono { font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; }
+  .title { font-weight: 600; font-size: 13px; }
+  .small { font-size: 10.5px; fill: #5d6670; }
+  .group { font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; fill: #5d6670; }
+  .box { fill: #ffffff; stroke: #1d2126; stroke-width: 1.2; }
+  .box.soft { fill: #ecebe5; stroke: #8a8678; }
+  .box.lut { fill: #fbecd0; stroke: #9a5b00; }
+  .box.block { fill: #dde8fa; stroke: #1f55a5; }
+  .box.ultra { fill: #dcefdc; stroke: #2c6e2c; }
+  .part { fill: #ffffff; stroke-width: 1.4; }
+</style>
+<rect fill="#f7f6f2" height="100%" width="100%"/>
+<text class="title" text-anchor="start" x="16" y="24">Which part of a core reaches which memory, and when</text>
+<text class="small" text-anchor="start" x="16" y="42">An arrow runs from a part to a memory it reads or writes. The words on it say at what step.</text>
+<rect class="box lut" height="14" rx="3" width="20" x="500" y="14"/>
+<text class="small" text-anchor="start" x="526" y="25">LUT memory</text>
+<rect class="box block" height="14" rx="3" width="20" x="606" y="14"/>
+<text class="small" text-anchor="start" x="632" y="25">block RAM</text>
+<rect class="box ultra" height="14" rx="3" width="20" x="712" y="14"/>
+<text class="small" text-anchor="start" x="738" y="25">UltraRAM</text>
+<rect class="box soft" height="14" rx="3" width="20" x="818" y="14"/>
+<text class="small" text-anchor="start" x="844" y="25">registers</text>
+<text class="small" text-anchor="start" x="500" y="42">as the two models&#x27; builds place them (MinorityCores.buildOf, AntsCores.buildOf)</text>
+<rect class="part" height="44" rx="6" stroke="#1d2126" width="244" x="16" y="62"/>
+<text class="title" text-anchor="start" x="28" y="81">The turn</text>
+<text class="small" text-anchor="start" x="28" y="96">stage 1 takes a slot, 2 reads it, 3 runs it</text>
+<line stroke="#1d2126" stroke-width="1.6" x1="26" x2="26" y1="106" y2="1242"/>
+<rect class="part" height="44" rx="6" stroke="#0b6e69" width="116" x="444" y="62"/>
+<text class="title" text-anchor="start" x="451" y="81" fill="#0b6e69">Sender</text>
+<text class="small" text-anchor="start" x="451" y="96">a message leaving</text>
+<line stroke="#0b6e69" stroke-width="1.6" x1="554" x2="554" y1="106" y2="761"/>
+<rect class="part" height="44" rx="6" stroke="#a3246b" width="116" x="564" y="62"/>
+<text class="title" text-anchor="start" x="571" y="81" fill="#a3246b">Landing</text>
+<text class="small" text-anchor="start" x="571" y="96">a message arriving</text>
+<line stroke="#a3246b" stroke-width="1.6" x1="674" x2="674" y1="106" y2="970"/>
+<rect class="part" height="44" rx="6" stroke="#5b3fa8" width="116" x="684" y="62"/>
+<text class="title" text-anchor="start" x="691" y="81" fill="#5b3fa8">Mailbox machine</text>
+<text class="small" text-anchor="start" x="691" y="96">filing and receive</text>
+<line stroke="#5b3fa8" stroke-width="1.6" x1="794" x2="794" y1="106" y2="1319"/>
+<rect class="part" height="44" rx="6" stroke="#b0481e" width="116" x="804" y="62"/>
+<text class="title" text-anchor="start" x="811" y="81" fill="#b0481e">Controller</text>
+<text class="small" text-anchor="start" x="811" y="96">threads put away</text>
+<line stroke="#b0481e" stroke-width="1.6" x1="914" x2="914" y1="106" y2="1446"/>
+<text class="group" text-anchor="start" x="268" y="149">THE PROGRAM</text>
+<rect class="box block" height="50" rx="6" width="166" x="268" y="156"/>
+<text class="mono" text-anchor="start" x="278" y="177">code</text>
+<text class="small" text-anchor="start" x="278" y="194">the instructions</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="172" y2="172"/>
+<path d="M268,172 L261,168.5 L261,175.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="172" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="168">stage 2: the instruction is read</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="194" y2="194"/>
+<path d="M268,194 L261,190.5 L261,197.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="194" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="190">debug port: a word is laid (write)</text>
+<text class="group" text-anchor="start" x="268" y="231">SLOTS: THE THREADS IN THE CORE</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="238"/>
+<text class="mono" text-anchor="start" x="278" y="254">ring</text>
+<text class="mono" text-anchor="start" x="278" y="268">free_ring</text>
+<text class="small" text-anchor="start" x="278" y="282">slots ready to run; slots free</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="254" y2="254"/>
+<path d="M268,254 L261,250.5 L261,257.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="254" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="250">stage 1: the next slot is taken</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="276" y2="276"/>
+<path d="M268,276 L261,272.5 L261,279.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="276" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="272">stage 3: a thread that gives way goes back</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="282" y2="282"/>
+<path d="M434,282 L441,278.5 L441,285.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="282" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="279" fill="#b0481e">back: takes a slot</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="296"/>
+<text class="mono" text-anchor="start" x="278" y="317">records</text>
+<text class="small" text-anchor="start" x="278" y="334">a thread: pc, top, pointers</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="312" y2="312"/>
+<path d="M268,312 L261,308.5 L261,315.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="312" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="308">stage 2: read</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="334" y2="334"/>
+<path d="M268,334 L261,330.5 L261,337.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="334" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="330">stage 3: written as the thread leaves</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="340" y2="340"/>
+<path d="M434,340 L441,336.5 L441,343.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="340" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="337" fill="#b0481e">moving: read, write</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="354"/>
+<text class="mono" text-anchor="start" x="278" y="375">data_buffer_k</text>
+<text class="small" text-anchor="start" x="278" y="392">a slot&#x27;s data stack</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="382" y2="382"/>
+<path d="M268,382 L261,378.5 L261,385.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="382" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="378">stage 3: read and write</text>
+<line stroke="#0b6e69" stroke-width="1.3" x1="554" x2="441" y1="365" y2="365"/>
+<path d="M434,365 L441,361.5 L441,368.5 Z" fill="#0b6e69"/>
+<circle cx="554" cy="365" fill="#0b6e69" r="2.4"/>
+<text class="" text-anchor="start" x="441" y="362" fill="#0b6e69">a cell a beat: read</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="387" y2="387"/>
+<path d="M434,387 L441,383.5 L441,390.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="387" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="384" fill="#5b3fa8">each cell: write</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="398" y2="398"/>
+<path d="M434,398 L441,394.5 L441,401.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="398" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="395" fill="#b0481e">moving: read, write</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="412"/>
+<text class="mono" text-anchor="start" x="278" y="433">return_buffer_k</text>
+<text class="small" text-anchor="start" x="278" y="450">a slot&#x27;s return stack</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="440" y2="440"/>
+<path d="M268,440 L261,436.5 L261,443.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="440" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="436">stage 3: read and write</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="456" y2="456"/>
+<path d="M434,456 L441,452.5 L441,459.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="456" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="453" fill="#b0481e">moving: read, write</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="470"/>
+<text class="mono" text-anchor="start" x="278" y="491">answers</text>
+<text class="small" text-anchor="start" x="278" y="508">what wakes a parked thread</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="498" y2="498"/>
+<path d="M268,498 L261,494.5 L261,501.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="498" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="494">stage 3 of a woken thread: read</text>
+<line stroke="#0b6e69" stroke-width="1.3" x1="554" x2="441" y1="481" y2="481"/>
+<path d="M434,481 L441,477.5 L441,484.5 Z" fill="#0b6e69"/>
+<circle cx="554" cy="481" fill="#0b6e69" r="2.4"/>
+<text class="" text-anchor="start" x="441" y="478" fill="#0b6e69">at the wake: write</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="503" y2="503"/>
+<path d="M434,503 L441,499.5 L441,506.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="503" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="500" fill="#5b3fa8">at the wake: write</text>
+<text class="group" text-anchor="start" x="268" y="545">BLOCKS</text>
+<rect class="box ultra" height="50" rx="6" width="166" x="268" y="552"/>
+<text class="mono" text-anchor="start" x="278" y="573">own_cells</text>
+<text class="small" text-anchor="start" x="278" y="590">every allocator&#x27;s blocks</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="568" y2="568"/>
+<path d="M268,568 L261,564.5 L261,571.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="568" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="564">stage 3: own@ and field@ read</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="590" y2="590"/>
+<path d="M268,590 L261,586.5 L261,593.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="590" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="586">stage 3: own! and field! write</text>
+<line stroke="#0b6e69" stroke-width="1.3" x1="554" x2="441" y1="563" y2="563"/>
+<path d="M434,563 L441,559.5 L441,566.5 Z" fill="#0b6e69"/>
+<circle cx="554" cy="563" fill="#0b6e69" r="2.4"/>
+<text class="" text-anchor="start" x="441" y="560" fill="#0b6e69">send-run: read</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="585" y2="585"/>
+<path d="M434,585 L441,581.5 L441,588.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="585" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="582" fill="#5b3fa8">receive-run: write</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="610"/>
+<text class="mono" text-anchor="start" x="278" y="631">block_free_k</text>
+<text class="small" text-anchor="start" x="278" y="648">blocks given back</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="638" y2="638"/>
+<path d="M268,638 L261,634.5 L261,641.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="638" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="634">stage 3: allocate takes, free gives back</text>
+<text class="group" text-anchor="start" x="268" y="685">SENDING</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="692"/>
+<text class="mono" text-anchor="start" x="278" y="713">send_ring</text>
+<text class="small" text-anchor="start" x="278" y="730">threads parked in a send</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="720" y2="720"/>
+<path d="M268,720 L261,716.5 L261,723.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="720" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="716">stage 3: a send parks (write)</text>
+<line stroke="#0b6e69" stroke-width="1.3" x1="554" x2="441" y1="703" y2="703"/>
+<path d="M434,703 L441,699.5 L441,706.5 Z" fill="#0b6e69"/>
+<circle cx="554" cy="703" fill="#0b6e69" r="2.4"/>
+<text class="" text-anchor="start" x="441" y="700" fill="#0b6e69">next message: read</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="750"/>
+<text class="mono" text-anchor="start" x="278" y="771">send_queue</text>
+<text class="small" text-anchor="start" x="278" y="788">beats waiting to leave</text>
+<line stroke="#0b6e69" stroke-width="1.3" x1="554" x2="441" y1="761" y2="761"/>
+<path d="M434,761 L441,757.5 L441,764.5 Z" fill="#0b6e69"/>
+<circle cx="554" cy="761" fill="#0b6e69" r="2.4"/>
+<text class="" text-anchor="start" x="441" y="758" fill="#0b6e69">each beat: write</text>
+<text class="group" text-anchor="start" x="268" y="825">RECEIVING</text>
+<rect class="box block" height="50" rx="6" width="166" x="268" y="832"/>
+<text class="mono" text-anchor="start" x="278" y="848">mailbox</text>
+<text class="mono" text-anchor="start" x="278" y="862">mail_links</text>
+<text class="small" text-anchor="start" x="278" y="876">the pool: cells and their chain</text>
+<line stroke="#a3246b" stroke-width="1.3" x1="674" x2="441" y1="854" y2="854"/>
+<path d="M434,854 L441,850.5 L441,857.5 Z" fill="#a3246b"/>
+<circle cx="674" cy="854" fill="#a3246b" r="2.4"/>
+<text class="" text-anchor="start" x="561" y="851" fill="#a3246b">each beat: write</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="865" y2="865"/>
+<path d="M434,865 L441,861.5 L441,868.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="865" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="862" fill="#5b3fa8">the walk: read</text>
+<rect class="box block" height="50" rx="6" width="166" x="268" y="890"/>
+<text class="mono" text-anchor="start" x="278" y="911">mail_free</text>
+<text class="small" text-anchor="start" x="278" y="928">pool cells given back</text>
+<line stroke="#a3246b" stroke-width="1.3" x1="674" x2="441" y1="912" y2="912"/>
+<path d="M434,912 L441,908.5 L441,915.5 Z" fill="#a3246b"/>
+<circle cx="674" cy="912" fill="#a3246b" r="2.4"/>
+<text class="" text-anchor="start" x="561" y="909" fill="#a3246b">each beat: takes</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="923" y2="923"/>
+<path d="M434,923 L441,919.5 L441,926.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="923" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="920" fill="#5b3fa8">the walk: gives</text>
+<rect class="box soft" height="50" rx="6" width="166" x="268" y="948"/>
+<text class="mono" text-anchor="start" x="278" y="969">unfiled</text>
+<text class="small" text-anchor="start" x="278" y="986">messages landed, not filed</text>
+<line stroke="#a3246b" stroke-width="1.3" x1="674" x2="441" y1="970" y2="970"/>
+<path d="M434,970 L441,966.5 L441,973.5 Z" fill="#a3246b"/>
+<circle cx="674" cy="970" fill="#a3246b" r="2.4"/>
+<text class="" text-anchor="start" x="561" y="967" fill="#a3246b">last beat: push</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="981" y2="981"/>
+<path d="M434,981 L441,977.5 L441,984.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="981" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="978" fill="#5b3fa8">filing: pop</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="1006"/>
+<text class="mono" text-anchor="start" x="278" y="1027">mail_pointers</text>
+<text class="small" text-anchor="start" x="278" y="1044">each thread&#x27;s mailbox</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="1039" y2="1039"/>
+<path d="M434,1039 L441,1035.5 L441,1042.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="1039" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="1036" fill="#5b3fa8">each event: updates</text>
+<text class="group" text-anchor="start" x="268" y="1081">THE THREAD TABLE</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="1088"/>
+<text class="mono" text-anchor="start" x="278" y="1104">generations</text>
+<text class="mono" text-anchor="start" x="278" y="1118">thread_place</text>
+<text class="small" text-anchor="start" x="278" y="1132">is the thread there, and where</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="1116" y2="1116"/>
+<path d="M268,1116 L261,1112.5 L261,1119.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="1116" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="1112">stage 3: a thread made or ended (write)</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="1121" y2="1121"/>
+<path d="M434,1121 L441,1117.5 L441,1124.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="1121" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="1118" fill="#5b3fa8">filing: read</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="1132" y2="1132"/>
+<path d="M434,1132 L441,1128.5 L441,1135.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="1132" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="1129" fill="#b0481e">moved: write</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="1146"/>
+<text class="mono" text-anchor="start" x="278" y="1167">number_ring</text>
+<text class="small" text-anchor="start" x="278" y="1184">thread numbers given back</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="1174" y2="1174"/>
+<path d="M268,1174 L261,1170.5 L261,1177.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="1174" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="1170">made: takes a number; ended: gives it back</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="1204"/>
+<text class="mono" text-anchor="start" x="278" y="1225">thread_block</text>
+<text class="small" text-anchor="start" x="278" y="1242">an away thread&#x27;s blocks</text>
+<line stroke="#1d2126" stroke-width="1.3" x1="26" x2="261" y1="1232" y2="1232"/>
+<path d="M268,1232 L261,1228.5 L261,1235.5 Z" fill="#1d2126"/>
+<circle cx="26" cy="1232" fill="#1d2126" r="2.4"/>
+<text class="" text-anchor="start" x="35" y="1228">stage 3: own-block, use (write)</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="1248" y2="1248"/>
+<path d="M434,1248 L441,1244.5 L441,1251.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="1248" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="1245" fill="#b0481e">bringing back: read</text>
+<text class="group" text-anchor="start" x="268" y="1279">THREADS PUT AWAY</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="1286"/>
+<text class="mono" text-anchor="start" x="278" y="1307">ready_ring</text>
+<text class="small" text-anchor="start" x="278" y="1324">away, with a reason to run</text>
+<line stroke="#5b3fa8" stroke-width="1.3" x1="794" x2="441" y1="1319" y2="1319"/>
+<path d="M434,1319 L441,1315.5 L441,1322.5 Z" fill="#5b3fa8"/>
+<circle cx="794" cy="1319" fill="#5b3fa8" r="2.4"/>
+<text class="" text-anchor="start" x="681" y="1316" fill="#5b3fa8">mail for it: push</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="1330" y2="1330"/>
+<path d="M434,1330 L441,1326.5 L441,1333.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="1330" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="1327" fill="#b0481e">next to bring: pop</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="1344"/>
+<text class="mono" text-anchor="start" x="278" y="1365">thread_saved</text>
+<text class="small" text-anchor="start" x="278" y="1382">an away thread&#x27;s record</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="1388" y2="1388"/>
+<path d="M434,1388 L441,1384.5 L441,1391.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="1388" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="1385" fill="#b0481e">moving: write, read</text>
+<rect class="box lut" height="50" rx="6" width="166" x="268" y="1402"/>
+<text class="mono" text-anchor="start" x="278" y="1423">stack_store</text>
+<text class="small" text-anchor="start" x="278" y="1440">an away thread&#x27;s stacks</text>
+<line stroke="#b0481e" stroke-width="1.3" x1="914" x2="441" y1="1446" y2="1446"/>
+<path d="M434,1446 L441,1442.5 L441,1449.5 Z" fill="#b0481e"/>
+<circle cx="914" cy="1446" fill="#b0481e" r="2.4"/>
+<text class="" text-anchor="start" x="801" y="1443" fill="#b0481e">moving: a cell a cycle</text>
+<text class="small" text-anchor="start" x="16" y="1486">Making a thread and a command of the debug port each take a turn, and reach the memories through the turn&#x27;s own ports.</text>
+<text class="small" text-anchor="start" x="16" y="1503">The controller and its three memories are built only in a core that holds more threads than it has slots.</text>
+<text class="small" text-anchor="start" x="16" y="1520">A slot&#x27;s two stacks are memories of their own (k counts slots), so the turn, the sender, the mailbox machine and the</text>
+<text class="small" text-anchor="start" x="16" y="1537">controller can each be at a different slot&#x27;s stack in the same cycle. A port&#x27;s answer is written to answers as the sender&#x27;s is.</text>
+<text class="small" text-anchor="start" x="16" y="1554">own_cells has one port to read and one to write: the sender and the mailbox machine have them in cycles the turn does not,</text>
+<text class="small" text-anchor="start" x="16" y="1571">and a read of an own cell is asked for a cycle ahead, while the instruction before it runs.</text>
+</svg>
