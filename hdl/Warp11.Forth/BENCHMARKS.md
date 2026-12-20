@@ -19,6 +19,324 @@ Synthesis shares logic between parts, so the split is a guide; the totals
 are the measurement. LUTs in the split are counted before two small ones
 are packed into one, which is why they add up to more than the total.
 
+## Against two RISC-V soft cores, one thread (2026-12-19)
+
+The question was what one Forth thread does beside a RISC-V soft core on
+the same work. Four of the benchmarks were written in C, as a C programmer
+would write them, and run on two cores in Verilator:
+
+```sh
+reference/riscv/run.sh <build directory>     # the cycles, about seven minutes with the next sections'
+reference/riscv/area.sh <build directory>    # the cores' area and clock, about three more
+```
+
+- **Hazard3** (v1.1.1, the RP2350's core): three stages, the two-port
+  form, the one-entry branch predictor on, no CSRs.
+- **PicoRV32** (`ef203c2`): not pipelined; no counters and no traps for
+  misaligned or illegal instructions.
+- Each is built twice: RV32I, and RV32IM with a single-cycle multiplier
+  (PicoRV32's with its divider and barrel shifter too).
+- The compiler is gcc 13.4 at `-O2`, the one inside Vivado 2025.2.
+- A core's memory answers as a block RAM does, the cycle after it is
+  asked, and the count is cycles from reset to the program's answer.
+  Every answer is the F# model's.
+- The Forth column is one thread on one core, the board's counts of
+  2026-12-09 with the resident thread, 32-bit cells. It was not run again
+  for this.
+
+| program | Warp 11 Forth, one thread | Hazard3 | PicoRV32 |
+|---|---:|---:|---:|
+| Recursive `fib 34`, as the compiler gives it | 166,094,370 | 176,646,724 | 831,775,271 |
+| Recursive `fib 34`, every call made | the same | 313,733,808 | 1,374,892,264 |
+| BYTE sieve, 8,190 flags, ten passes | 4,941,555 | 1,408,968 | 6,509,586 |
+| Mandelbrot 32x24, 32 iterations | 634,998 | 462,066 | 1,894,475 |
+| The same with no multiplier in the core | | 16,436,041 | 81,766,064 |
+| Minority Game, 101 traders, 100 rounds, as one loop: cycles a trader a round | 340 a thread a trader, 167 an actor a core | 123 | 525 |
+| The same with no multiplier in the core | | 172 | 775 |
+
+Instructions are counted on PicoRV32 by the condition its own counter
+uses; Hazard3 runs the same program, so the same ones.
+
+| program | instructions | cycles an instruction, Hazard3 | PicoRV32 |
+|---|---:|---:|---:|
+| `fib 34`, as the compiler gives it | 164,871,395 | 1.07 | 5.04 |
+| `fib 34`, every call made | 267,596,479 | 1.17 | 5.14 |
+| BYTE sieve | 1,256,813 | 1.12 | 5.18 |
+| Mandelbrot, RV32IM | 395,813 | 1.17 | 4.79 |
+| Minority Game, RV32IM | 1,019,302 | 1.22 | 5.21 |
+
+Each core alone, placed and routed out of context for the KV260's part at
+a 3.0 ns target, no memory counted:
+
+| core | LUTs | flip-flops | DSPs | clock reached |
+|---|---:|---:|---:|---:|
+| Hazard3, RV32I | 1,151 | 419 | 0 | 246.4 MHz |
+| Hazard3, RV32IM | 1,517 | 576 | 8 | 144.8 MHz |
+| PicoRV32, RV32I | 780 | 442 | 0 | 395.7 MHz |
+| PicoRV32, RV32IM | 1,360 | 823 | 4 | 345.9 MHz |
+
+What the rows say:
+
+- **Calls are where Forth is level or ahead.** A call of `fib` is 9
+  instructions in Forth and 14.5 for RISC-V when every call is made, and
+  Hazard3 takes 1.9 times the cycles. Left to itself gcc unrolls the
+  recursion (1,300 bytes of code where 124 would do), and then Hazard3 is
+  6% behind one Forth thread.
+- **Loops over memory are where it is behind.** The sieve takes Forth 3.5
+  times Hazard3's cycles: every flag read or written leaves the core and
+  comes back, where a load or a store is one cycle of the pipeline.
+- **Arithmetic is behind by less.** Mandelbrot takes Forth 1.37 times
+  Hazard3's cycles. For each iteration the picture counts (8,823 of
+  them) Forth takes 72 cycles and Hazard3 52, in 45 instructions: the
+  fixed-point multiply that is one Forth instruction and a hardware unit
+  is a `mul`, a `mulh`, shifts and two comparisons in C.
+- **The trader's turn follows the same line.** As a loop over records the
+  C game is 123 cycles a trader a round on Hazard3; the Forth actor that
+  loops over its traders' records is 167, and a thread a trader is 340.
+- **PicoRV32 is behind Forth on everything**, by 1.3 times on the sieve
+  and 5 to 8 times on `fib`: about five cycles an instruction on this
+  memory. It is the smallest of the four builds and has the fastest clock.
+- **Without a multiplier both RISC-V cores fall far behind** on
+  Mandelbrot: 26 times Forth's cycles on Hazard3, the multiply being a
+  library call.
+
+Reading it fairly:
+
+- The counts are cycles. The Forth cores have only run at 100 MHz, in
+  whole designs that reached between 102 and 134; the RISC-V clocks above
+  are of a core alone and no design was built around one. Hazard3 with
+  its multiplier is the slowest of them at 144.8 MHz.
+- The areas are not like for like. A RISC-V core above has no memory, no
+  threads and no messages; the Forth core that holds two threads and
+  sends and receives messages is 2,364 LUTs synthesised
+  (`notes/FORTH_NEXT.md`, 2026-12-19). A RISC-V core does threads and
+  messages in software, which is the next section.
+- Forth's multiplies are units beside the core: the saturating fixed-point
+  one for Mandelbrot, `scramble` and `scale` for the trader. RISC-V's are
+  its own instructions.
+- The trader's Forth figures are from `docs/forth/agent-models.md`,
+  counted in the simulator on 2026-12-17 on sixteen cores with 501
+  traders: the trader's own part with a thread a trader (340, of which
+  about 11 are waiting for the round), and its turn and its share of the
+  loop with an actor a core (167). The C game is one loop on one core with
+  no message in it, so the actor a core is the nearer of the two.
+- The sieve's flags are a memory a bit wide beside the Forth core, and
+  bytes in the RISC-V program's own memory.
+- Hazard3 can hand a product on a cycle sooner (`MUL_FASTER`). Tried
+  once, not in the script: Mandelbrot the same 462,066 cycles, the
+  Minority Game under 1% fewer, at 1,525 LUTs and 137.0 MHz.
+
+## Threads and messages in software on the same cores (2026-12-19)
+
+The same two cores with the threads and the messages done in software,
+which is what a RISC-V core has in place of the layer round a Forth core.
+Two ways, both in `reference/riscv/` and both run by `run.sh`:
+
+- **A stack a thread** (`threads.h`, `switch.S`): the shape of the Forth
+  programs, a thread a loop round a `receive` that waits. A thread keeps
+  the core until it waits; a switch saves and brings back the thirteen
+  registers a call keeps; a message is two cells from a pool the threads
+  share; threads that can run take the core in the order they became able
+  to.
+- **A function an actor** (`actors.h`): an actor is a record and a
+  function called for each message to it, which returns before the next
+  message is taken from the one queue. No actor has a stack, so nothing is
+  switched, and what an actor must remember between messages is in its
+  record.
+
+The ring is made the way the Forth `ring` makes it and the game is the
+Forth program's: an observer and a thread or an actor a trader, the same
+messages in the same order. Every answer is the F# model's.
+
+A hop of the ring, in cycles, from the difference between 1,000 hops and
+101,000 (RV32I; the ring multiplies nothing):
+
+| | Warp 11 Forth | Hazard3, a stack a thread | Hazard3, a function an actor | PicoRV32, a stack a thread | PicoRV32, a function an actor |
+|---|---:|---:|---:|---:|---:|
+| 16 threads | 23.0 | 124 | 38 | 714 | 196 |
+| 503 threads | 27.0 | 124 | 40 | 714 | 204 |
+| Instructions a hop | 15 | 114 | 34 to 36 | 114 | 34 to 36 |
+| 16 threads and 1,000 hops, making the ring counted | 23,736 | 127,392 | 38,146 | 733,320 | 196,753 |
+
+The Minority Game, 101 traders and 100 rounds, cycles for the whole game
+(RV32IM):
+
+| how the game is written | Warp 11 Forth, one core | Hazard3 | PicoRV32 |
+|---|---:|---:|---:|
+| A thread a trader, told and answering by message | 3,683,595 | 3,595,222 | 18,359,866 |
+| A function an actor, the same messages | | 2,601,480 | 11,874,711 |
+| One loop over the traders' records, no message | | 1,242,843 | 5,305,922 |
+| The first row as cycles a trader a round | 365 | 356 | 1,818 |
+
+Memory the C programs take, code and tables and everything they keep:
+the game with a thread a trader 94.7 KB (32 KB of it the strategies' tables
+at a byte an entry, 52 KB the stacks at 512 bytes a thread), as functions
+41.2 KB, as one loop 36.5 KB; a ring of 503 threads 139.9 KB at 256 bytes
+a stack, and 4.5 KB as functions.
+
+What the rows say:
+
+- **A hop between threads costs Hazard3 5.4 times Forth's cycles.** It is
+  114 instructions, 30 of them the switch putting registers away and
+  bringing them back, where the Forth thread runs 15 and its layer does
+  the rest beside it.
+- **Without stacks it is 1.65 times**: 38 cycles a hop against 23.
+- **The game with a thread a trader takes Hazard3 and one Forth core the
+  same cycles to within 3%**: 3,595,222 against 3,683,595. What Forth
+  gains on the threads and the messages it gives back on the turn, which
+  is 340 cycles of its core against 123 of Hazard3's.
+- **Written as functions, the game on Hazard3 is 1.4 times as fast as on
+  the Forth core.**
+- **Messages are most of the game either way.** On Hazard3 the game by
+  messages is 2.1 times the plain loop's cycles as functions and 2.9 times
+  with a stack a thread.
+- **PicoRV32 takes 5.0 times the Forth core's cycles** with a thread a
+  trader and 3.2 times as functions.
+
+Reading it fairly:
+
+- The Forth game is `-- minority-sim` on the source as it stands, run for
+  this on 2026-12-19: the one-core board design in the simulator, four
+  slots, 101 traders put away and brought back, the random draw's two
+  units in hardware; 36,514 cycles a round, every round and score the F#
+  game's. The board's runs of 2026-12-14, when a trader's own cells were
+  the bottom of its stack, were 3,585,724 to 3,587,509; that design was
+  5,390 LUTs, 16.5 block RAM tiles and 10 DSPs. Today's source has not
+  been built for one core.
+- The Forth ring figures are the board's of 2026-12-09: sixteen rings of
+  16 threads, a ring a core, for 23.0; one ring of 503 threads over
+  sixteen cores for 27.0, a hop between cores costing about what a hop
+  inside one does. A RISC-V ring here is on one core.
+- The software threads do less than the Forth layer's. Nothing takes the
+  core from a thread that does not wait, an ended thread's stack is not
+  given back, no stack's depth is checked, and a message is always two
+  cells. Each stack was sized by hand and checked by doubling it: the same
+  cycles and answers.
+- The thread code is plain C and was not tuned. A core with sixteen
+  registers (RV32E) would have fewer to put away at a switch; not tried.
+- This is one core. Several, with a network between them, are two
+  sections on.
+
+### LUTs, every core through the one flow (2026-12-19)
+
+Each core alone through `reference/riscv/area.tcl`: placed and routed out
+of context for the KV260's part at a 3.0 ns target. The Forth cores are
+the module the build directory has (`-- minority-board`, and
+`-- minority-cores-board <dir> 16 501 group ring slots2`), with their
+memories in them; the RISC-V cores have none.
+
+| core | LUTs | flip-flops | block RAM tiles | DSPs | clock reached |
+|---|---:|---:|---:|---:|---:|
+| Forth, the one-core game's: 4 slots, a table of 128 threads, threads put away | 3,398 | 1,920 | 18 | 0 | 170.8 MHz |
+| Forth, an actor a core's: 2 slots, nothing put away, the debug port | 2,592 | 1,686 | 2.5 and 1 UltraRAM | 0 | 151.6 MHz |
+| Hazard3, RV32IM | 1,517 | 576 | 0 | 8 | 144.8 MHz |
+| Hazard3, RV32I | 1,151 | 419 | 0 | 0 | 246.4 MHz |
+| PicoRV32, RV32IM | 1,360 | 823 | 0 | 4 | 345.9 MHz |
+| PicoRV32, RV32I | 780 | 442 | 0 | 0 | 395.7 MHz |
+
+- **For the game with a thread a trader, at the same cycles, Hazard3 is
+  45% of the Forth core's LUTs**: 1,517 against 3,398. Its program wants
+  94.7 KB of memory, 21 block RAM tiles' worth, against the 18 in the
+  Forth core; the Forth game's two units for the random draw are 10 DSPs
+  outside the core, where Hazard3's multiplier is its own 8.
+- **For a hop between threads the Forth core is ahead for its LUTs**: 5.4
+  times fewer cycles for 2.2 times the LUTs. Against actors written as
+  functions it is behind: 1.65 times fewer cycles for those 2.2 times.
+- **The lean Forth core is 1.7 times Hazard3's LUTs** (2,592 against
+  1,517) and its trader as an actor a core is 167 cycles against 123 for
+  the C loop. It was 2,364 LUTs synthesised; placed and routed it is 2,592.
+- Not in any row: a way onto a network of cores for a RISC-V core, which
+  is 184 LUTs a core in the next section. The Forth cores' message ports
+  are in theirs.
+
+## Sixteen and thirty-two Hazard3 cores on the ring (2026-12-20)
+
+The same game on several RISC-V cores that send each other messages. Each
+core has a port on its bus (three registers and a queue of 16 cells,
+written in the DSL in `reference/riscv/network.fsx`) and the ports are
+nodes of the library's `messageRing`, with a queue of 16 at each node for
+what it is to take. A message is as the Forth cores have it, where it goes
+and then its cells, and goes onto the ring whole. A core has 16 KB of
+block RAM (`core_memory.v`) and a program of its own with its share of
+the market in it, about 13.5 KB on sixteen cores. The program
+(`minority-cores.c`) is the Forth game's form with an actor a core: a
+core's traders are its own loop over their records, core 0 is the observer
+as well, and each round is one message to every other core and one count
+back. 501 traders, 31 or 32 a core on sixteen.
+
+In Verilator `run.sh` runs it for 20 rounds and for 120 and takes the
+difference (4,496 cycles a round on sixteen cores, 3,086 on thirty-two);
+both answers are the F# game's.
+
+| | cycles a round | LUTs | DSPs |
+|---|---:|---:|---:|
+| 16 Forth cores, an actor a core, the ring (board, 2026-12-19) | 5,924 | 48,416 | 0 |
+| 16 Hazard3 cores, RV32IM (board, 2026-12-20) | 4,492 | 27,948 | 128 |
+| 32 Forth cores of 2 slots (board, 2026-12-19) | 3,458 | 86,822 | 0 |
+| 32 Hazard3 cores, RV32IM (simulator; not built) | 3,086 | 54,397, the cores and the network added up | 256 |
+
+**Built for the KV260** (`hardware/build/riscv-minority-cores-16`, from
+`reference/riscv/board.sh`): the sixteen cores, the network, and the
+host's registers for the rounds to play, start, the cycles the game took
+and its answer. Placed and routed at 100 MHz asked: **113.6 MHz reached**
+(WNS +1.201 ns), 27,948 LUTs (23.9%), 13,758 flip-flops, 64 block RAM
+tiles (four a core), 128 DSPs. What Vivado built was run whole in
+Verilator first, through its registers
+as the host reaches them: 20 rounds, then 120 without loading it again,
+95,871 and 545,511 cycles by the design's own count, both answers right.
+**On the KV260, 2026-12-20** (`reference/riscv/board_run.sh <address>
+<board directory> 20 1000 100000`, one load of the app, the games one
+after another): every count the simulator's to the cycle, every answer the
+F# game's, nothing undelivered.
+
+| rounds | cycles on the board | the simulator's | time at 100 MHz |
+|---:|---:|---:|---:|
+| 20 | 95,871 | 95,871 | 0.96 ms |
+| 1,000 | 4,486,457 | 4,486,457 | 44.9 ms |
+| 100,000 | 449,244,673 | 449,244,673 | 4.49 s |
+
+That is 22,260 rounds a second, against 16,880 for the sixteen Forth
+cores, 9,200 for the game in plain F# on one thread of the desktop and
+1,116 for NetLogo. The simulator's 10,000 rounds are 44,917,757 cycles;
+the board was not asked for that length.
+
+The DSL cannot hold Verilog it did not write. `board.fsx` is a design
+with a module that only stands where the cores go, and `board.sh` takes
+that module out of the emitted Verilog and puts `hazard3_cores.v` in. So
+the Warp 11 simulator cannot run this design, and nothing in the library
+knows of it.
+
+What joins the cores, placed and routed out of context (`area.sh`): 2,939
+LUTs and 1,393 flip-flops for sixteen, 5,853 and 2,785 for thirty-two,
+about 184 LUTs a core for its port and its node of the ring.
+
+What the rows say:
+
+- **Sixteen Hazard3 cores take 76% of the sixteen Forth cores' cycles**,
+  in a design of 58% of the LUTs.
+- **At thirty-two they take 89% of the cycles.** Core 0 tells the other 31
+  one after another before it starts on its own traders and gathers from
+  them one after another when it is done: 1,118 of its round's 3,086
+  cycles are not its 16 traders' turns. The Forth game tells its cores
+  down a tree.
+- **The messages are about 560 cycles of a sixteen-core round**: 30 sent
+  and 30 taken beside 32 turns of 123 cycles on the busiest core.
+
+Reading it fairly:
+
+- The Forth designs have a debug port a core and a second network for
+  them, and the window's bridge; the RISC-V design has seven registers.
+  A lean Forth core alone is 2,592 LUTs through `area.tcl`, Hazard3 with
+  its multiplier 1,517.
+- The Forth cores' program is loaded by the host. A RISC-V core's is in
+  its memory's first contents, so another program or another market is
+  another build.
+- The port is polled: a core that is waiting reads the status register in
+  a loop, and a core in its traders' turns takes nothing until it is done.
+  That suits this game and would not suit a core with threads to run.
+- The game with a thread a trader was not spread over cores. On one core
+  it took the Forth core's cycles to within 3%.
+
 ## The Minority Game on the KV260, sixteen cores (2026-12-15, 2026-12-16)
 
 `-- minority-cores-board <dir> 16 <traders> [unit]`, run with
