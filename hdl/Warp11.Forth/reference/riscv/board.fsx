@@ -5,6 +5,10 @@
 // only its ports here, and board.sh puts hazard3_cores in its place in the
 // build directory this writes. Build Warp11 first.
 //   dotnet fsi board.fsx <cores> <build directory>
+//
+// The design takes its name and what goes where the cores go, so that
+// board_ported.fsx gives it cores the DSL did write, and is then the whole
+// design, an app of its own on the board.
 #r "../../bin/Debug/net10.0/Warp11.dll"
 #load "network.fsx"
 open Warp11
@@ -57,9 +61,9 @@ type HostIo =
 /// Cycles the cores are held in reset after `start`.
 let holdCycles = 7UL
 
-let design (cores: int) : BoardTop.Design =
+let design (name: string) (cores: int) (place: unit -> ClusterIo) : BoardTop.Design =
     BoardTop.design
-        "RiscvMinority"
+        name
         (fun n ->
             { rounds = n.valueIn ("rounds", unsignedInt cellWidth)
               start = n.pulseIn "start"
@@ -70,7 +74,7 @@ let design (cores: int) : BoardTop.Design =
               undelivered = n.valueOut ("undelivered", unsignedInt 1) })
         (fun (io: HostIo) ->
             let between = network cores |> instanceNamed "between"
-            let cluster = standIn cores |> instanceNamed "cluster"
+            let cluster = place ()
             cluster.select ==> between.selects
             cluster.write ==> between.writes
             cluster.read ==> between.reads
@@ -110,11 +114,19 @@ let design (cores: int) : BoardTop.Design =
             io.finished finished
             io.undelivered between.undelivered)
 
-let cores = int fsi.CommandLineArgs[1]
-let top = BoardTop.boardTop kv260 viaRegisters (design cores)
-let out = Build.write fsi.CommandLineArgs[2] top
+/// The build directory for a design, and what board.sh reads of it: where
+/// each register is, and the top's name.
+let write (directory: string) (design: BoardTop.Design) =
+    let top = BoardTop.boardTop kv260 viaRegisters design
+    Build.write directory top |> ignore
 
-for name, entry in top.registers do
-    printfn $"register {name} %d{entry.offset}"
+    for name, entry in top.registers do
+        printfn $"register {name} %d{entry.offset}"
 
-printfn $"top {top.name}"
+    printfn $"top {top.name}"
+
+// Run as the script it writes the design with the stand-in; loaded by
+// another it only defines it.
+if System.IO.Path.GetFileName fsi.CommandLineArgs[0] = "board.fsx" then
+    let cores = int fsi.CommandLineArgs[1]
+    write fsi.CommandLineArgs[2] (design "RiscvMinority" cores (fun () -> standIn cores |> instanceNamed "cluster"))

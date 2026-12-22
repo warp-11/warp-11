@@ -89,9 +89,16 @@ one() {
             fi
             ;;
         proof | induction)
+            # A proof that has not finished in half an hour is not going to:
+            # it wants signals paired on the way (Checks.fs, `renamed`).
             result=equal
-            (cd "$dir" && yosys -q -l equiv.log equiv.ys > /dev/null 2>&1) || true
-            grep -qs 'Equivalence successfully proven' "$dir/equiv.log" || result="NOT PROVEN: $dir/equiv.log"
+            status=0
+            (cd "$dir" && timeout 1800 yosys -q -l equiv.log equiv.ys > /dev/null 2>&1) || status=$?
+            if [ "$status" -eq 124 ]; then
+                result="NOT FINISHED in half an hour: $dir/equiv.log"
+            elif ! grep -qs 'Equivalence successfully proven' "$dir/equiv.log"; then
+                result="NOT PROVEN: $dir/equiv.log"
+            fi
             ;;
         lock-step*)
             (cd "$dir" && verilator --binary -Wno-fatal --x-assign 0 --x-initial 0 \

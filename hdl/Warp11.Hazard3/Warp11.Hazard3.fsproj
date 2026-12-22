@@ -26,6 +26,19 @@
         <Compile Include="Regfile.fs"/>
         <Compile Include="InstrDecompress.fs"/>
         <Compile Include="Decode.fs"/>
+        <Compile Include="Frontend.fs"/>
+        <Compile Include="PowerCtrl.fs"/>
+        <Compile Include="IrqCtrl.fs"/>
+        <Compile Include="Pmp.fs"/>
+        <Compile Include="Triggers.fs"/>
+        <Compile Include="Csr.fs"/>
+        <Compile Include="Core.fs"/>
+        <Compile Include="Cpu2Port.fs"/>
+        <Compile Include="Cpu1Port.fs"/>
+        <Compile Include="Restart.fs"/>
+        <Compile Include="Bench.fs"/>
+        <Compile Include="Cluster.fs"/>
+        <Compile Include="Registry.fs"/>
         <Compile Include="Checks.fs"/>
         <Compile Include="Main.fs"/>
     </ItemGroup>
