@@ -14,7 +14,21 @@ type Check =
       label: string
       /// What an instance of upstream's module is given, each value as Verilog.
       parameters: (string * string) list
-      port: ModuleDef }
+      port: ModuleDef
+      /// Whether a module with state is also proven by induction. Not where
+      /// the proof would have to find two multipliers equal, which a SAT
+      /// solver does not do in reasonable time.
+      induction: bool
+      /// Whether the lock-step resets only at the start. Set where upstream
+      /// has a register with no reset that samples on every clock: through a
+      /// reset in the middle of a run upstream's goes on sampling and the
+      /// emitter's holds (`notes/HAZARD3_PORT.md`, section 9), and the two
+      /// differ until the register is next used.
+      resetOnlyAtStart: bool
+      /// Registers upstream declares inside a named `generate` block, whose
+      /// name therefore has the block's in front: upstream's name and the
+      /// port's, so that the induction can pair them.
+      renamed: (string * string) list }
 
 /// A module whose parameters are the configuration, at each configuration
 /// the port is checked at that has the module.
@@ -24,9 +38,46 @@ let private atConfigurations (has: Config -> bool) (upstreamModule: string) (por
               { upstreamModule = upstreamModule
                 label = label
                 parameters = verilogParameters config
-                port = port config } ]
+                port = port config
+                induction = true
+                resetOnlyAtStart = false
+                renamed = [] } ]
 
 let private atEveryConfiguration = atConfigurations (fun _ -> true)
+
+/// The same, for a module some of whose registers upstream has inside a named
+/// block: what they are called there and here, at each configuration.
+let private atConfigurationsRenamed
+    (has: Config -> bool)
+    (upstreamModule: string)
+    (port: Config -> ModuleDef)
+    (renamed: Config -> (string * string) list)
+    =
+    [ for label, config in configurations do
+          if has config then
+              { upstreamModule = upstreamModule
+                label = label
+                parameters = verilogParameters config
+                port = port config
+                induction = true
+                resetOnlyAtStart = false
+                renamed = renamed config } ]
+
+/// Whether anything in the module or under it remembers.
+let rec private hasState (m: ModuleDef) =
+    m.decls
+    |> List.exists (function
+        | Reg _
+        | Memory _ -> true
+        | _ -> false)
+    || m.instances |> List.exists (fun instance -> hasState instance.child)
+
+/// Whether the module itself has a register with no reset.
+let private hasNoResetRegister (m: ModuleDef) =
+    m.decls
+    |> List.exists (function
+        | Reg (_, _, None) -> true
+        | _ -> false)
 
 let private flag (value: bool) = if value then "1" else "0"
 let private bothWays = [ false; true ]
@@ -37,19 +88,28 @@ let checks: Check list =
                 { upstreamModule = "hazard3_onehot_encode"
                   label = $"W_REQ%d{W_REQ}"
                   parameters = [ "W_REQ", string W_REQ ]
-                  port = (OnehotEncode.hazard3_onehot_encode W_REQ).def } ]
+                  port = (OnehotEncode.hazard3_onehot_encode W_REQ).def
+                  induction = true
+                  resetOnlyAtStart = false
+                  renamed = [] } ]
           [ for W_REQ in [ 1; 2; 5; 16; 32 ] do
                 for HIGHEST_WINS in bothWays ->
                     { upstreamModule = "hazard3_onehot_priority"
                       label = $"W_REQ%d{W_REQ}_HIGHEST_WINS{flag HIGHEST_WINS}"
                       parameters = [ "W_REQ", string W_REQ; "HIGHEST_WINS", flag HIGHEST_WINS ]
-                      port = (OnehotPriority.hazard3_onehot_priority W_REQ HIGHEST_WINS).def } ]
+                      port = (OnehotPriority.hazard3_onehot_priority W_REQ HIGHEST_WINS).def
+                      induction = true
+                      resetOnlyAtStart = false
+                      renamed = [] } ]
           [ for W_REQ in [ 2; 5; 16; 32 ] do
                 for HIGHEST_WINS in bothWays ->
                     { upstreamModule = "hazard3_priority_encode"
                       label = $"W_REQ%d{W_REQ}_HIGHEST_WINS{flag HIGHEST_WINS}"
                       parameters = [ "W_REQ", string W_REQ; "HIGHEST_WINS", flag HIGHEST_WINS ]
-                      port = (PriorityEncode.hazard3_priority_encode W_REQ HIGHEST_WINS).def } ]
+                      port = (PriorityEncode.hazard3_priority_encode W_REQ HIGHEST_WINS).def
+                      induction = true
+                      resetOnlyAtStart = false
+                      renamed = [] } ]
           [ for W_REQ, N_PRIORITIES in [ 8, 2; 5, 3; 32, 16 ] do
                 for PRIORITY_HIGHEST_WINS in bothWays do
                     for TIEBREAK_HIGHEST_WINS in bothWays ->
@@ -67,7 +127,10 @@ let checks: Check list =
                                 N_PRIORITIES
                                 PRIORITY_HIGHEST_WINS
                                 TIEBREAK_HIGHEST_WINS)
-                                .def } ]
+                                .def
+                          induction = true
+                          resetOnlyAtStart = false
+                          renamed = [] } ]
           atEveryConfiguration "hazard3_shift_barrel" (fun config -> (ShiftBarrel.hazard3_shift_barrel config).def)
           atEveryConfiguration "hazard3_branchcmp" (fun _ -> Branchcmp.hazard3_branchcmp.def)
           atEveryConfiguration "hazard3_alu" (fun config -> (Alu.hazard3_alu config).def)
@@ -75,17 +138,36 @@ let checks: Check list =
           // asks for it, and neither elaborates everywhere.
           atConfigurations (fun config -> config.MUL_FAST) "hazard3_mul_fast" (fun config ->
               (MulFast.hazard3_mul_fast config).def)
+          |> List.map (fun check -> { check with induction = false })
           atConfigurations (fun config -> config.EXTENSION_M) "hazard3_muldiv_seq" (fun config ->
-              (MuldivSeq.hazard3_muldiv_seq config).def) ]
+              (MuldivSeq.hazard3_muldiv_seq config).def)
+          atConfigurationsRenamed
+              (fun _ -> true)
+              "hazard3_regfile_1w2r"
+              (fun config -> (Regfile.hazard3_regfile_1w2r config).def)
+              (fun config ->
+                  let words = if config.EXTENSION_E then 16 else 32
 
-/// Whether anything in the module or under it remembers.
-let rec private hasState (m: ModuleDef) =
-    m.decls
-    |> List.exists (function
-        | Reg _
-        | Memory _ -> true
-        | _ -> false)
-    || m.instances |> List.exists (fun instance -> hasState instance.child)
+                  [ for i in 0 .. words - 1 ->
+                        if config.RESET_REGFILE then
+                            $"real_dualport_reset.mem[%d{i}]", $"mem_%d{i}"
+                        else
+                            $"real_dualport_noreset.mem[%d{i}]", $"mem[%d{i}]" ])
+          |> List.map (fun check -> { check with resetOnlyAtStart = hasNoResetRegister check.port })
+          atConfigurationsRenamed
+              (fun _ -> true)
+              "hazard3_instr_decompress"
+              (fun config -> (InstrDecompress.hazard3_instr_decompress config).def)
+              (fun config -> if config.EXTENSION_ZCMP then [ "have_uop_ctr.uop_ctr_r", "uop_ctr_r" ] else [])
+          atConfigurationsRenamed
+              (fun _ -> true)
+              "hazard3_decode"
+              (fun config -> (Decode.hazard3_decode config).def)
+              (fun config ->
+                  if config.EXTENSION_ZILSD then
+                      [ "have_lspair_reg_sel.d_lspair_phase_r", "d_lspair_phase_r" ]
+                  else
+                      []) ]
 
 let private ports (m: ModuleDef) =
     [ for decl in m.decls do
@@ -97,9 +179,18 @@ let private ports (m: ModuleDef) =
 /// A module of the port's ports with one instance in it, called `original`
 /// on both sides so that a signal inside has the same name in each once the
 /// two are flattened, and the prover can pair them.
+///
+/// A module with state is given a clock and has its reset held released:
+/// the induction proves that two copies whose registers are equal stay
+/// equal and give equal outputs, whatever the inputs, and it is the
+/// lock-step that shows they are equal after a reset.
 let private around (name: string) (inner: string) (parameters: (string * string) list) (m: ModuleDef) =
+    let clocked = hasState m
+
     let declared =
-        [ for direction, port, width in ports m -> $"    {direction} wire [%d{width - 1}:0] {port}" ]
+        [ if clocked then
+              yield "    input wire clk"
+          for direction, port, width in ports m -> $"    {direction} wire [%d{width - 1}:0] {port}" ]
         |> String.concat ",\n"
 
     let given =
@@ -109,34 +200,59 @@ let private around (name: string) (inner: string) (parameters: (string * string)
             let each = [ for parameter, value in parameters -> $"        .{parameter}({value})" ] |> String.concat ",\n"
             $" #(\n{each}\n    )"
 
-    let connected = [ for _, port, _ in ports m -> $"        .{port}({port})" ] |> String.concat ",\n"
+    let connected =
+        [ if clocked then
+              yield "        .clk(clk)"
+              yield "        .rst_n(1'b1)"
+          for _, port, _ in ports m -> $"        .{port}({port})" ]
+        |> String.concat ",\n"
+
     $"module {name} (\n{declared}\n);\n    {inner}{given} original (\n{connected}\n    );\nendmodule\n"
 
 /// The yosys script that proves the port equal to upstream's module for every
 /// input: each side flattened into one circuit, then every output, and every
-/// signal inside with the same name on both sides, proven equal.
-let private proof (upstream: string) (sources: string list) =
+/// signal inside with the same name on both sides, proven equal. Where the
+/// module has state the registers are among those signals, and what cannot be
+/// proven from the inputs alone is proven by induction over them.
+///
+/// **A value upstream leaves undefined is zero here.** `setundef` makes
+/// upstream's don't-cares and its undriven signals zero before the two are
+/// compared, so the port is held to zero wherever upstream says `x`.
+let private proof (upstream: string) (sources: string list) (check: Check) =
     let files = sources |> List.map (fun source -> Path.Combine(upstream, source)) |> String.concat " "
 
-    [ $"read_verilog -I{upstream} {files}"
-      "read_verilog gold.v"
-      "hierarchy -top gold"
-      "flatten"
-      "proc"
-      "opt_clean"
-      "design -stash gold"
-      "read_verilog port.v gate.v"
-      "hierarchy -top gate"
-      "flatten"
-      "proc"
-      "opt_clean"
-      "design -stash gate"
-      "design -copy-from gold -as gold gold"
-      "design -copy-from gate -as gate gate"
-      "equiv_make gold gate equiv"
-      "hierarchy -top equiv"
-      "equiv_simple"
-      "equiv_status -assert" ]
+    [ yield $"read_verilog -I{upstream} {files}"
+      yield "read_verilog gold.v"
+      yield "hierarchy -top gold"
+      yield "flatten"
+      yield "proc"
+      yield "memory_map"
+      yield "setundef -undriven -zero"
+      yield "async2sync"
+      yield "opt_clean"
+      if not (List.isEmpty check.renamed) then
+          yield "cd gold"
+
+          for theirs, ours in check.renamed do
+              yield $"rename original.{theirs} original.{ours}"
+
+          yield "cd .."
+      yield "design -stash gold"
+      yield "read_verilog port.v gate.v"
+      yield "hierarchy -top gate"
+      yield "flatten"
+      yield "proc"
+      yield "memory_map"
+      yield "async2sync"
+      yield "opt_clean"
+      yield "design -stash gate"
+      yield "design -copy-from gold -as gold gold"
+      yield "design -copy-from gate -as gate gate"
+      yield "equiv_make gold gate equiv"
+      yield "hierarchy -top equiv"
+      yield "equiv_simple"
+      yield "equiv_induct"
+      yield "equiv_status -assert" ]
     |> String.concat "\n"
 
 /// The same modules under names upstream's do not have, so that both can be
@@ -259,7 +375,10 @@ let private lockstep (check: Check) =
               if width = 1 then
                   yield $"            often_{name} = often($urandom);"
           yield "        end"
-          yield "        rst_n = cycle > 3 && ($urandom % 5000) != 0;"
+          if check.resetOnlyAtStart then
+              yield "        rst_n = cycle > 3;"
+          else
+              yield "        rst_n = cycle > 3 && ($urandom % 5000) != 0;"
           for name, width in inputs do
               if width = 1 then
                   yield $"        {name} = rst_n && ($urandom %% 16) < often_{name};"
@@ -286,16 +405,33 @@ let write (outDir: string) (upstream: string) =
               let name = $"{check.upstreamModule}__{check.label}"
               let dir = Path.Combine(outDir, name)
               Directory.CreateDirectory dir |> ignore
-              if hasState check.port then
-                  File.WriteAllText(Path.Combine(dir, "port.v"), emitDesign (prefixed portedPrefix check.port))
+              let stateful = hasState check.port
+              let listing (how: string) = $"{name}\t{check.upstreamModule}\t{check.label}\t{how}"
+
+              // The port twice: under its own names for the proof, and under
+              // names upstream's do not have for the lock-step.
+              if stateful then
+                  File.WriteAllText(Path.Combine(dir, "ported.v"), emitDesign (prefixed portedPrefix check.port))
                   File.WriteAllText(Path.Combine(dir, "lockstep.v"), lockstep check)
-                  $"{name}\t{check.upstreamModule}\t{check.label}\tlock-step"
-              else
+
+              // Upstream's module with the port's ports given to it: what
+              // the proof compares against, and what shows a port missing,
+              // unknown or of another width.
+              File.WriteAllText(Path.Combine(dir, "gold.v"), around "gold" check.upstreamModule check.parameters check.port)
+
+              if not stateful || check.induction then
                   File.WriteAllText(Path.Combine(dir, "port.v"), emitDesign check.port)
-                  File.WriteAllText(Path.Combine(dir, "gold.v"), around "gold" check.upstreamModule check.parameters check.port)
                   File.WriteAllText(Path.Combine(dir, "gate.v"), around "gate" check.port.name [] check.port)
-                  File.WriteAllText(Path.Combine(dir, "equiv.ys"), proof upstream sources + "\n")
-                  $"{name}\t{check.upstreamModule}\t{check.label}\tproof" ]
+                  File.WriteAllText(Path.Combine(dir, "equiv.ys"), proof upstream sources check + "\n")
+
+              [ yield listing "ports"
+                if not stateful then
+                    yield listing "proof"
+                if stateful && check.induction then
+                    yield listing "induction"
+                if stateful then
+                    yield listing (if check.resetOnlyAtStart then "lock-step, reset at the start only" else "lock-step") ] ]
+        |> List.concat
 
     File.WriteAllLines(Path.Combine(outDir, "checks.txt"), listed)
     printfn $"wrote %d{List.length listed} checks to {outDir}"

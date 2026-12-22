@@ -23,6 +23,9 @@
         <Compile Include="Alu.fs"/>
         <Compile Include="MulFast.fs"/>
         <Compile Include="MuldivSeq.fs"/>
+        <Compile Include="Regfile.fs"/>
+        <Compile Include="InstrDecompress.fs"/>
+        <Compile Include="Decode.fs"/>
         <Compile Include="Checks.fs"/>
         <Compile Include="Main.fs"/>
     </ItemGroup>

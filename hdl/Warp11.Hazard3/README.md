@@ -5,16 +5,19 @@
 translation of the upstream file its first lines name, at the commit they
 name, and keeps upstream's names for modules, ports and signals.
 
-The port is in progress. What is ported so far is the arithmetic: the one-hot
+The port is in progress. What is ported so far: the arithmetic (the one-hot
 and priority encoders, the barrel shifter, the branch comparator, the ALU,
-the fast multiplier and the sequential multiplier and divider.
+the fast multiplier, the sequential multiplier and divider), the register
+file, the instruction decompressor and the decoder.
 
 ```sh
 ./check.sh <build directory>             # fetch upstream, prove every ported module equal to it
 ./check.sh <build directory> hazard3_alu # only the checks with this in their name
 ```
 
-`check.sh` needs yosys and Verilator. A module with no state is proven equal
-to upstream's for every input; one with state is run beside upstream's on the
-same random inputs, every output compared on every cycle. Both at each
-configuration in `Config.fs` that has the module.
+`check.sh` needs yosys and Verilator. Every module's ports are held to
+upstream's. A module with no state is proven equal to upstream's for every
+input. One with state is proven by induction (two copies whose registers are
+equal stay equal, with reset released) and is run beside upstream's on the
+same random inputs, reset now and then, every output compared on every
+cycle. All at each configuration in `Config.fs` that has the module.

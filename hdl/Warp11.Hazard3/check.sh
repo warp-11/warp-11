@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The port held to upstream's Hazard3. Upstream is fetched into the build
 # directory at the commit the port was made from. Each ported module is then
-# held to upstream's at each setting Checks.fs lists: one with no state is
-# proven equal by yosys, for every input; one with state is run beside
-# upstream's in Verilator on the same shaped random inputs, every output
-# compared on every cycle. The configurations are held to upstream's own
+# held to upstream's at each setting Checks.fs lists. One with no state is
+# proven equal by yosys, for every input. One with state is proven by
+# induction (two copies whose registers are equal stay equal, whatever the
+# inputs, with reset released), and is run beside upstream's in Verilator on
+# the same shaped random inputs, reset now and then, every output compared
+# on every cycle. The configurations are held to upstream's own
 # configuration files first, parameter by parameter.
 #
 #   ./check.sh <build directory> [only checks whose name has this in it]
@@ -70,15 +72,31 @@ one() {
     local name=$1 how=$2 dir="$build/checks/$1" began result
     began=$(date +%s.%N)
     case $how in
-        proof)
+        ports)
+            # Verilator's lint of upstream's module given the port's ports:
+            # anything it says about the wrapper is a port missing, unknown
+            # or of another width. A port with no state has no clock or
+            # reset to give, and that much is allowed it.
+            verilator --lint-only -Wall -Wno-fatal -I"$upstream" -y "$upstream" -y "$upstream/arith" \
+                --top-module gold "$dir/gold.v" > "$dir/ports.log" 2>&1 || true
+            said=$(grep -E '^%(Warning|Error)[^:]*: [^ ]*gold\.v:' "$dir/ports.log" | grep -vE "PINMISSING.*'(clk|rst_n)'" || true)
+            if [ -n "$said" ]; then
+                result="DIFFER: $dir/ports.log"
+            elif grep -qE "PINMISSING.*'(clk|rst_n)'" "$dir/ports.log"; then
+                result="upstream's, less clk and rst_n"
+            else
+                result="upstream's"
+            fi
+            ;;
+        proof | induction)
             result=equal
             (cd "$dir" && yosys -q -l equiv.log equiv.ys > /dev/null 2>&1) || true
             grep -qs 'Equivalence successfully proven' "$dir/equiv.log" || result="NOT PROVEN: $dir/equiv.log"
             ;;
-        lock-step)
+        lock-step*)
             (cd "$dir" && verilator --binary -Wno-fatal --x-assign 0 --x-initial 0 \
                 -I"$upstream" -y "$upstream" -y "$upstream/arith" --top-module lockstep --Mdir obj -o lockstep \
-                lockstep.v port.v > build.log 2>&1 && obj/lockstep > run.log 2>&1) || true
+                lockstep.v ported.v > build.log 2>&1 && obj/lockstep > run.log 2>&1) || true
             if grep -qs '^LOCKSTEP PASS' "$dir/run.log"; then
                 result="no difference in $(sed -n 's/^LOCKSTEP PASS \([0-9]*\) cycles/\1/p' "$dir/run.log") cycles"
             elif [ -s "$dir/run.log" ]; then
@@ -88,14 +106,14 @@ one() {
             fi
             ;;
     esac
-    echo "$result" > "$dir/result"
-    awk -v began="$began" -v ended="$(date +%s.%N)" 'BEGIN { printf "%.1f\n", ended - began }' > "$dir/seconds"
+    echo "$result" > "$dir/result.${how%%,*}"
+    awk -v began="$began" -v ended="$(date +%s.%N)" 'BEGIN { printf "%.1f\n", ended - began }' > "$dir/seconds.${how%%,*}"
 }
 export -f one
 export build upstream
 
-awk -F'\t' -v only="$only" 'index($1, only) { print $1, $4 }' "$build/checks/checks.txt" |
-    xargs -P "$(nproc)" -n 2 bash -c 'one "$0" "$1"'
+awk -F'\t' -v only="$only" 'index($1, only) { print $1 "\t" $4 }' "$build/checks/checks.txt" |
+    xargs -P "$(nproc)" -d '\n' -n 1 bash -c 'one "${0%%$'"'"'\t'"'"'*}" "${0#*$'"'"'\t'"'"'}"'
 
 echo
 echo "| module | setting | how | result | seconds |"
@@ -103,9 +121,9 @@ echo "|---|---|---|---|---:|"
 failed=0
 while IFS=$'\t' read -r name module label how; do
     case $name in *"$only"*) ;; *) continue ;; esac
-    result=$(cat "$build/checks/$name/result" 2> /dev/null || echo "DID NOT RUN")
-    case $result in equal | "no difference"*) ;; *) failed=$((failed + 1)) ;; esac
-    echo "| $module | $label | $how | $result | $(cat "$build/checks/$name/seconds" 2> /dev/null || echo -) |"
+    result=$(cat "$build/checks/$name/result.${how%%,*}" 2> /dev/null || echo "DID NOT RUN")
+    case $result in equal | "no difference"* | "upstream's"*) ;; *) failed=$((failed + 1)) ;; esac
+    echo "| $module | $label | $how | $result | $(cat "$build/checks/$name/seconds.${how%%,*}" 2> /dev/null || echo -) |"
 done < "$build/checks/checks.txt"
 
 [ "$failed" -eq 0 ] || { echo; echo "$failed failed"; exit 1; }
