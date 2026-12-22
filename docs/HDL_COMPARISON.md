@@ -242,6 +242,20 @@ The pair matters more than either half. `ifElse` arms are `unit -> unit`: they d
 
 Both fold to the same nested `mux`, first arm outermost, so first-match-wins is the rule in either form and the emitted Verilog is byte-identical to writing the nest by hand — asserted as a living check over a ladder with deliberately overlapping conditions, which is the only configuration that tells a first-match ladder apart from a one-hot select.
 
+### Matching bits that do not matter
+
+An encoding someone else designed, an instruction set above all, scatters its fields and leaves bits free, so decoding it is matching patterns in which some bits may be either value.
+
+| HDL | A pattern with bits that may be either |
+|---|---|
+| Chisel | `BitPat("b1??0")`, compared with `===`; `chisel3.util.experimental.decode` also minimises a whole truth table of them |
+| SpinalHDL | `M"1--0"`, a masked literal, in `===` and in `switch`/`is` |
+| Amaranth | `value.matches("1--0")`, and the same strings as the patterns of `m.Case` |
+| Clash | `$(bitPattern "1..0")`, a pattern in an ordinary `case` |
+| Warp 11 | `bitPattern "1??0"` is the pattern and `matches pattern value` is one bit; Verilog's `casez` is `ifElse` or `selectFirst` over them |
+
+`matches` is the value under the pattern's mask compared with the bits it names, and nothing more. The ladders above take the first arm that matches, so patterns may overlap and their order is their meaning, as in `casez`. Nothing minimises a table of patterns: that is left to synthesis. The living checks run every pattern of four places against every value, each held to what its text says read a character at a time, and a ladder of overlapping patterns against every word.
+
 ### Small parts
 
 The pieces every design reaches for, named against Chisel's `chisel3.util`,
@@ -1535,7 +1549,7 @@ are calibrated to that target, not established generally.
 - **A short list of things to plug into.** AXI4-Lite from the register map, AXI4 master read and write, a UART register link, I2S and PDM in and out — where SpinalHDL ships AXI4/AXI4-Lite/AXI4-Stream, AHB-Lite, APB3, Wishbone, TileLink and BMB plus UART/I2C/SPI/JTAG, and LiteX brings DRAM, Ethernet, PCIe and SATA controllers. This is about the hardware edges, not the library as a whole — the audio chain and the stream connect layer are deep.
 - **Three toolchains and five boards**, where Amaranth's vendor layer and LiteX's board catalogue each cover far more. A part on a toolchain the library does not know is source, not a file ([how to add a toolchain](add-a-toolchain.md)). GEP's cluster, its memory a set of regions, runs on the KV260 and at one breeder and one lane on the Icepi; one breeder exceeds the iCE40 parts.
 - **Clock domains are new.** A default clock plus declared domains, checked crossings and a CDC stdlib landed late in 2026; the audio tops use them, and the differential covers them, but no large design has been written across several yet.
-- **No `BitPat`-style decode tables.** Chisel's `decode`/`BitPat` turns a truth table of don't-care patterns into minimized logic; here a decoder is written as the slices and muxes it is. The gap is narrower than it sounds, and for a specific reason: `BitPat` pays for encodings you did not choose — RISC-V, x86 — where the fields are scattered and the patterns overlap with don't-cares. Every decoder in this repo decodes an encoding it designed itself, so the property needed is a field and the decode is a slice (GEP's karva compiler: "arity comes from the opcode's class bits, terminal/constant from bit 5 — no ROMs, pure slicing"). The gap becomes real the day something implements an ISA it does not own.
+- **No minimiser for a decode table.** Chisel's `decode` turns a truth table of don't-care patterns into minimized logic. Here `bitPattern` and `matches` give the patterns, a decoder is the ladder it is written as, and the minimising is left to synthesis.
 - **No conditional stream routing, no `Fragment`-style packetization.** `Flow[T]` exists for a producer that cannot be stopped, and crosses a clock domain as a stream through `asyncFifo`; what is missing is SpinalHDL's vocabulary above it — `Fragment` for packets, `StreamDemux` keyed on the payload — which a design here writes as the muxes it is.
 
 **At parity with the field:**

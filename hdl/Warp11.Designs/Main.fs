@@ -144,6 +144,7 @@ let private diffDesignsAtDefault () =
       i2sLinkHalfVolume.def
       pdmMics.def
       selectLadder.def
+      patternDecode.def
       multibandStage.def
       delayTap.def
       audioEchoStage.def

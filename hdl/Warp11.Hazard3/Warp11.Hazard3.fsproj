@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net10.0</TargetFramework>
+        <WarningsAsErrors>FS0025</WarningsAsErrors>
+    </PropertyGroup>
+
+    <!-- A file a file of upstream's hdl/, in the order upstream's modules
+         depend on each other. -->
+    <ItemGroup>
+        <Compile Include="Config.fs"/>
+        <Compile Include="Ops.fs"/>
+        <Compile Include="RvOpcodes.fs"/>
+        <Compile Include="CsrAddr.fs"/>
+        <Compile Include="Clocked.fs"/>
+        <Compile Include="OnehotEncode.fs"/>
+        <Compile Include="OnehotPriority.fs"/>
+        <Compile Include="PriorityEncode.fs"/>
+        <Compile Include="OnehotPriorityDynamic.fs"/>
+        <Compile Include="ShiftBarrel.fs"/>
+        <Compile Include="Branchcmp.fs"/>
+        <Compile Include="Alu.fs"/>
+        <Compile Include="MulFast.fs"/>
+        <Compile Include="MuldivSeq.fs"/>
+        <Compile Include="Checks.fs"/>
+        <Compile Include="Main.fs"/>
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="../Warp11/Warp11.fsproj"/>
+    </ItemGroup>
+
+</Project>

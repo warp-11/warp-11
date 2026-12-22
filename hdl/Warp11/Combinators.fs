@@ -139,6 +139,58 @@ let selectPayload (layout: Layout<'p>) (fallback: 'p) (arms: (Expr * 'p) list) :
     List.foldBack (fun (cond, fields) acc -> List.map2 (mux cond) fields acc) packed (layout.pack fallback)
     |> layout.unpack
 
+/// A value some of whose bits do not matter: what an instruction's encoding
+/// is, when the encoding is someone else's. `patternMask` has a one wherever
+/// the pattern names a bit and `patternBits` holds the bits it names, zero
+/// elsewhere.
+type BitPattern =
+    { patternWidth: int
+      patternMask: uint64
+      patternBits: uint64 }
+
+/// A pattern written the way an encoding table writes it, most significant bit
+/// first: `0` and `1` are bits that must be so, `?` is a bit that may be
+/// either, and `_` only separates. `bitPattern "?????????????????000?????1100011"`
+/// is RISC-V's `beq`.
+///
+/// Verilog's `casez` pattern, as a value. The width is the count of `0`, `1`
+/// and `?`, and it is checked against whatever the pattern is matched with.
+let bitPattern (text: string) : BitPattern =
+    let places = text |> Seq.filter (fun c -> c <> '_') |> Array.ofSeq
+
+    if places.Length = 0 || places.Length > 64 then
+        failwith $"bitPattern \"{text}\": a pattern is 1 to 64 bits, this is %d{places.Length}"
+
+    let bitsWhere (wanted: char -> bool) =
+        places |> Array.fold (fun acc c -> (acc <<< 1) ||| (if wanted c then 1UL else 0UL)) 0UL
+
+    for c in places do
+        if c <> '0' && c <> '1' && c <> '?' then
+            failwith $"bitPattern \"{text}\": '{c}' is not 0, 1, ? or _"
+
+    { patternWidth = places.Length
+      patternMask = bitsWhere (fun c -> c <> '?')
+      patternBits = bitsWhere (fun c -> c = '1') }
+
+/// One bit: the value has every bit the pattern names. The value under the
+/// pattern's mask, compared with its named bits; a pattern that names every
+/// bit is a plain compare, and one that names none is always true.
+///
+/// A `casez` block is `ifElse` with this as each arm's condition, or
+/// `selectFirst` where the block is a value: both take the first arm that
+/// matches, as `casez` does, so patterns may overlap and their order is their
+/// meaning. Nothing here minimises a table of patterns; that is left to
+/// synthesis, as Verilog leaves it.
+let matches (pattern: BitPattern) (value: Expr) : Expr =
+    let w = width value
+
+    if w <> pattern.patternWidth then
+        failwith $"matches: a %d{pattern.patternWidth}-bit pattern against a %d{w}-bit value"
+
+    if pattern.patternMask = 0UL then lit 1UL 1
+    elif pattern.patternMask = maskOf w then Eq(value, Lit(pattern.patternBits, typeOf value))
+    else Eq(And(value, lit pattern.patternMask w), lit pattern.patternBits w)
+
 /// The lowest set bit, as a one-hot vector — a priority scan, which is what a
 /// row of requesters wants when exactly one may win and index order decides.
 /// `[0; 1; 1; 0]` gives `[0; 1; 0; 0]`; all-zero gives all-zero.

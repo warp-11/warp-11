@@ -432,11 +432,84 @@ let private wrappingTests =
                   Expect.sequenceEqual unsigned expected $"Unsigned operands should leave the low %d{wrappingWidth} bits of the product (stall every %d{stallEvery})"
                   Expect.sequenceEqual signed unsigned $"Signed operands should leave the bits unsigned ones do (stall every %d{stallEvery})" ]
 
+/// What a pattern's text says of a value, read a character at a time, with
+/// nothing of `bitPattern` in it.
+let private describes (text: string) (value: int) =
+    let places = text.Replace("_", "")
+
+    places
+    |> Seq.indexed
+    |> Seq.forall (fun (index, place) ->
+        let bit = (value >>> (places.Length - 1 - index)) &&& 1
+        place = '?' || (place = '1') = (bit = 1))
+
+let private patternTests =
+    testList
+        "Bit patterns"
+        [ testCase "every pattern of four places takes exactly the values its text describes" <| fun _ ->
+              let texts =
+                  [ for a in "01?" do
+                        for b in "01?" do
+                            for c in "01?" do
+                                for d in "01?" -> System.String [| a; b; c; d |] ]
+
+              let every =
+                  defModule
+                      "EveryPattern"
+                      (fun p -> (p.inPort "word" 4, [ for index in 0 .. texts.Length - 1 -> p.outPort $"taken{index}" 1 ]))
+                      (fun (word, taken) ->
+                          for text, port in List.zip texts taken do
+                              matches (bitPattern text) word ==> port)
+
+              let sim = Sim every.def
+
+              for value in 0..15 do
+                  sim.Poke("word", uint64 value)
+                  sim.Tick()
+
+                  for index, text in List.indexed texts do
+                      Expect.equal
+                          (sim.Peek $"taken{index}")
+                          (if describes text value then 1UL else 0UL)
+                          $"Pattern {text} against %d{value}"
+
+          testCase "overlapping patterns in a ladder: the first that takes the word wins" <| fun _ ->
+              let sim = Sim patternDecode.def
+
+              for word in 0..255 do
+                  sim.Poke("word", uint64 word)
+                  sim.Tick()
+
+                  let kind =
+                      patternDecodeKinds
+                      |> List.tryFind (fun (text, _) -> describes text word)
+                      |> Option.map snd
+                      |> Option.defaultValue 0UL
+
+                  Expect.equal (sim.Peek "kind") kind $"The kind of word %d{word}"
+
+                  Expect.equal
+                      (sim.Peek "alone")
+                      (if describes patternDecodeAlone word then 1UL else 0UL)
+                      $"The pattern alone against word %d{word}"
+
+          testCase "a pattern of the wrong width, or with a place that is not a bit, is refused" <| fun _ ->
+              Expect.throws (fun () -> bitPattern "10x1" |> ignore) "A place that is not 0, 1 or ? should be refused"
+              Expect.throws (fun () -> bitPattern "__" |> ignore) "A pattern with no places should be refused"
+
+              Expect.throws
+                  (fun () ->
+                      defModule "Narrow" (fun p -> (p.inPort "word" 4, p.outPort "taken" 1)) (fun (word, taken) ->
+                          matches (bitPattern "1?0") word ==> taken)
+                      |> ignore)
+                  "A three-place pattern against four bits should be refused" ]
+
 let tests =
     testList
         "Utility primitives"
         [ lfsrTests
           selectionTests
+          patternTests
           edgeAndFlowTests
           counterTests
           bitShapeTests

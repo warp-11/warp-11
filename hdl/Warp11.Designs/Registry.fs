@@ -150,6 +150,7 @@ let catalog =
           entry "PDM microphones (CIC decimator)" (nameof pdmMics) (fun () -> pdmMics.def)
           |> poking [ "out_ready", 1UL ]
           entry "Select ladder (first match wins)" (nameof selectLadder) (fun () -> selectLadder.def)
+          entry "Pattern decode (bits that do not matter)" (nameof patternDecode) (fun () -> patternDecode.def)
           entry "Max pool, combinational" (nameof maxPoolCombinational) (fun () -> maxPoolCombinational.def)
           entry "Delay tap (accepted beats)" (nameof delayTap) (fun () -> delayTap.def)
           |> poking [ "enable", 1UL; "tap", 8UL ]

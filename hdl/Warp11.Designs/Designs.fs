@@ -3104,6 +3104,27 @@ let i2sTxStage =
         (fun (sclkTick, lrclk, sdin, inPorts) ->
             i2sTx "I2sTx" "tx" sclkTick lrclk (streamSource inPorts) ==> sdin)
 
+/// The patterns `patternDecode` sorts an eight-bit word by, in the order it
+/// tries them, each with the kind it gives. The second takes every word the
+/// first does and more, so the order is what tells them apart.
+let patternDecodeKinds = [ "1??0_??11", 1UL; "1???_???1", 2UL; "0?10_????", 3UL ]
+
+/// The pattern `patternDecode` reports on its own, with no ladder above it.
+let patternDecodeAlone = "1???_???1"
+
+/// `bitPattern` and `matches`: a word sorted into kinds by patterns with bits
+/// that do not matter, the first pattern that takes it winning, which is a
+/// `casez`.
+let patternDecode =
+    defModule
+        "PatternDecode"
+        (fun p -> (p.inPort "word" 8, p.outPort "kind" 2, p.outPort "alone" 1))
+        (fun (word, kind, alone) ->
+            selectFirst (lit 0UL 2) [ for text, code in patternDecodeKinds -> matches (bitPattern text) word, lit code 2 ]
+            ==> kind
+
+            matches (bitPattern patternDecodeAlone) word ==> alone)
+
 /// `selectFirst` and `selectPayload`: a ladder of **overlapping** conditions,
 /// where the order is the whole meaning.
 ///
