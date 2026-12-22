@@ -14,6 +14,7 @@
         <Compile Include="Compiler.fs"/>
         <Compile Include="Bench.fs"/>
         <Compile Include="Layer.fs"/>
+        <Compile Include="OneSlot.fs"/>
         <Compile Include="Placer.fs"/>
         <Compile Include="Cluster.fs"/>
         <Compile Include="Repl.fs"/>
@@ -30,6 +31,8 @@
         <Compile Include="MinorityCores.fs"/>
         <Compile Include="Ants.fs"/>
         <Compile Include="AntsCores.fs"/>
+        <Compile Include="AntsLanes.fs"/>
+        <Compile Include="AntsBoard.fs"/>
         <Compile Include="Traffic.fs"/>
         <Compile Include="KernelChecks.fs"/>
         <Compile Include="Main.fs"/>

@@ -177,7 +177,9 @@ let private overrunStops (build: ForthBuild) () : string option =
           ownCells = 0
           allocators = []
           variables = []
-          widgets = [] }
+          widgets = []
+          threadBlockBits = 0
+          memoryCells = 0 }
 
     let quiet () = Outside(kind.kind, [], [ for name in [ "multiply"; "sample"; "report" ] -> name, (fun (_: uint64 list) -> 0UL) ])
     let before = runLayer build kind program [ 0; 2 ] (quiet ()) Prompt 400 (fun () -> false)
@@ -649,7 +651,9 @@ let private ownProgram (kind: ForthKind<CheckPorts>) : ForthProgram =
       ownCells = 4
       allocators = [ { name = "cells"; cells = 4; blocks = 16 } ]
       variables = []
-      widgets = [] }
+      widgets = []
+      threadBlockBits = 0
+      memoryCells = 0 }
 
 /// Threads that keep own cells and threads that ask a socket, on one
 /// core, held to the twin at every instruction; threads are put away

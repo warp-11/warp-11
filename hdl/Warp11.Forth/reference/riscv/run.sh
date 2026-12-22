@@ -13,6 +13,17 @@
 # is run for 1,000 hops and for 101,000, and the difference is the hops'
 # own cost, whatever making the ring took.
 #
+# A network model: Virus on a Network (virus.fsx) on one Hazard3, four
+# ways: a table swept every tick, a table with a list of who is infected,
+# actors as functions and a thread a node, the last two with messages only
+# where something happens. Each says how many are infected as a tick
+# starts, and the cycles a tick takes are fitted against that.
+# virus-forth.fsx runs the same model on a Forth core. Then the model
+# with 2,400 nodes over 16 Hazard3 cores (virus-cores.c), a core's nodes
+# its own table and a draw that reaches another core's node a message,
+# with the nodes given to the cores by their numbers and by where they
+# are; virus-cores-forth.fsx runs that on 16 Forth cores.
+#
 # Several cores: the game with 501 traders over 16 and over 32 Hazard3
 # cores, a core's traders its own loop, the cores joined by a port each on
 # the library's ring (network.fsx, hazard3_cores.v, bench_cluster.v). A
@@ -58,6 +69,14 @@ for cores in $clusters; do
     (cd "$here" && "$dotnet" fsi market.fsx "$build/shares-$cores" 501 "$cores" $rounds $((rounds + moreRounds))) >> "$build/expected.txt"
 done
 
+viruses="virus virus-list virus-actors virus-threads"
+(cd "$here" && "$dotnet" fsi virus.fsx "$build/network-of-nodes.h" 150 300) >> "$build/expected.txt"
+
+splits="index place"
+for split in $splits; do
+    (cd "$here" && "$dotnet" fsi virus.fsx "$build/shares-virus-$split" 2400 100 "$split" 16) >> "$build/expected.txt"
+done
+
 answerOf() { awk -v key="$1" '$1 == key { print $2; exit }' "$build/expected.txt"; }
 
 expected() {
@@ -66,6 +85,7 @@ expected() {
         sieve) echo 1899 ;;
         ring-*) echo 1 ;;
         minority*) answerOf minority-101-100 ;;
+        virus*) answerOf virus-150-300 ;;
         *) answerOf "$1" ;;
     esac
 }
@@ -112,16 +132,18 @@ compile() {
     image "$build/$kernel-$architecture" $flags -march="$architecture" -I "$build" "$here/start.S" $switching "$here/$source.c"
 }
 
-# The game's program for each of so many cores, where hazard3_cores looks
-# for them. A core's memory is clusterWords, and the program is to leave a
-# kilobyte of it for its stack.
+# A program for each of so many cores, where hazard3_cores looks for
+# them: the directory they go in, the source, where each core's share of
+# what the program is given is (core-0 and on), and how many cores. A
+# core's memory is clusterWords, and the program is to leave a kilobyte of
+# it for its stack.
 images() {
-    local cores=$1 game="$build/minority-cores-$1" node out total
+    local game="$build/$1" source=$2 shares=$3 cores=$4 node out total
     mkdir -p "$game"
     for ((node = 0; node < cores; node++)); do
         out=$(printf "%s/image-%02d" "$game" "$node")
-        image "$out" -march=rv32im -Wl,--defsym=ram_top=$((4 * clusterWords)) -I "$build/shares-$cores/core-$node" \
-            "$here/start.S" "$here/minority-cores.c"
+        image "$out" -march=rv32im -Wl,--defsym=ram_top=$((4 * clusterWords)) -I "$shares/core-$node" \
+            "$here/start.S" "$here/$source.c"
         mv "$out.hex" "$out.mem"
         read -r _ _ _ total _ < <("${compiler%gcc}size" "$out.elf" | tail -1)
         if [ $((total + 1024)) -gt $((4 * clusterWords)) ]; then
@@ -134,6 +156,7 @@ images() {
 for architecture in rv32i rv32im; do
     for kernel in $kernels; do compile "$kernel" "$architecture"; done
 done
+for virus in $viruses; do compile "$virus" rv32im; done
 
 hazard3Sources="$here/core_memory.v -I$build/hazard3/hdl $(sed -n "s|^file |$build/hazard3/hdl/|p" "$build/hazard3/hdl/hazard3.f" | tr '\n' ' ')"
 
@@ -159,8 +182,9 @@ cluster() {
 for core in hazard3 picorv32; do
     for architecture in rv32i rv32im; do simulator "$core" "$architecture" & done
 done
+for split in $splits; do images "virus-cores-16-$split" virus-cores "$build/shares-virus-$split" 16; done
 for cores in $clusters; do
-    images "$cores"
+    images "minority-cores-$cores" minority-cores "$build/shares-$cores" "$cores"
     cluster "$cores" &
 done
 wait
@@ -172,6 +196,12 @@ for core in hazard3 picorv32; do
                 > "$build/result-$core-$architecture-$kernel" &
         done
     done
+done
+for virus in $viruses; do
+    "$build/sim-hazard3-rv32im/sim" "+program=$build/$virus-rv32im.hex" > "$build/result-$virus" 2> "$build/marks-$virus" &
+done
+for split in $splits; do
+    (cd "$build/virus-cores-16-$split" && "$build/sim-cluster-16/sim" 2> "$build/marks-virus-cores-$split") > "$build/result-virus-cores-$split" &
 done
 for cores in $clusters; do
     (cd "$build/minority-cores-$cores" && "$build/sim-cluster-$cores/sim" +rounds=$rounds) > "$build/result-minority-cores-$cores" &
@@ -221,4 +251,41 @@ for cores in $clusters; do
     [ "$first" = "$(answerOf "minority-501-$rounds")" ] && [ "$second" = "$(answerOf "minority-501-$((rounds + moreRounds))")" ] ||
         verdict="WRONG: $first and $second"
     echo "| $cores | $short | $long | $(((long - short) / moreRounds)) | $verdict |"
+done
+
+# The cycles a tick takes against how many are infected in it, from a
+# program's marks: what a tick costs whoever is infected, and what each
+# infected node adds. A tick is from one mark to the next; the first is
+# left out, since in it the threads start.
+fitted() {
+    python3 -I -c '
+import sys
+marks = [line.split() for line in open(sys.argv[1])]
+infected = [int(mark[2]) for mark in marks][1:-1]
+cycles = [int(later[1]) - int(mark[1]) for mark, later in zip(marks, marks[1:])][1:]
+mean_infected, mean_cycles = sum(infected) / len(infected), sum(cycles) / len(cycles)
+each = sum((x - mean_infected) * (y - mean_cycles) for x, y in zip(infected, cycles)) / sum((x - mean_infected) ** 2 for x in infected)
+print("%.0f | %.1f" % (mean_cycles - each * mean_infected, each))
+' "$1"
+}
+
+echo
+echo "| Virus on a Network, one Hazard3 | cycles, 300 ticks | answer | cycles a tick, fixed | and for each node infected |"
+echo "|---|---:|---|---:|---:|"
+for virus in $viruses; do
+    read -r cycles _ answer < "$build/result-$virus"
+    verdict=right
+    [ "$answer" = "$(expected "$virus")" ] || verdict="WRONG: $answer"
+    echo "| $virus | $cycles | $verdict | $(fitted "$build/marks-$virus") |"
+done
+
+echo
+echo "| Virus on a Network, 2,400 nodes, 16 Hazard3 cores | cycles, 100 ticks | answer | cycles a tick, fixed | and for each node infected |"
+echo "|---|---:|---|---:|---:|"
+for split in $splits; do
+    read -r cycles _ answer < "$build/result-virus-cores-$split"
+    verdict=right
+    [ "$answer" = "$(answerOf "virus-2400-100-$split-16")" ] || verdict="WRONG: $answer"
+    inside=$(answerOf "links-inside-$split-16")
+    echo "| nodes by $split, $inside% of links inside a core | $cycles | $verdict | $(fitted "$build/marks-virus-cores-$split") |"
 done

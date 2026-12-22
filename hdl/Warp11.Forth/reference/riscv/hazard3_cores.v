@@ -2,9 +2,11 @@
 // its own, for a network of ports beside them (network.fsx): the cores'
 // sides of the ports go out side by side, core 0 in the low bits. A core
 // has its memory from 0, `setting` to read at 0x20000000, its port at
-// 0x40000000, and a write at or above 0x80000000 is its answer. Core n's
-// memory starts as the file image-nn.mem has it. The cores are held in
-// reset while `run` is low.
+// 0x40000000, and a write at 0x80000000 is its answer. A write at
+// 0x80000004 is a mark: nothing in hardware, and in a simulator core 0's
+// is said with its cycle on the error stream. Core n's memory starts as
+// the file image-nn.mem has it. The cores are held in reset while `run`
+// is low.
 module hazard3_cores #(
     parameter CORES = 16,
     parameter WORDS = 4096
@@ -29,6 +31,11 @@ module hazard3_cores #(
 
     assign answered = |done;
     assign answer = results[31:0];
+
+`ifndef SYNTHESIS
+    reg [63:0] cycle;
+    always @(posedge clk) cycle <= reset ? 64'd0 : cycle + 64'd1;
+`endif
 
     genvar core;
     generate
@@ -72,10 +79,13 @@ module hazard3_cores #(
                 end
                 if (reset) begin
                     finished <= 1'b0;
-                end else if (writing && at_answer) begin
+                end else if (writing && at_answer && !word[0]) begin
                     finished <= 1'b1;
                     result <= d_hwdata;
                 end
+`ifndef SYNTHESIS
+                if (core == 0 && writing && at_answer && word[0]) $fdisplay(32'h80000002, "mark %0d %0d", cycle, d_hwdata);
+`endif
             end
 
             assign select[2*core +: 2] = word;

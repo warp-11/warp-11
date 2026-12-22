@@ -129,6 +129,22 @@ type ExternalOperation =
     /// left is how many there were. With no cell waiting, or a cell that
     /// falls outside the block, the thread is stopped.
     | ReceiveRun
+    /// The core with one slot: the thread keeps the core, whatever its
+    /// slice and whoever is woken, until it releases it or waits.
+    | Hold
+    | Release
+    /// The thread leaves the core until it is woken, unless it was woken
+    /// since it last waited. It releases the core either way.
+    | Wait
+    /// The thread whose number is on top is put among the ready if it is
+    /// waiting, or will not wait the next time it does.
+    | Wake
+    /// The thread gives the core to a ready thread, if there is one and it
+    /// does not hold the core.
+    | Yield
+    /// A thread made to start at the address on top, whose number replaces
+    /// it. Waits in place for a number to be free.
+    | MakeThread
 
 /// How wide an index over `words` entries is.
 let indexWidthOf (words: int) = bitsToHold words
@@ -245,7 +261,10 @@ let externalOperations (kind: ForthKind) : ExternalOperation list =
           for cells in 1..runCellsMost do
               yield ReceiveHead cells
 
-          yield ReceiveRun ]
+          yield ReceiveRun
+
+          // The core with one slot's, after the rest for the same reason.
+          yield! [ Hold; Release; Wait; Wake; Yield; MakeThread ] ]
 
     if operations.Length > externalOperationsMost then
         failwith
@@ -277,6 +296,12 @@ let externalInstruction (index: int) (operation: ExternalOperation) : External =
     | WriteWord _ -> shaped false -1
     | BlockPlace
     | ReceiveRun -> shaped true -1
+    | Hold
+    | Release
+    | Wait
+    | Yield -> shaped false 0
+    | Wake -> shaped false -1
+    | MakeThread -> shaped true 0
     | SendRun _
     | SendCells _
     | SpawnCells _ -> shaped true -1
@@ -403,4 +428,10 @@ type ForthProgram =
       /// it is and what it starts as: zero, or a slider's value.
       variables: (string * int * uint64) list
       /// The model's interface, in the order written.
-      widgets: Widget list }
+      widgets: Widget list
+      /// For the core with one slot: a thread's block is 2 to this many
+      /// cells, the thread's number above the place in its address.
+      threadBlockBits: int
+      /// For the core with one slot: the cells of its memory, every
+      /// thread's block and every allocator's. Zero for the other core.
+      memoryCells: int }

@@ -411,7 +411,141 @@ let entryWord = "main"
 /// Compile `source` for `kind`, with `roots` laid after everything `main`
 /// reaches, in order. A word keeps its address when more source and more
 /// roots are added, which is what lets code be appended to a running core.
-let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthProgram =
+/// What the core with one slot needs the compiler to know.
+type OneSlotTarget =
+    { /// Threads the core holds: each has a block of the core's memory.
+      threads: int
+      /// Cells kept for the rings of every thread's mailbox together.
+      rings: int }
+
+/// Which core a program is compiled for. For the core with one slot,
+/// `send`, `receive`, `spawn`, `allocate` and `free` are calls of
+/// words of a kernel written in Forth and compiled with the program.
+type CoreTarget =
+    | Layered
+    | OneSlot of OneSlotTarget
+
+/// The words a program written for the core with one slot gets, as Forth.
+/// A thread's own block is its own cells, then its mailbox: a head and a
+/// tail that only ever count up, where its ring is, and the ring's size.
+/// The blocks of threads come first in the core's memory, a thread's at
+/// its number times the block's size; each allocator's area after them (a
+/// free list's first block, how far into the area blocks have been taken,
+/// and the blocks, each with a cell before it that says whose free list it
+/// goes back to); then the kernel's own cells; then the rings.
+///
+/// A ring starts at 8 cells. A sender that finds it too full takes one
+/// twice the size, or more, copies the waiting cells across and gives the
+/// old one back; rings given back are kept on one list and taken again by
+/// a ring of their size.
+type private Kernel =
+    { head: int
+      tail: int
+      ring: int
+      size: int
+      blockBits: int
+      /// Where each allocator's area starts.
+      areas: int list
+      /// The first ring given back, and how many cells of the rings' area
+      /// have been taken.
+      freeRings: int
+      ringsTaken: int
+      /// Where a growing ring's new place and size are kept while it is
+      /// copied: the kernel holds the core, so one place serves.
+      growingAt: int
+      growingSize: int
+      ringsAt: int
+      ringCells: int
+      memoryCells: int }
+
+let private kernelOf (target: OneSlotTarget) (ownCells: int) (allocators: Allocator list) : Kernel =
+    let blockBits = max 1 (ceilLog2 (ownCells + 4))
+    let threadCells = target.threads <<< blockBits
+    let sizes = [ for allocator in allocators -> 2 + allocator.blocks * (allocator.cells + 1) ]
+    let areas = sizes |> List.scan (+) threadCells
+    let kernelAt = List.last areas
+
+    { head = ownCells
+      tail = ownCells + 1
+      ring = ownCells + 2
+      size = ownCells + 3
+      blockBits = blockBits
+      areas = List.take allocators.Length areas
+      freeRings = kernelAt
+      ringsTaken = kernelAt + 1
+      growingAt = kernelAt + 2
+      growingSize = kernelAt + 3
+      ringsAt = kernelAt + 4
+      ringCells = target.rings
+      memoryCells = kernelAt + 4 + target.rings }
+
+let private kernelSource (kernel: Kernel) (allocators: Allocator list) (spawned: string list) : string =
+    let shifted = String.replicate kernel.blockBits "2* "
+    let plus (n: int) = if n = 0 then "" else $"%d{n} + "
+    let words = System.Text.StringBuilder()
+    let line (text: string) = words.AppendLine text |> ignore
+    let field (place: int) = $"r@ {plus place}kernel@"
+
+    line $": kernel-block ( name -- address ) {shifted};"
+
+    line ": kernel-ring-take ( size -- address )"
+    line $"  >r %d{kernel.freeRings}"
+    line "  begin dup kernel@ dup while"
+    line "    dup 1 + kernel@ r@ = if dup kernel@ rot kernel! r> drop exit then"
+    line "    nip"
+    line "  repeat 2drop"
+    line $"  %d{kernel.ringsTaken} kernel@ dup r@ + dup %d{kernel.ringCells} u> if break then %d{kernel.ringsTaken} kernel! r> drop %d{kernel.ringsAt} + ;"
+    line $": kernel-ring-give ( address size -- ) over 1 + kernel! %d{kernel.freeRings} kernel@ over kernel! %d{kernel.freeRings} kernel! ;"
+
+    line ": kernel-grow ( need block -- )"
+    line "  >r 8 begin 2dup u> while 2* repeat nip"
+    line $"  dup %d{kernel.growingSize} kernel! kernel-ring-take %d{kernel.growingAt} kernel!"
+    line $"  {field kernel.tail} {field kernel.head}"
+    line "  begin 2dup = 0= while"
+    line $"    dup {field kernel.size} 1 - and {field kernel.ring} + kernel@"
+    line $"    over %d{kernel.growingSize} kernel@ 1 - and %d{kernel.growingAt} kernel@ + kernel! 1 +"
+    line "  repeat 2drop"
+    line $"  {field kernel.size} ?dup if {field kernel.ring} swap kernel-ring-give then"
+    line $"  %d{kernel.growingAt} kernel@ r@ {plus kernel.ring}kernel! %d{kernel.growingSize} kernel@ r> {plus kernel.size}kernel! ;"
+
+    for cells in 1..messageCellsMost do
+        let reads =
+            String.concat " " [ for i in 0 .. cells - 1 -> $"r@ {plus i}kernel-size own@ 1 - and kernel-ring own@ + kernel@" ]
+
+        line $": kernel-receive-%d{cells}"
+        line "  kernel-hold"
+        line $"  begin kernel-tail own@ kernel-head own@ - %d{cells} u< while kernel-wait kernel-hold repeat"
+        line $"  kernel-head own@ >r {reads} r> %d{cells} + kernel-head own! kernel-release ;"
+
+        let writes =
+            String.concat " " [ for i in cells - 1 .. -1 .. 0 -> $"swap over {plus i}{field kernel.size} 1 - and {field kernel.ring} + kernel!" ]
+
+        line $": kernel-send-%d{cells}"
+        line "  kernel-hold dup >r kernel-block >r"
+        line $"  {field kernel.tail} {field kernel.head} - %d{cells} + dup {field kernel.size} u> if r@ kernel-grow else drop then"
+        line $"  {field kernel.tail} {writes} %d{cells} + r@ {plus kernel.tail}kernel! r> drop r> kernel-wake kernel-release ;"
+
+    for cells in 0 .. messageCellsMost - 1 do
+        line $": kernel-spawn-%d{cells}"
+        line "  kernel-hold nip kernel-make"
+        line $"  0 over kernel-block {plus kernel.head}kernel! 0 over kernel-block {plus kernel.tail}kernel! kernel-release"
+        line (if cells = 0 then "  drop ;" else $"  kernel-send-%d{cells} ;")
+
+        if cells > 0 then
+            for name in spawned do
+                line $": kernel-start-%d{cells}-{name} kernel-receive-%d{cells} {name} end-thread ;"
+
+    for allocator, area in List.zip allocators kernel.areas do
+        let stride = allocator.cells + 1
+        line $": kernel-allocate-{allocator.name} ( -- address )"
+        line $"  kernel-hold %d{area} kernel@ ?dup if dup kernel@ %d{area} kernel! else"
+        line $"  %d{area + 1} kernel@ dup %d{allocator.blocks * stride} = if break then"
+        line $"  dup %d{stride} + %d{area + 1} kernel! %d{area + 3} + %d{area} over 1 - kernel! then kernel-release ;"
+
+    line ": kernel-free ( address -- ) kernel-hold dup 1 - kernel@ 2dup kernel@ swap kernel! kernel! kernel-release ;"
+    words.ToString()
+
+let compileFor (target: CoreTarget) (kind: ForthKind) (source: string) (roots: string list) : ForthProgram =
     let operations = externalOperations kind |> List.indexed
     let cellWidth = kind.cellWidth
 
@@ -422,7 +556,37 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
             refuse line message
 
     let user = parse source
-    let shipped = parse library
+
+    // On the core with one slot a thread's mailbox follows its own cells,
+    // which are those before the first record.
+    let user, kernel =
+        match target with
+        | Layered -> user, None
+        | OneSlot oneSlot ->
+            for definition in user.definitions do
+                if definition.name.StartsWith "kernel-" then
+                    refuse definition.line $"'{definition.name}': a word whose name begins 'kernel-' is the kernel's"
+
+            let firstRecord = List.fold min user.owned.Length user.records
+            let own = user.owned |> List.take firstRecord
+            let kernel = kernelOf oneSlot (List.sumBy snd own) user.allocators
+            let mailbox = [ "kernel-head", 1; "kernel-tail", 1; "kernel-ring", 1; "kernel-size", 1 ]
+
+            { user with
+                owned = own @ mailbox @ List.skip firstRecord user.owned
+                records = [ for record in user.records -> record + mailbox.Length ] },
+            Some kernel
+
+    let spawned =
+        tokenize source
+        |> List.pairwise
+        |> List.choose (fun (first, second) -> if first.text = "spawn" then Some second.text else None)
+        |> List.distinct
+
+    let shipped =
+        match kernel with
+        | Some kernel -> parse (library + kernelSource kernel user.allocators spawned)
+        | None -> parse library
 
     for kernel in kernels do
         match (shipped.definitions @ user.definitions) |> List.tryFind (fun definition -> definition.name = Kernels.nameOf kernel) with
@@ -484,7 +648,7 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
         if Map.containsKey allocator.name definitions || Map.containsKey allocator.name constants || Map.containsKey allocator.name variables || Map.containsKey allocator.name owned then
             raise (ForthError $"'{allocator.name}' is an allocator and also a word, a constant, a variable or an own cell; one of them needs another name")
 
-    if ownedCells > 0 && user.allocators.IsEmpty then
+    if ownedCells > 0 && user.allocators.IsEmpty && kernel.IsNone then
         raise (ForthError "the program declares own cells and no allocator for a thread to take them from: `24 64 allocator small`, and `small own-block` where a thread begins")
 
     if ownedCells > ownedMost then
@@ -545,6 +709,11 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                 returnPeak = max b.returnPeak (b.returnDepth + max effect.returnPeak returnMove) }
 
         let simple consumes produces = { consumes = consumes; produces = produces; peak = 0; returnPeak = 0 }
+
+        let callWord (line: int) (name: string) (b: Building) =
+            let word = compiled line name
+            let called = { word.effect with returnPeak = word.effect.returnPeak + 1 }
+            { (b |> emit [ CallWord name ] |> apply line name called 0) with calls = name :: b.calls }
         let fixedWord line what instructions consumes produces = emit (List.map Fixed instructions) >> apply line what (simple consumes produces) 0
         let fresh (b: Building) = b.labels, { b with labels = b.labels + 1 }
         let depths (b: Building) = { data = b.depth; returns = b.returnDepth }
@@ -685,7 +854,11 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                         refuse line $"`send` has %d{cells} cells; a message has %d{messageCellsMost} at most"
 
                     longestMessage.Value <- max longestMessage.Value cells
-                    b |> emit [ builtIn line (SendCells cells) ] |> apply line "send" (simple (cells + 1) 0) 0
+
+                    match kernel with
+                    | Some _ ->
+                        b |> callWord line $"kernel-send-%d{cells}"
+                    | None -> b |> emit [ builtIn line (SendCells cells) ] |> apply line "send" (simple (cells + 1) 0) 0
                 | _ -> mismatch "send" "with"
             | "send-run" ->
                 match closeControl line "send-run" b with
@@ -749,28 +922,65 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                         refuse line $"`spawn {name}` hands over %d{cells} cells; a thread is made with %d{messageCellsMost - 1} at most"
 
                     longestMessage.Value <- max longestMessage.Value (cells + 1)
-                    let b = b |> emit [ AddressOf name ] |> apply line "spawn" (simple 0 1) 0
-                    let b = b |> emit [ builtIn line (SpawnCells cells) ] |> apply line "spawn" (simple (cells + 2) 0) 0
+                    match kernel with
+                    | Some _ ->
+                        let start = if cells = 0 then name else $"kernel-start-%d{cells}-{name}"
+                        let started = compiled line start
+                        let b = b |> emit [ AddressOf start ] |> apply line "spawn" (simple 0 1) 0
+                        spawnedDepths.Add(started.effect.peak, started.effect.returnPeak)
+                        { b with calls = start :: b.calls } |> callWord line $"kernel-spawn-%d{cells}"
+                    | None ->
+                        let b = b |> emit [ AddressOf name ] |> apply line "spawn" (simple 0 1) 0
+                        let b = b |> emit [ builtIn line (SpawnCells cells) ] |> apply line "spawn" (simple (cells + 2) 0) 0
 
-                    spawnedDepths.Add(cells + word.effect.peak, word.effect.returnPeak)
-                    { b with calls = name :: b.calls }
+                        spawnedDepths.Add(cells + word.effect.peak, word.effect.returnPeak)
+                        { b with calls = name :: b.calls }
                 | (WithOpen _, _), None -> refuse line $"`spawn {name}`: '{name}' is not a word of this program"
                 | _ -> mismatch "spawn" "with"
             | text when text.EndsWith " own-block" ->
                 let name = text.Substring(0, text.Length - 10)
                 let index = user.allocators |> List.findIndex (fun allocator -> allocator.name = name)
 
-                b |> emit [ builtIn line (OwnBlock index) ]
+                match kernel with
+                | Some _ -> b
+                | None -> b |> emit [ builtIn line (OwnBlock index) ]
             | "own-block" -> refuse line "`own-block` needs the allocator's name before it: `small own-block`"
             | text when text.EndsWith " allocate" ->
                 let name = text.Substring(0, text.Length - 9)
                 let index = user.allocators |> List.findIndex (fun allocator -> allocator.name = name)
-                b |> emit [ builtIn line (Allocate index) ] |> apply line text (simple 0 1) 0
+
+                match kernel with
+                | Some _ -> b |> callWord line $"kernel-allocate-{name}"
+                | None -> b |> emit [ builtIn line (Allocate index) ] |> apply line text (simple 0 1) 0
             | "allocate" -> refuse line "`allocate` needs the allocator's name before it: `small allocate`"
             | "free"
             | "block@"
             | "block!" when user.allocators.IsEmpty -> refuse line $"`{item.text}` is for a block of an allocator, and the program declares none"
+            | "free" when kernel.IsSome -> b |> callWord line "kernel-free"
             | "free" -> b |> emit [ builtIn line Free ] |> apply line "free" (simple 1 0) 0
+            | "block@" when kernel.IsSome ->
+                b
+                |> emit [ Fixed(computeWith Add false false -1 0); Fixed(Own { writes = false; place = None; returns = false; absolute = true; inUse = false }) ]
+                |> apply line "block@" (simple 2 1) 0
+            | "block!" when kernel.IsSome ->
+                b
+                |> emit [ Fixed(computeWith Add false false -1 0); Fixed(Own { writes = true; place = None; returns = false; absolute = true; inUse = false }); Fixed dropInstruction ]
+                |> apply line "block!" (simple 3 0) 0
+            | "kernel@" when kernel.IsSome ->
+                b |> emit [ Fixed(Own { writes = false; place = None; returns = false; absolute = true; inUse = false }) ] |> apply line "kernel@" (simple 1 1) 0
+            | "kernel!" when kernel.IsSome ->
+                b
+                |> emit [ Fixed(Own { writes = true; place = None; returns = false; absolute = true; inUse = false }); Fixed dropInstruction ]
+                |> apply line "kernel!" (simple 2 0) 0
+            | "kernel-hold" when kernel.IsSome -> b |> emit [ builtIn line Hold ]
+            | "kernel-release" when kernel.IsSome -> b |> emit [ builtIn line Release ]
+            | "kernel-wait" when kernel.IsSome -> b |> emit [ builtIn line Wait ]
+            | "kernel-yield" when kernel.IsSome -> b |> emit [ builtIn line Yield ]
+            | "kernel-wake" when kernel.IsSome -> b |> emit [ builtIn line Wake ] |> apply line "kernel-wake" (simple 1 0) 0
+            | "kernel-make" when kernel.IsSome -> b |> emit [ builtIn line MakeThread ] |> apply line "kernel-make" (simple 1 1) 0
+            | "send-run"
+            | "receive-run" when kernel.IsSome -> refuse line $"`{item.text}` is not on the core with one slot yet"
+            | text when kernel.IsSome && text.StartsWith "receive-head" -> refuse line "`receive-head` is not on the core with one slot yet"
             | "block@" ->
                 b
                 |> emit [ builtIn line BlockPlace ]
@@ -829,7 +1039,9 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                 if cells < 1 || cells > messageCellsMost then
                     refuse line $"`receive` takes a message of 1 to %d{messageCellsMost} cells; this says %d{cells}"
 
-                b |> emit [ builtIn line (ReceiveCells cells) ] |> apply line "receive" (simple 0 cells) 0
+                match kernel with
+                | Some _ -> b |> callWord line $"kernel-receive-%d{cells}"
+                | None -> b |> emit [ builtIn line (ReceiveCells cells) ] |> apply line "receive" (simple 0 cells) 0
             | "@" -> b |> emit [ operationIndex line $"`@` reads the '{dataWindow}' window, which core kind '{kind.name}' does not have" ((=) (Exchange(dataWindow, 1))) ] |> apply line "@" (simple 1 1) 0
             | "!" ->
                 b
@@ -1059,7 +1271,11 @@ let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthP
                   |> Option.defaultValue 0UL
 
               name, index, start ]
-      widgets = List.map fst user.widgets }
+      widgets = List.map fst user.widgets
+      threadBlockBits = (match kernel with Some kernel -> kernel.blockBits | None -> 0)
+      memoryCells = (match kernel with Some kernel -> kernel.memoryCells | None -> 0) }
+
+let compileWith (kind: ForthKind) (source: string) (roots: string list) : ForthProgram = compileFor Layered kind source roots
 
 /// Compile `source` for `kind`.
 let compile (kind: ForthKind) (source: string) : ForthProgram = compileWith kind source []

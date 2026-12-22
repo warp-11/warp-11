@@ -1,5 +1,6 @@
 // Hazard3 on a core_memory, the memory a block RAM gives it. A write at
-// or above 0x80000000 is the program's answer. Nothing counts this core's
+// 0x80000000 is the program's answer; one at 0x80000004 is a mark, said
+// with the cycle it came at on the error stream and nothing more. Nothing counts this core's
 // instructions: the same program on PicoRV32 runs the same ones.
 module bench_hazard3 #(
     parameter MULTIPLY = 0,
@@ -29,15 +30,20 @@ module bench_hazard3 #(
                      : d_hsize == 3'd1 ? 4'b0011 << d_haddr[1:0]
                      : 4'b1111;
     reg answering;
+    reg marking;
+    reg [63:0] cycle;
 
     always @(posedge clk) begin
-        answering <= d_htrans[1] && d_hwrite && at_answer && !reset;
+        answering <= d_htrans[1] && d_hwrite && at_answer && !d_haddr[2] && !reset;
+        marking <= d_htrans[1] && d_hwrite && at_answer && d_haddr[2] && !reset;
+        cycle <= reset ? 64'd0 : cycle + 64'd1;
         if (reset) begin
             finished <= 1'b0;
         end else if (answering) begin
             finished <= 1'b1;
             answer <= d_hwdata;
         end
+        if (marking) $fdisplay(32'h80000002, "mark %0d %0d", cycle, d_hwdata);
     end
 
     assign retired = 1'b0;

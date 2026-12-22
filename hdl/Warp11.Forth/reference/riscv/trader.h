@@ -1,10 +1,9 @@
 // The Minority Game's trader and its turn, as `turn` in Minority.fs has
 // it, and the market market.fsx wrote.
-#include <stdint.h>
+#include "draws.h"
 
 #define STRATEGIES 5
 #define HISTORIES 64
-#define STRIDE 0x9E3779B9u
 
 struct trader {
     uint32_t scores[STRATEGIES];
@@ -15,16 +14,6 @@ struct trader {
 };
 
 #include "market.h"
-
-static uint32_t scramble(uint32_t word) {
-    uint32_t a = word ^ (word >> 16);
-    uint32_t b = a * 0x7FEB352Du;
-    uint32_t c = b ^ (b >> 15);
-    uint32_t d = c * 0x846CA68Bu;
-    return d ^ (d >> 16);
-}
-
-static uint32_t scale(uint32_t word, uint32_t below) { return (uint32_t)(((uint64_t)word * below) >> 32); }
 
 static uint32_t history_after(uint32_t history, uint32_t minority) { return ((history << 1) + minority) & (HISTORIES - 1); }
 

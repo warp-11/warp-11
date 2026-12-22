@@ -250,7 +250,7 @@ own ties                     \ scratch: how many strategies share it
 /// name, then for each round tells every trader the history and the
 /// minority, gathers their choices and says how the round went; at the
 /// end it asks every trader its score and hands each on.
-let private observerSource (traders: int) (rounds: int) (history: int) =
+let observerSource (traders: int) (rounds: int) (history: int) =
     $"""
 %d{traders} constant traders
 %d{rounds} constant rounds

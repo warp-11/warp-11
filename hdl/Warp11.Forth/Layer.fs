@@ -490,14 +490,14 @@ type private Borrowers =
       breakLeft: Expr
       breakLeftTurn: Expr }
 
-let private memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) (wordBits: int) =
+let internal memoryOf (storage: MemoryStorage) (name: string) (addressBits: int) (wordBits: int) =
     match storage with
     | InBlock -> blockMem name addressBits wordBits
     | InLutMemory -> distributedMem name addressBits wordBits
     | InUltra -> ultraMem name addressBits wordBits
 
 /// The word at `address`, a cycle later, as a wire called `name`.
-let private readOf (storage: MemoryStorage) (memory: Mem) (name: string) (wordBits: int) (address: Expr) : Expr =
+let internal readOf (storage: MemoryStorage) (memory: Mem) (name: string) (wordBits: int) (address: Expr) : Expr =
     let word = wire name wordBits
 
     match storage with

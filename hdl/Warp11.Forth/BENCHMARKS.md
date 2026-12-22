@@ -229,6 +229,8 @@ memories in them; the RISC-V cores have none.
 |---|---:|---:|---:|---:|---:|
 | Forth, the one-core game's: 4 slots, a table of 128 threads, threads put away | 3,398 | 1,920 | 18 | 0 | 170.8 MHz |
 | Forth, an actor a core's: 2 slots, nothing put away, the debug port | 2,592 | 1,686 | 2.5 and 1 UltraRAM | 0 | 151.6 MHz |
+| Forth, the same without the debug port (2026-12-20) | 2,147 | 1,339 | 2.5 and 1 UltraRAM | 0 | 151.2 MHz |
+| Forth, and without blocks or own cells (2026-12-20) | 1,753 | 1,182 | 2 | 0 | 190.5 MHz |
 | Hazard3, RV32IM | 1,517 | 576 | 0 | 8 | 144.8 MHz |
 | Hazard3, RV32I | 1,151 | 419 | 0 | 0 | 246.4 MHz |
 | PicoRV32, RV32IM | 1,360 | 823 | 0 | 4 | 345.9 MHz |
@@ -336,6 +338,143 @@ Reading it fairly:
   That suits this game and would not suit a core with threads to run.
 - The game with a thread a trader was not spread over cores. On one core
   it took the Forth core's cycles to within 3%.
+
+## A network model, as a table and as messages (2026-12-20)
+
+The question was whether an agent a thread with messages earns its place
+on a model where agents do reach particular other agents. NetLogo's Virus
+on a Network, its settings as they ship: 150 nodes with six links each,
+three infected to begin with; an infected node has a 2.5% chance a tick of
+infecting each neighbour and a 5% chance of recovering, and 5% of those
+that recover become resistant. The rule is made the same whatever order
+the nodes are taken in (`reference/riscv/virus.fsx`): a generator a node,
+and who is infected by a tick settled from how the nodes stood at its
+start. 300 ticks, in which between 3 and 69 of the 150 are infected, 30 on
+average. Every form's count at every tick and every node's state at the
+end are the F# model's.
+
+The forms:
+
+- **A table swept**: every node's record looked at twice a tick.
+- **A table and a list**: a list of who is infected, so a tick touches
+  them and whoever their draws reach.
+- **Messages**: the observer keeps the list and tells only the infected to
+  take a turn; an infected node sends a message along each link its draw
+  says to; a tick is over when every turn and every such message has been
+  answered. Once as a thread a node, and on Hazard3 also as actors that
+  are functions.
+
+One Hazard3 (RV32IM, `run.sh`) and one Forth core (the Minority Game's
+one-core build: four slots, a table of 256 threads; `dotnet fsi
+reference/riscv/virus-forth.fsx 150 300`, the core in the simulator beside
+its twin). The cycles a tick are fitted against how many are infected as
+it starts.
+
+| | cycles, 300 ticks | a tick, whoever is infected | and for each node infected |
+|---|---:|---:|---:|
+| Hazard3, a table and a list | 1,706,123 | 377 | 178 |
+| Hazard3, a table swept | 2,278,170 | 3,631 | 133 |
+| Hazard3, actors as functions, messages | 3,001,462 | 381 | 322 |
+| Forth, a table and a list | 3,439,032 | 693 | 361 |
+| Forth, a thread a node, messages | 3,487,562 | 578 | 368 |
+| Hazard3, a thread a node, messages | 4,067,703 | 503 | 433 |
+| Forth, a table swept | 5,082,351 | 8,744 | 274 |
+
+What the rows say:
+
+- **Not looking at everyone is what wins when few are active, and a list
+  does that as well as messages do.** On Hazard3 the table with a list is
+  the fastest form at every number infected: 1.8 times actors as
+  functions and 2.4 times a thread a node over the run.
+- **Against a table swept, messages win only while few are active**: on
+  Hazard3 below 17 infected of the 150 as functions and below 10 as
+  threads.
+- **On the Forth core a thread a node costs what the table with a list
+  does**, 3,487,562 cycles against 3,439,032. Its threads and messages are
+  cheap enough that the program written as actors is as fast as the one
+  written as a table; it is not faster.
+- **The Forth core's sweep is slow**: 8,744 cycles to look at 150 records
+  twice, 29 a record a pass, where Hazard3 takes 12. That is why a thread
+  a node beats the swept table on Forth up to 87 infected, and it is the
+  same weakness as the sieve's.
+- **Hazard3's best form takes half the cycles of the Forth core's best.**
+
+Reading it fairly:
+
+- One model, one network, one run. A model whose agents are nearly all
+  active every tick is the Minority Game's case, where the table won.
+- One core. Several are below.
+- On the Forth core the windows (the links, the nodes' first states) and
+  the random draw's two units answer in the cycle they are asked, as in
+  the Minority Game's checks. On a board the units take cycles more.
+- The Forth thread form puts threads away 20,085 times in the run, 151
+  threads on four slots; that is in its count.
+- Each program is the first that was right. None was tuned, in Forth or
+  in C.
+
+### The same model over sixteen cores (2026-12-20)
+
+The one-core runs could not say what messages between cores are worth.
+The model again with 2,400 nodes, 150 a core, 48 infected to begin with
+and 100 ticks, in which between 48 and about 620 are infected. Three
+programs, each right at every tick and at the end:
+
+- **Hazard3, a table and a list a core** (`virus-cores.c`, in `run.sh`):
+  a draw that reaches a node on another core is a message to that core,
+  over the polled port. Core 0 keeps the ticks in step: it tells every
+  core the tick, each says how many messages it sent and how many of its
+  nodes were infected, and core 0 asks what each has taken until as many
+  were taken as sent.
+- **Forth, a table and a list a core**: the same, a worker thread a core.
+- **Forth, a thread a node**: a foreman a core tells its infected nodes to
+  take their turns; a draw that reaches a node is a message to it, through
+  its core's foreman when it is on another core. The same keeping in step,
+  between the observer and the foremen.
+
+The Forth cores are on the message grid with a placing unit, each with the
+network's tables in block ROM and the random draw's two units as hardware
+(`dotnet fsi reference/riscv/virus-cores-forth.fsx 2400 100 <index |
+place> 16 <table | threads>`, about forty minutes each in the simulator).
+
+The nodes are given to the cores two ways: by their numbers, which leaves
+6% of links with both ends on one core, and by where they are, which
+leaves 92%.
+
+| | by number: cycles, 100 ticks | a tick, fixed | each node infected | by place: cycles, 100 ticks | a tick, fixed | each node infected |
+|---|---:|---:|---:|---:|---:|---:|
+| Hazard3, a table and a list a core | 900,267 | 3,258 | 17.4 | 1,235,206 | 4,161 | 26.4 |
+| Forth, a table and a list a core | 1,270,848 | 2,793 | 29.9 | 1,964,588 | 4,850 | 47.6 |
+| Forth, a thread a node | 1,261,446 | 2,829 | 29.5 | 1,938,995 | 4,982 | 46.4 |
+
+What the rows say:
+
+- **Across cores too, a thread a node costs the Forth cores what the
+  table does**, within 1.3% on either split, with 2,400 threads on
+  sixteen cores. It is not faster.
+- **Hazard3 is ahead of both by 1.4 times with the nodes by number and
+  1.6 by place.** On one core it was 2.0: keeping the ticks in step is a
+  larger share here, and that is where the Forth cores are ahead, 2,800
+  cycles a tick against 3,258.
+- **With few infected the three are nearly level**: a tick with 40 to 120
+  infected is 4,614 cycles on Hazard3 and 4,945 to 4,999 on Forth.
+- **Messages between cores are not what limits any of them.** By place
+  fifteen in sixteen fewer links cross cores, and every program is slower
+  that way, by 1.4 to 1.5 times: the infection stays where it began, a few
+  cores have most of the infected, and a tick is as long as the busiest
+  core's.
+- **A core's own work goes twelve times as fast on sixteen Forth cores as
+  on one** (361 cycles a node infected to 29.9) and ten times on Hazard3
+  (178 to 17.4).
+
+Reading it fairly:
+
+- No LUTs were measured for these designs. By the cores measured above, a
+  Forth core that puts threads away is about 3,400 LUTs, a lean one about
+  2,600, and Hazard3 with its port and its node of the ring about 1,700.
+- The Forth cores are on the grid here and the Hazard3 cores on the ring.
+- One model, one network a split, one run each, in the simulators. The
+  observer is one thread in every form; with many more cores its share
+  would grow.
 
 ## The Minority Game on the KV260, sixteen cores (2026-12-15, 2026-12-16)
 

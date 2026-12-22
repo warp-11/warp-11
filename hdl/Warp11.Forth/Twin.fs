@@ -179,6 +179,12 @@ let drive (twin: Twin) (state: TwinState) : Drive =
         | Free
         | BlockPlace
         | UseBlock
+        | Hold
+        | Release
+        | Wait
+        | Wake
+        | Yield
+        | MakeThread
         | EndThread -> Quiet
     | _ -> Quiet
 
@@ -375,4 +381,10 @@ let step (twin: Twin) (state: TwinState) (answer: Answer) : TwinState =
         | BlockPlace -> finishBy ((next + state.top) &&& cellMask cellWidth) -1
         | UseBlock when answer.accepted -> raise (StackFault $"`use` at pc %d{state.pc} of what is not a block's handle on this core")
         | UseBlock -> finishBy next -1
+        | Hold
+        | Release
+        | Wait
+        | Wake
+        | Yield
+        | MakeThread -> raise (StackFault $"an instruction of the core with one slot at pc %d{state.pc}, which the twin does not run")
         | Break -> state

@@ -319,6 +319,14 @@ let main argv =
         let settings = tiled.world.settings
         printfn $"Warp 11 Forth: the ants on %d{tiled.cores} cores, a tile each, %d{settings.ants} ants on %d{settings.side} by %d{settings.side} patches"
         0
+    | [ "ants-lanes-board"; directory ] ->
+        let out = Warp11.Build.write directory (AntsBoard.top AntsBoard.boardSpec)
+
+        for file in out.files do
+            printfn $"wrote {file}"
+
+        printfn $"build with: {out.run}"
+        0
     | [ "minority-model-board"; directory ] ->
         let game = Minority.modelGame
         let out = Warp11.Build.write directory (Minority.workbenchTop game Minority.modelGameSource)
