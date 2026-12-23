@@ -312,7 +312,8 @@ knows of it.
 (`board_ported.sh`, `board_ported.fsx`): the cores are the port of Hazard3
 to the DSL (`hdl/Warp11.Hazard3`, `notes/HAZARD3_PORT.md`), the design is
 written whole, and the Warp 11 simulator runs it. Its counts are the ones
-above to the cycle; what was measured is in that note, increment 8.
+above to the cycle, on the KV260 as in Verilator (449,244,673 cycles for
+100,000 rounds); what was measured is in that note, increment 8.
 
 What joins the cores, placed and routed out of context (`area.sh`): 2,939
 LUTs and 1,393 flip-flops for sixteen, 5,853 and 2,785 for thirty-two,

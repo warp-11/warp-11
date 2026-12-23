@@ -112,6 +112,20 @@ let pages =
       page "Forth" "Agent models: how fast" "forth/agent-models" "docs/forth/agent-models.md"
       page "Forth" "Benchmarks against NetLogo" "forth/benchmarks" "docs/forth/benchmarks.md"
 
+      // Hazard3 in the DSL: one page a part of the CPU, as the Forth pages are.
+      page "Hazard3" "Overview" "hazard3/index" "docs/hazard3/README.md"
+      page "Hazard3" "Getting started" "hazard3/getting-started" "docs/hazard3/getting-started.md"
+      page "Hazard3" "The pipeline" "hazard3/pipeline" "docs/hazard3/pipeline.md"
+      page "Hazard3" "Fetch" "hazard3/fetch" "docs/hazard3/fetch.md"
+      page "Hazard3" "Decode and execute" "hazard3/execute" "docs/hazard3/execute.md"
+      page "Hazard3" "CSRs, traps and interrupts" "hazard3/traps" "docs/hazard3/traps.md"
+      page "Hazard3" "Memory protection, triggers and sleep" "hazard3/protection" "docs/hazard3/protection.md"
+      page "Hazard3" "The buses" "hazard3/bus" "docs/hazard3/bus.md"
+      page "Hazard3" "Configuration" "hazard3/configuration" "docs/hazard3/configuration.md"
+      page "Hazard3" "The CPU in a design" "hazard3/in-a-design" "docs/hazard3/in-a-design.md"
+      page "Hazard3" "Held to upstream" "hazard3/verification" "docs/hazard3/verification.md"
+      page "Hazard3" "Size and speed" "hazard3/measurements" "docs/hazard3/measurements.md"
+
       page "Guides" "How it fits together" "guides/architecture" "docs/architecture.md"
       page "Guides" "Start your own project" "guides/start-a-project" "docs/start-a-project.md"
       page "Guides" "Drive it from Rust" "guides/drive-it-from-rust" "docs/drive-it-from-rust.md"
@@ -133,7 +147,7 @@ let pages =
 /// anything below it is a long way down; on a narrow screen that was the whole
 /// of the nav between the reader and the page. Forth sits above it for the
 /// same reason.
-let private sectionOrder = [ "Guides"; "Cookbook"; "Forth"; "Tutorial"; "Examples" ]
+let private sectionOrder = [ "Guides"; "Cookbook"; "Forth"; "Hazard3"; "Tutorial"; "Examples" ]
 
 let sections =
     pages

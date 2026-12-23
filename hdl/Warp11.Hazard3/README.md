@@ -59,5 +59,12 @@ given a `restart` input, proven equal to the module under its own reset).
 `../Warp11.Forth/reference/riscv/board_ported.sh` builds the sixteen-core
 Minority Game with it for the KV260, the whole design from the DSL.
 
+`docs/hazard3/` is the documentation, a page a part of the CPU: how it works,
+how to use it in a design, how it is held to upstream, and what it measures.
+A change here that alters what a page says changes the page in the same
+piece of work.
+
+`examples/leds.fsx` is the smallest design with the CPU in it, a script to run.
+
 `notes/HAZARD3_PORT.md` is the plan and the record: what was measured, and
 the calls made on the way.
